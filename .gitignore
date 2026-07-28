@@ -1,0 +1,22 @@
+# Secrets. Never commit a key; the harness reads them from the environment or a
+# local .env that stays local.
+.env
+.env.local
+
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Harness run artifacts: transcripts, event streams, per-run state. These are
+# outputs, not source — regenerated on every run and often large.
+runs/
+.harness/
+*.jsonl

@@ -1,0 +1,48 @@
+# build-harness
+
+An autonomous build loop: takes **one prompt**, writes its own spec and
+checklist, and builds it unattended — committing per item, stopping cleanly when
+it genuinely cannot continue.
+
+Nothing is built yet. This directory currently holds the design and the evidence
+it was derived from.
+
+## What's here
+
+| path | what it is |
+| --- | --- |
+| `SPEC.md` | the design — 14 sections, draft 0.1 |
+| `PLAN.md` | the build order, what proves each phase, what would make us stop |
+| `notes/fractal-assessment.md` | the primary input: 28 iterations, $272.75, one real project |
+
+## Why it exists
+
+`plasma-fractal` built a real, governed, two-lane RAG demo essentially unattended
+— 22 of 24 checklist items, verified against live infrastructure rather than
+asserted. It also spent **44.7% of its budget on inter-node coordination during a
+run with no other nodes**, cached a "no Docker" finding for eleven hours after
+Docker was installed (~$77 of elaborate workarounds), and shipped no way to see
+what it was doing.
+
+The loop is a weekend of work. The discipline is not, and fractal's is good — the
+rule *"no box is ticked on a verification that did not happen"* held for 28
+iterations under budget pressure. This project keeps that and fixes the rest.
+
+## Related, outside this directory
+
+- `~/Projects/agent-reviews` — code-level review of 23 open-source agents. The
+  prior art for every design question here, cited inline in `SPEC.md` as
+  `[agent]`. Also holds the SWE-bench rig that can benchmark this once it runs.
+- `~/Projects/llm-backends` — the transport layer. Six API backends, three CLI
+  backends, one registry. `SPEC.md` §12 takes this as given and specifies only
+  the agent layer above it.
+- `~/Projects/LLM-Remote-Runner` — a working two-implementation adapter seam in
+  TypeScript. Reference for the interface shape, not a dependency.
+
+## Next
+
+`SPEC.md` §14. Read `mini-SWE-agent` first, then build the smallest loop that can
+be *measured* — PREPARE → EXECUTE → COMMIT, no PLAN, no REVIEW — and run it under
+`agent-reviews`' existing runner contract. If a three-step loop cannot beat
+mini-SWE-agent on identical instances, model and scorer, nothing else in the spec
+matters.
