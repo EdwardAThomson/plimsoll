@@ -245,6 +245,7 @@ def run_loop(
     sleep: Callable[[float], None] = time.sleep,
     stall_window: int = stall.DEFAULT_STALL_WINDOW,
     executor: Executor | None = None,
+    clock: Callable[[], int] | None = None,
 ) -> str:
     """Drive the run item by item until done, halted, or told otherwise.
 
@@ -273,7 +274,9 @@ def run_loop(
 
     ``executor`` (SPEC.md §16) is forwarded to every ``run_item``; ``None``
     means each item builds the default ``LoopExecutor`` over ``backend`` —
-    the pre-seam behaviour, unchanged.
+    the pre-seam behaviour, unchanged. ``clock`` (1b-11) is forwarded too:
+    the per-step heartbeat that keeps a live claim from being reclaimed by
+    the next driver's startup sweep. ``None`` beats with the frozen ``now``.
 
     Open runs only: after every completed item attempt, ``stall.check_stall``
     compares the last ``stall_window`` attempts against what they yielded and
@@ -333,6 +336,7 @@ def run_loop(
                 control=poll_control,
                 sleep=sleep,
                 executor=executor,
+                clock=clock,
             )
         except bounds.IterationBudgetExhausted:
             # A refusal, not an ending: nothing was claimed, and the run row
@@ -360,6 +364,7 @@ def resume(
     control_root: str | Path | None = None,
     sleep: Callable[[float], None] = time.sleep,
     executor: Executor | None = None,
+    clock: Callable[[], int] | None = None,
 ) -> str:
     """Carry on from queue state. No item or step arguments — the queue knows.
 
@@ -381,4 +386,5 @@ def resume(
         control_root=control_root,
         sleep=sleep,
         executor=executor,
+        clock=clock,
     )

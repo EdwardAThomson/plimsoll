@@ -138,7 +138,7 @@ boundary, not two `Backend`s:
 
 ## Phase 2 — Deferred 1a hardening
 
-- [ ] **1b-11. Claim expiry and stale-claim reclaim** (§3)
+- [x] **1b-11. Claim expiry and stale-claim reclaim** (§3)
   Heartbeats on `running`, reclaim on restart, worktree reset to the last item
   commit before retry, dead attempt recorded as `failed`.
   *verify:* `scripts/py.sh -m pytest tests/test_claim_expiry.py -q`

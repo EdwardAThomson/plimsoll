@@ -674,6 +674,7 @@ def run_item(
     control: Callable[[], str | None] | None = None,
     sleep: Callable[[float], None] = time.sleep,
     executor: Executor | None = None,
+    clock: Callable[[], int] | None = None,
 ) -> str:
     """Drive one ready item through the three steps; return its final state.
 
@@ -713,6 +714,13 @@ def run_item(
     ``empty extraction: <raw response>`` in the attempt's error field — riding
     the same breaker as a failed verify: retry from the last commit, then
     ``blocked`` with the mismatch on record.
+
+    ``clock`` (SPEC.md §3, 1b-11) is read once after each step that ran in
+    the ``running`` state to refresh the claim's heartbeat — step-boundary
+    granularity is the finest the executor seam allows, since a delegate
+    step owns its own interior (§16). ``None`` beats with the frozen
+    ``now``: correct for closed replays, where nothing is concurrent enough
+    to reclaim.
     """
     root = Path(root)
     if executor is None:
@@ -739,7 +747,9 @@ def run_item(
         (item_id,),
     ).fetchone()
 
-    queue.claim(conn, path, item_id, claim_id=claim_id or f"loop-{item_id}", now=now)
+    cid = claim_id or f"loop-{item_id}"
+    beat_now = clock if clock is not None else (lambda: now)
+    queue.claim(conn, path, item_id, claim_id=cid, now=now)
     attempt = queue.start_attempt(conn, path, item_id, started_at=now, model=model)
     if prior is not None:
         # Any ended attempt makes this a retry — reset, reclaimed or failed —
@@ -783,9 +793,18 @@ def run_item(
     transport = 0
     results: list[StepResult] = []
 
-    def step_done(result: StepResult) -> None:
-        """Fold one step into the item's running spend and transport record."""
+    def step_done(result: StepResult, *, beat: bool = True) -> None:
+        """Fold one step into the item's running spend and transport record.
+
+        ``beat`` refreshes the claim's heartbeat (1b-11): a surviving step is
+        this worker's proof of life, so ``reclaim_stale`` on a restarted
+        driver never steals a claim that is still being worked. COMMIT sets
+        it False — that step runs in ``verifying``, which the reclaim scan
+        never touches and ``queue.heartbeat`` rejects.
+        """
         nonlocal spent, transport
+        if beat:
+            queue.heartbeat(conn, item_id, claim_id=cid, now=beat_now())
         results.append(result)
         spent += sum(u.cost_usd for u in result.usages)
         transport += result.transport_retries
@@ -993,7 +1012,7 @@ def run_item(
         # Also still in 'verifying': the tick was never granted, so a mute
         # COMMIT step is an ordinary recorded failure, not a retraction.
         return record_empty(exc, from_running=False)
-    step_done(commit_step)
+    step_done(commit_step, beat=False)
     if spent > cost_cap:
         # Still in 'verifying' — the tick was never granted, so the abort is
         # an ordinary recorded failure, not a retraction.

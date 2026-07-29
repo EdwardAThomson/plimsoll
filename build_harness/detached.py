@@ -372,6 +372,9 @@ def main(argv: list[str] | None = None) -> int:
                 model=args.model,
                 control_root=state_root,
                 executor=executor,
+                # A live clock, not the frozen ``now``: each step boundary
+                # re-reads it so the heartbeat actually advances (1b-11).
+                clock=lambda: int(time.time()),
             )
     finally:
         conn.close()
