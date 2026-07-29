@@ -40,6 +40,13 @@ Practical consequences when designing a feature that "should emit an event":
   by the same `read_events`. Consumers of the run stream must not wait for
   `watcher.heartbeat` there; watch-the-watcher goes through
   `watcher.watcher_heartbeat_status` (fresh|stale|missing).
+- **Order by `seq`, never by timestamps.** Deterministic drivers and test
+  fixtures pin one fixed clock for the whole run, so every `recorded_at` /
+  `at` value is identical — a consumer that sorts or windows by timestamp
+  cannot tell "before" from "after" there. The event table's `seq` is the
+  only ordering that survives; derived signals (e.g. stall detection's
+  "did a result land after this attempt?") must be computed over `seq`
+  spans of the event stream, not over row timestamps.
 - **When the operator's plan itself mandates a new type** (core-plan #16b
   added `loop.heartbeat` after SCHEMA.md was written), the addition is
   legitimate: extend `EVENT_TYPES`, and — because the CHECK is baked into

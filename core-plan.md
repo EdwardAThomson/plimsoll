@@ -201,7 +201,7 @@ Ordering is load-bearing. Do not start an item whose dependencies are unticked.
   *verify:* `scripts/e2e_closed.sh`
   *deps:* 12, 14, 15, 16, 18
 
-- [ ] **20. End-to-end open run**
+- [x] **20. End-to-end open run**
   One research prompt with a knowable answer → frontier grows, `FINDINGS.md`
   separates established from ruled out, stall detection fires when fed
   something unreachable.

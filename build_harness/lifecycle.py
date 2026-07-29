@@ -40,7 +40,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from build_harness import bounds, loop, queue
+from build_harness import bounds, loop, queue, stall
 from build_harness.db import HARNESS_DIR, ensure_state_dir
 from build_harness.events import append_event
 from build_harness.turn import Backend
@@ -236,6 +236,7 @@ def run_loop(
     ttl_s: int = CLAIM_TTL_S,
     control_root: str | Path | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    stall_window: int = stall.DEFAULT_STALL_WINDOW,
 ) -> str:
     """Drive the run item by item until done, halted, or told otherwise.
 
@@ -256,11 +257,18 @@ def run_loop(
 
     ``control_root`` is where ``.harness/control`` lives — defaults to
     ``root``, the production layout; tests keep state beside the worktree.
+
+    Open runs only: after every completed item attempt, ``stall.check_stall``
+    compares the last ``stall_window`` attempts against what they yielded and
+    emits ``stall.detected`` when they were dry — detection, never a stop
+    (SPEC.md §3). The closed-run path is untouched.
     """
     root = Path(root)
     control_root = root if control_root is None else Path(control_root)
-    if _run_row(conn, run_id)[0] is not None:
+    run_row = _run_row(conn, run_id)
+    if run_row[0] is not None:
         raise RunAlreadyEnded(f"run {run_id!r} already ended; use a new run")
+    mode = run_row[1]
     _emit_run_started_once(conn, path, run_id)
     _beat(conn, path, run_id)
     queue.reclaim_stale(conn, path, run_id, now=now, ttl_s=ttl_s)
@@ -315,6 +323,8 @@ def run_loop(
         if state == "paused":
             clear_control(control_root)
             return "paused"
+        if mode == "open":
+            stall.check_stall(conn, path, run_id, window=stall_window)
 
 
 def resume(
