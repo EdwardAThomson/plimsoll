@@ -1,0 +1,780 @@
+"""PLAN and freeze — checklist.yaml → item/verify_cmd/item_dep, frozen=1
+(core-plan #9, SCHEMA.md §§1–2).
+
+One model turn against the seam (`turn.Turn`), one tool: the model must call
+``emit_checklist`` with structured arguments; the harness validates them,
+renders ``checklist.yaml``, loads the rows, and freezes. From that moment
+**SQLite is authoritative and the file is a rendering** (§2) — which is what
+makes "the model cannot tick a box" true rather than aspirational.
+
+Decisions scoped to this item:
+
+- **Ids and ordinals are mechanical.** The model emits statements and
+  dependencies *as indices into its own list* (earlier entries only); the
+  harness assigns ``i_<12 hex>`` ids (derived from run_id + ordinal, so faux
+  runs are byte-stable) and ``ordinal`` = list position. The model never
+  invents an id, so it cannot collide, dangle, or cycle by construction —
+  yet all five §2 fatal validations are still implemented and run on every
+  checklist (defense in depth, and `validate_checklist` is source-agnostic
+  so a hand-built checklist gets the same scrutiny).
+- **The five validations are typed fatal errors**, one class each, quoted
+  from SCHEMA.md §2: unique ids / resolving deps, no cycles, agent items
+  carry a verify command, ``bears_on`` non-empty on open runs, ``ordinal``
+  topological.
+- **YAML is hand-rendered** with JSON-quoted scalars (JSON strings are valid
+  YAML) — no PyYAML dependency, consistent with the survey stamp parser.
+  The stamp is ``interpret.render_stamp(regenerable=False)``, which
+  ``survey.parse_stamp`` round-trips, so a later SURVEY classifies the file
+  generated and the fail-safe overwrite rule keeps working.
+- **Freeze is storage-enforced.** ``load_checklist`` inserts and freezes in
+  one transaction; the schema-v3 triggers (db.py) make any later insert,
+  delete, or statement/ordinal/verify change a database error, not an API
+  courtesy.
+
+``grow_frontier`` (core-plan #20) is the open-run counterpart: on an open run
+rows may be added post-freeze (SCHEMA.md §1), but only through the same five
+validations run on the merged set, with ``bears_on`` required and the
+dead-end ledger (ruled-out findings) read first.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from build_harness.interpret import (
+    InterpretResult,
+    RefusingHumanOverwrite,
+    render_stamp,
+)
+from build_harness.survey import parse_stamp
+from build_harness.turn import Backend, Turn, Usage
+
+CHECKLIST_FILENAME = "checklist.yaml"
+
+ITEM_KINDS = ("build", "inquiry")
+ITEM_OWNERS = ("agent", "HUMAN")
+
+EMIT_CHECKLIST_TOOL: dict[str, Any] = {
+    "name": "emit_checklist",
+    "description": (
+        "Emit the run checklist derived from the spec. Items are ordered: "
+        "list an item only after everything it depends on, and give deps as "
+        "zero-based indices of earlier items in this same list. Every "
+        "agent-owned item needs at least one runnable verify command that "
+        "would fail if the work were not done."
+    ),
+    "input_schema": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["statement", "kind", "owner", "verify"],
+                    "properties": {
+                        "statement": {
+                            "type": "string",
+                            "description": "One line, imperative.",
+                        },
+                        "kind": {"type": "string", "enum": list(ITEM_KINDS)},
+                        "owner": {"type": "string", "enum": list(ITEM_OWNERS)},
+                        "bears_on": {
+                            "type": "string",
+                            "description": (
+                                "How this item serves the goal. Required on open runs."
+                            ),
+                        },
+                        "deps": {
+                            "type": "array",
+                            "items": {"type": "integer"},
+                            "description": (
+                                "Zero-based indices of earlier items this one depends on."
+                            ),
+                        },
+                        "verify": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["command"],
+                                "properties": {
+                                    "command": {"type": "string"},
+                                    "negative_control": {
+                                        "type": "string",
+                                        "description": (
+                                            "Command that must exit non-zero; "
+                                            "omit if not yet built."
+                                        ),
+                                    },
+                                    "assertion_regex": {
+                                        "type": "string",
+                                        "description": (
+                                            "Extracts a count from stdout."
+                                        ),
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    },
+}
+
+
+class PlanError(Exception):
+    """Base for PLAN failures — always typed, never a silent fallback."""
+
+
+class MissingToolCall(PlanError):
+    """The backend reply carried no ``emit_checklist`` tool call."""
+
+
+class MalformedChecklistCall(PlanError):
+    """``emit_checklist`` arguments do not satisfy the tool contract."""
+
+
+class ChecklistValidationError(PlanError):
+    """Base for the five §2 fatal validations."""
+
+
+class DuplicateItemId(ChecklistValidationError):
+    """Validation 1: every ``id`` unique."""
+
+
+class DanglingDependency(ChecklistValidationError):
+    """Validation 1: every ``deps`` entry resolves."""
+
+
+class DependencyCycle(ChecklistValidationError):
+    """Validation 2: no dependency cycles."""
+
+
+class MissingVerifyCommand(ChecklistValidationError):
+    """Validation 3: every ``agent`` item has at least one ``verify.command``."""
+
+
+class MissingBearsOn(ChecklistValidationError):
+    """Validation 4: ``bears_on`` non-empty on open runs."""
+
+
+class OrdinalNotTopological(ChecklistValidationError):
+    """Validation 5: ``ordinal`` is a topological order consistent with ``deps``."""
+
+
+class ClosedRunGrowth(PlanError):
+    """Frontier growth is for open runs; a closed checklist is frozen whole.
+
+    The db-level trigger is the backstop; this is the message. (SCHEMA.md §1:
+    on an open run "the goal is frozen and rows may be added".)
+    """
+
+
+class RuledOutStatement(PlanError):
+    """The new item's statement verbatim-matches a ruled-out claim.
+
+    SCHEMA.md §1: the dead-end ledger is ``status='ruled_out'``, read before
+    the frontier grows — "without it a long run rediscovers the same
+    obstruction indefinitely".
+    """
+
+
+@dataclass(frozen=True)
+class VerifySpec:
+    """One ``verify_cmd`` row: command required, controls optional."""
+
+    command: str
+    negative_control: str | None = None
+    assertion_regex: str | None = None
+
+
+@dataclass(frozen=True)
+class ChecklistItem:
+    """One ``item`` row plus its deps and verifies, ids already assigned."""
+
+    id: str
+    ordinal: int
+    statement: str
+    kind: str  # "build" | "inquiry"
+    owner: str  # "agent" | "HUMAN"
+    bears_on: str
+    deps: tuple[str, ...]
+    verify: tuple[VerifySpec, ...]
+
+
+@dataclass(frozen=True)
+class Checklist:
+    mode: str  # "closed" | "open"
+    items: tuple[ChecklistItem, ...]
+
+
+@dataclass(frozen=True)
+class PlanResult:
+    checklist: Checklist
+    checklist_path: Path
+    usage: Usage
+
+
+def item_id(run_id: str, ordinal: int) -> str:
+    """Mechanical ``i_<12 hex>``: derived, deterministic, never model-chosen."""
+    digest = hashlib.sha256(f"{run_id}:item:{ordinal}".encode()).hexdigest()
+    return f"i_{digest[:12]}"
+
+
+def verify_cmd_id(item: str, index: int) -> str:
+    digest = hashlib.sha256(f"{item}:verify:{index}".encode()).hexdigest()
+    return f"v_{digest[:12]}"
+
+
+def validate_checklist(checklist: Checklist) -> None:
+    """Run the five SCHEMA.md §2 fatal validations, in order, source-agnostic.
+
+    Raises the matching typed error on the first violation. ``plan()`` builds
+    checklists that cannot trip 1, 2, or 5 (ids and ordinals are mechanical),
+    but a checklist constructed any other way gets the same scrutiny.
+    """
+    # 1. every id unique; every deps entry resolves
+    ids: set[str] = set()
+    for item in checklist.items:
+        if item.id in ids:
+            raise DuplicateItemId(f"duplicate item id {item.id!r}")
+        ids.add(item.id)
+    by_id = {item.id: item for item in checklist.items}
+    for item in checklist.items:
+        for dep in item.deps:
+            if dep not in ids:
+                raise DanglingDependency(
+                    f"item {item.id!r} depends on unknown id {dep!r}"
+                )
+
+    # 2. no dependency cycles (iterative DFS, three-color)
+    state: dict[str, int] = {}  # 0 unvisited implicit, 1 in-stack, 2 done
+    for root_item in checklist.items:
+        if state.get(root_item.id):
+            continue
+        stack: list[tuple[str, int]] = [(root_item.id, 0)]
+        state[root_item.id] = 1
+        while stack:
+            node, next_dep = stack[-1]
+            deps = by_id[node].deps
+            if next_dep < len(deps):
+                stack[-1] = (node, next_dep + 1)
+                dep = deps[next_dep]
+                mark = state.get(dep, 0)
+                if mark == 1:
+                    raise DependencyCycle(f"dependency cycle through {dep!r}")
+                if mark == 0:
+                    state[dep] = 1
+                    stack.append((dep, 0))
+            else:
+                state[node] = 2
+                stack.pop()
+
+    # 3. every agent item has at least one verify.command
+    for item in checklist.items:
+        if item.owner == "agent" and not any(v.command.strip() for v in item.verify):
+            raise MissingVerifyCommand(
+                f"agent item {item.id!r} ({item.statement!r}) has no verify command"
+            )
+
+    # 4. bears_on non-empty on open runs
+    if checklist.mode == "open":
+        for item in checklist.items:
+            if not item.bears_on.strip():
+                raise MissingBearsOn(
+                    f"item {item.id!r} has empty bears_on on an open run"
+                )
+
+    # 5. ordinal is a topological order consistent with deps
+    for item in checklist.items:
+        for dep in item.deps:
+            if by_id[dep].ordinal >= item.ordinal:
+                raise OrdinalNotTopological(
+                    f"item {item.id!r} (ordinal {item.ordinal}) depends on "
+                    f"{dep!r} (ordinal {by_id[dep].ordinal})"
+                )
+
+
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise MalformedChecklistCall(message)
+
+
+def _str_field(obj: dict[str, Any], key: str, where: str) -> str:
+    value = obj.get(key)
+    _require(
+        isinstance(value, str) and value.strip() != "",
+        f"{where}: missing or empty '{key}'",
+    )
+    return value.strip()
+
+
+def _parse_verifies(raw: dict[str, Any], where: str) -> tuple[VerifySpec, ...]:
+    """Validate one raw item's ``verify`` list — shared by plan and growth."""
+    verifies: list[VerifySpec] = []
+    raw_verify = raw.get("verify") or []
+    _require(isinstance(raw_verify, list), f"{where}: verify must be a list")
+    for v_index, raw_v in enumerate(raw_verify):
+        v_where = f"{where}.verify[{v_index}]"
+        _require(isinstance(raw_v, dict), f"{v_where} must be an object")
+        command = _str_field(raw_v, "command", v_where)
+        negative_control = raw_v.get("negative_control")
+        assertion_regex = raw_v.get("assertion_regex")
+        for name, value in (
+            ("negative_control", negative_control),
+            ("assertion_regex", assertion_regex),
+        ):
+            _require(
+                value is None or (isinstance(value, str) and value.strip() != ""),
+                f"{v_where}: {name} must be a non-empty string when present",
+            )
+        verifies.append(
+            VerifySpec(
+                command=command,
+                negative_control=(
+                    negative_control.strip() if negative_control else None
+                ),
+                assertion_regex=(
+                    assertion_regex.strip() if assertion_regex else None
+                ),
+            )
+        )
+    return tuple(verifies)
+
+
+def _build_checklist(args: dict[str, Any], mode: str, run_id: str) -> Checklist:
+    """Validate ``emit_checklist`` arguments and assign mechanical ids/ordinals.
+
+    Deps arrive as indices into the same list and must point at *earlier*
+    entries — the model never names an id, so the id-level failure modes are
+    unreachable from here (and still checked in ``validate_checklist``).
+    """
+    raw_items = args.get("items")
+    _require(isinstance(raw_items, list) and len(raw_items) > 0, "'items' must be a non-empty list")
+
+    items: list[ChecklistItem] = []
+    for position, raw in enumerate(raw_items):
+        where = f"items[{position}]"
+        _require(isinstance(raw, dict), f"{where} must be an object")
+        statement = _str_field(raw, "statement", where)
+        kind = _str_field(raw, "kind", where)
+        _require(kind in ITEM_KINDS, f"{where}: kind must be one of {ITEM_KINDS}, got {kind!r}")
+        owner = _str_field(raw, "owner", where)
+        _require(
+            owner in ITEM_OWNERS, f"{where}: owner must be one of {ITEM_OWNERS}, got {owner!r}"
+        )
+        bears_on = raw.get("bears_on") or ""
+        _require(isinstance(bears_on, str), f"{where}: bears_on must be a string")
+
+        dep_ids: list[str] = []
+        raw_deps = raw.get("deps") or []
+        _require(isinstance(raw_deps, list), f"{where}: deps must be a list")
+        for dep in raw_deps:
+            _require(
+                isinstance(dep, int) and not isinstance(dep, bool),
+                f"{where}: deps entries must be integers (indices), got {dep!r}",
+            )
+            _require(
+                0 <= dep < position,
+                f"{where}: dep index {dep} must point at an earlier item",
+            )
+            dep_ids.append(item_id(run_id, dep))
+        _require(
+            len(dep_ids) == len(set(dep_ids)), f"{where}: deps repeat an index"
+        )
+
+        verifies = _parse_verifies(raw, where)
+
+        items.append(
+            ChecklistItem(
+                id=item_id(run_id, position),
+                ordinal=position,
+                statement=statement,
+                kind=kind,
+                owner=owner,
+                bears_on=bears_on.strip(),
+                deps=tuple(dep_ids),
+                verify=tuple(verifies),
+            )
+        )
+
+    return Checklist(mode=mode, items=tuple(items))
+
+
+def _q(value: str) -> str:
+    """JSON-quote a scalar — a JSON string is valid YAML, no PyYAML taken."""
+    return json.dumps(value)
+
+
+def render_checklist_yaml(checklist: Checklist) -> str:
+    """The SCHEMA.md §2 ``checklist.yaml`` body (stamp excluded)."""
+    lines = [f"mode: {checklist.mode}", "items:"]
+    for item in checklist.items:
+        deps = "[" + ", ".join(_q(d) for d in item.deps) + "]"
+        lines += [
+            f"  - id: {item.id}",
+            f"    statement: {_q(item.statement)}",
+            f"    kind: {item.kind}",
+            f"    owner: {item.owner}",
+            f"    bears_on: {_q(item.bears_on)}",
+            f"    deps: {deps}",
+            "    verify:",
+        ]
+        for v in item.verify:
+            lines.append(f"      - command: {_q(v.command)}")
+            if v.negative_control is not None:
+                lines.append(f"        negative_control: {_q(v.negative_control)}")
+            if v.assertion_regex is not None:
+                lines.append(f"        assertion_regex: {_q(v.assertion_regex)}")
+        if not item.verify:
+            lines[-1] = "    verify: []"
+    return "\n".join(lines) + "\n"
+
+
+def _write_stamped(path: Path, stamp: str, body: str) -> None:
+    """§2 fail-safe: an existing file without a valid stamp is human ⇒ read-only."""
+    if path.exists() and parse_stamp(path.read_text(encoding="utf-8")) is None:
+        raise RefusingHumanOverwrite(
+            f"{path} exists without a valid provenance stamp — human-authored, read-only"
+        )
+    path.write_text(stamp + "\n" + body, encoding="utf-8")
+
+
+def load_checklist(
+    conn: sqlite3.Connection,
+    run_id: str,
+    checklist: Checklist,
+    *,
+    created_at: int,
+) -> None:
+    """Insert ``item``/``verify_cmd``/``item_dep`` rows and freeze — one transaction.
+
+    Rows land ``state='pending'``, ``frozen=0``; the final statement of the
+    same transaction flips ``frozen=1``, after which the schema-v3 triggers
+    make the checklist immutable. ``created_at`` is passed in, never clocked
+    here.
+    """
+    with conn:
+        for item in checklist.items:
+            conn.execute(
+                "INSERT INTO item (id, run_id, ordinal, statement, kind, owner,"
+                " bears_on, state, consecutive_failures, frozen, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, 0, ?)",
+                (
+                    item.id,
+                    run_id,
+                    item.ordinal,
+                    item.statement,
+                    item.kind,
+                    item.owner,
+                    item.bears_on,
+                    created_at,
+                ),
+            )
+        # verify_cmd/item_dep after all items: deps reference sibling rows.
+        for item in checklist.items:
+            for dep in item.deps:
+                conn.execute(
+                    "INSERT INTO item_dep (item_id, depends_on) VALUES (?, ?)",
+                    (item.id, dep),
+                )
+            for v_index, v in enumerate(item.verify):
+                conn.execute(
+                    "INSERT INTO verify_cmd (id, item_id, command,"
+                    " negative_control, assertion_regex) VALUES (?, ?, ?, ?, ?)",
+                    (
+                        verify_cmd_id(item.id, v_index),
+                        item.id,
+                        v.command,
+                        v.negative_control,
+                        v.assertion_regex,
+                    ),
+                )
+        freeze_checklist(conn, run_id)
+
+
+def freeze_checklist(conn: sqlite3.Connection, run_id: str) -> None:
+    """Set ``frozen=1`` on all of the run's items (0→1 is the allowed direction)."""
+    conn.execute("UPDATE item SET frozen = 1 WHERE run_id = ?", (run_id,))
+
+
+def _render_prompt(prompt: str, interpretation: InterpretResult) -> str:
+    acceptance = "\n".join(
+        f"- {e.criterion} — verified by: {e.command}" for e in interpretation.acceptance
+    )
+    return (
+        "You are the PLAN step of an autonomous build harness. Derive the "
+        "run checklist from the spec below, then call emit_checklist exactly "
+        "once. Order items so every dependency comes earlier in the list; "
+        "give deps as zero-based indices of earlier items. Every agent item "
+        "must carry at least one verify command that fails when the work is "
+        "not done. The checklist will be frozen: plan the whole run now.\n\n"
+        f"Mode: {interpretation.mode} — {interpretation.mode_reason}\n\n"
+        f"Goal:\n{interpretation.goal}\n\n"
+        f"Acceptance:\n{acceptance}\n\n"
+        f"Operator prompt:\n{prompt}"
+    )
+
+
+def plan(
+    prompt: str,
+    interpretation: InterpretResult,
+    backend: Backend,
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    root: Path,
+    generated_at: str,
+    created_at: int,
+    model: str = "faux-1",
+) -> PlanResult:
+    """Drive one turn, validate, render ``checklist.yaml``, load, freeze.
+
+    Validation precedes every side effect: an invalid checklist writes no
+    file and no rows. The write itself follows the stamped-write discipline —
+    an existing unstamped ``checklist.yaml`` is human-authored and refused.
+    """
+    root = Path(root)
+
+    turn = Turn(backend=backend, model=model, tools=[EMIT_CHECKLIST_TOOL])
+    turn.add_user(_render_prompt(prompt, interpretation))
+    response = turn.send()
+
+    call = next((c for c in response.tool_calls if c.name == "emit_checklist"), None)
+    if call is None:
+        raise MissingToolCall(
+            "backend reply carried no emit_checklist tool call "
+            f"(finish_reason={response.finish_reason!r})"
+        )
+
+    checklist = _build_checklist(call.arguments, interpretation.mode, run_id)
+    validate_checklist(checklist)
+
+    checklist_path = root / CHECKLIST_FILENAME
+    stamp = render_stamp(run_id, generated_at, regenerable=False)
+    _write_stamped(checklist_path, stamp, render_checklist_yaml(checklist))
+    load_checklist(conn, run_id, checklist, created_at=created_at)
+
+    return PlanResult(
+        checklist=checklist, checklist_path=checklist_path, usage=response.usage
+    )
+
+
+# --- frontier growth (core-plan #20, open runs only) -------------------------
+
+
+@dataclass(frozen=True)
+class GrowthResult:
+    """What growth added, and the dead-end ledger it consulted first."""
+
+    added: tuple[ChecklistItem, ...]
+    ledger: tuple[str, ...]
+
+
+def _existing_checklist(conn: sqlite3.Connection, run_id: str, mode: str) -> Checklist:
+    """Rebuild the run's checklist from the authoritative rows (SCHEMA.md §2)."""
+    items: list[ChecklistItem] = []
+    for iid, ordinal, statement, kind, owner, bears_on in conn.execute(
+        "SELECT id, ordinal, statement, kind, owner, bears_on FROM item"
+        " WHERE run_id = ? ORDER BY ordinal",
+        (run_id,),
+    ).fetchall():
+        deps = tuple(
+            dep
+            for (dep,) in conn.execute(
+                "SELECT depends_on FROM item_dep WHERE item_id = ?", (iid,)
+            )
+        )
+        # rowid order is insertion order; verify ids are hashes, so ORDER BY
+        # id would scramble the authored sequence (same as loop._pinned).
+        verify = tuple(
+            VerifySpec(
+                command=command,
+                negative_control=negative_control,
+                assertion_regex=assertion_regex,
+            )
+            for command, negative_control, assertion_regex in conn.execute(
+                "SELECT command, negative_control, assertion_regex FROM verify_cmd"
+                " WHERE item_id = ? ORDER BY rowid",
+                (iid,),
+            )
+        )
+        items.append(
+            ChecklistItem(
+                id=iid,
+                ordinal=ordinal,
+                statement=statement,
+                kind=kind,
+                owner=owner,
+                bears_on=bears_on or "",
+                deps=deps,
+                verify=verify,
+            )
+        )
+    return Checklist(mode=mode, items=tuple(items))
+
+
+def ruled_out_ledger(conn: sqlite3.Connection, run_id: str) -> tuple[str, ...]:
+    """The dead-end ledger: every ruled-out claim, in recorded order."""
+    return tuple(
+        claim
+        for (claim,) in conn.execute(
+            "SELECT claim FROM finding WHERE run_id = ? AND status = 'ruled_out'"
+            " ORDER BY recorded_at, id",
+            (run_id,),
+        )
+    )
+
+
+def grow_frontier(
+    conn: sqlite3.Connection,
+    path: Path,
+    run_id: str,
+    raw_items: list[dict[str, Any]],
+    *,
+    root: Path,
+    generated_at: str,
+    created_at: int,
+) -> GrowthResult:
+    """Add items to an open run's frontier; the ledger is read first.
+
+    ``raw_items`` take the ``emit_checklist`` item shape, except ``deps``
+    entries may be existing item **ids** (strings) as well as zero-based
+    indices of *earlier* entries in ``raw_items``. Refusals, in order:
+
+    - the run is closed (``ClosedRunGrowth`` — the db trigger is the backstop,
+      this is the doctrine);
+    - a statement verbatim-matches a ruled-out claim (``RuledOutStatement`` —
+      SCHEMA.md §1's dead-end ledger, read before the frontier grows);
+    - the merged checklist fails any of the five §2 validations — including
+      ``bears_on`` non-empty on every item ("items that cannot state it do
+      not enter the frontier") — run on existing + new together, so growth
+      gets the same scrutiny as the freeze.
+
+    Validation precedes every side effect. New rows land ``state='pending'``
+    and are frozen in the same transaction (on an open run frozen means the
+    row's statement/ordinal/verify are immutable, not that the set is
+    closed); ``checklist.yaml`` is re-rendered whole afterwards — SQLite is
+    authoritative and the file is a rendering (§2). The returned ledger is
+    what was consulted, so the caller can show it was fed forward.
+    """
+    root = Path(root)
+    row = conn.execute("SELECT mode FROM run WHERE id = ?", (run_id,)).fetchone()
+    if row is None:
+        raise PlanError(f"no run {run_id!r}")
+    (mode,) = row
+    if mode != "open":
+        raise ClosedRunGrowth(
+            f"run {run_id!r} is closed; its checklist froze whole at PLAN"
+        )
+    _require(
+        isinstance(raw_items, list) and len(raw_items) > 0,
+        "grow_frontier needs a non-empty list of items",
+    )
+
+    ledger = ruled_out_ledger(conn, run_id)
+    ruled_out = set(ledger)
+    existing = _existing_checklist(conn, run_id, mode)
+    base = existing.items[-1].ordinal + 1 if existing.items else 0
+
+    new_items: list[ChecklistItem] = []
+    for position, raw in enumerate(raw_items):
+        where = f"items[{position}]"
+        _require(isinstance(raw, dict), f"{where} must be an object")
+        statement = _str_field(raw, "statement", where)
+        if statement in ruled_out:
+            raise RuledOutStatement(
+                f"{where}: {statement!r} is on the dead-end ledger (ruled out)"
+            )
+        kind = _str_field(raw, "kind", where)
+        _require(kind in ITEM_KINDS, f"{where}: kind must be one of {ITEM_KINDS}, got {kind!r}")
+        owner = _str_field(raw, "owner", where)
+        _require(
+            owner in ITEM_OWNERS, f"{where}: owner must be one of {ITEM_OWNERS}, got {owner!r}"
+        )
+        bears_on = raw.get("bears_on") or ""
+        _require(isinstance(bears_on, str), f"{where}: bears_on must be a string")
+
+        dep_ids: list[str] = []
+        raw_deps = raw.get("deps") or []
+        _require(isinstance(raw_deps, list), f"{where}: deps must be a list")
+        for dep in raw_deps:
+            if isinstance(dep, int) and not isinstance(dep, bool):
+                _require(
+                    0 <= dep < position,
+                    f"{where}: dep index {dep} must point at an earlier new item",
+                )
+                dep_ids.append(item_id(run_id, base + dep))
+            else:
+                _require(
+                    isinstance(dep, str) and dep.strip() != "",
+                    f"{where}: deps entries must be indices or existing item ids,"
+                    f" got {dep!r}",
+                )
+                dep_ids.append(dep)
+        _require(len(dep_ids) == len(set(dep_ids)), f"{where}: deps repeat")
+
+        new_items.append(
+            ChecklistItem(
+                id=item_id(run_id, base + position),
+                ordinal=base + position,
+                statement=statement,
+                kind=kind,
+                owner=owner,
+                bears_on=bears_on.strip(),
+                deps=tuple(dep_ids),
+                verify=_parse_verifies(raw, where),
+            )
+        )
+
+    merged = Checklist(mode=mode, items=existing.items + tuple(new_items))
+    validate_checklist(merged)
+
+    with conn:
+        for item in new_items:
+            conn.execute(
+                "INSERT INTO item (id, run_id, ordinal, statement, kind, owner,"
+                " bears_on, state, consecutive_failures, frozen, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, 0, ?)",
+                (
+                    item.id,
+                    run_id,
+                    item.ordinal,
+                    item.statement,
+                    item.kind,
+                    item.owner,
+                    item.bears_on,
+                    created_at,
+                ),
+            )
+        # deps/verify while the new rows are still frozen=0 — the v3 triggers
+        # forbid attaching either to a frozen item; freeze closes the gap.
+        for item in new_items:
+            for dep in item.deps:
+                conn.execute(
+                    "INSERT INTO item_dep (item_id, depends_on) VALUES (?, ?)",
+                    (item.id, dep),
+                )
+            for v_index, v in enumerate(item.verify):
+                conn.execute(
+                    "INSERT INTO verify_cmd (id, item_id, command,"
+                    " negative_control, assertion_regex) VALUES (?, ?, ?, ?, ?)",
+                    (
+                        verify_cmd_id(item.id, v_index),
+                        item.id,
+                        v.command,
+                        v.negative_control,
+                        v.assertion_regex,
+                    ),
+                )
+        freeze_checklist(conn, run_id)
+
+    stamp = render_stamp(run_id, generated_at, regenerable=False)
+    _write_stamped(root / CHECKLIST_FILENAME, stamp, render_checklist_yaml(merged))
+    return GrowthResult(added=tuple(new_items), ledger=ledger)

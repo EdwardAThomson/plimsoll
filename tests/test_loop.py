@@ -1,0 +1,406 @@
+"""Per-item loop (core-plan #11): fresh session per step, explicit payloads.
+
+Faux backend, tmp git repo. The item's own verify contract: one item produces
+exactly one commit, and a large read in PREPARE does NOT appear in COMMIT's
+payload — the SPEC.md §4 leak-proofing asserted against the backend's
+recorded calls, not against good intentions.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import subprocess
+
+import pytest
+
+from build_harness import loop, queue
+from build_harness.db import open_db
+from build_harness.events import events_path, read_events
+from build_harness.faux_backend import FauxBackend, text_response, tool_call_response
+from build_harness.loop import (
+    BlockedEntry,
+    NotReady,
+    PathEscapesRoot,
+    PinnedContext,
+    UnknownStep,
+    assemble_payload,
+)
+
+RUN_ID = "r_1234567890ab"
+ITEM = "i_aaaaaaaaaaaa"
+NOW = 1_753_747_200
+
+SENTINEL = "LEAK-SENTINEL-9f3c1d\n" * 200
+
+
+def _git(root, *args):
+    return subprocess.run(
+        ["git", "-C", str(root), *args], capture_output=True, text=True, check=True
+    ).stdout
+
+
+def _commit_count(root):
+    return int(_git(root, "rev-list", "--count", "HEAD").strip())
+
+
+@pytest.fixture
+def repo(tmp_path):
+    """A tmp git repo with its own identity — never the global config's."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _git(root, "init", "-q")
+    _git(root, "config", "user.name", "loop-test")
+    _git(root, "config", "user.email", "loop-test@example.invalid")
+    _git(root, "config", "commit.gpgsign", "false")
+    (root / "README.md").write_text("hello repo\n", encoding="utf-8")
+    (root / "big.txt").write_text(SENTINEL, encoding="utf-8")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "initial")
+    return root
+
+
+@pytest.fixture
+def db(tmp_path):
+    """State store in a sibling dir, so git add -A never sweeps the db."""
+    state = tmp_path / "state"
+    conn = open_db(state)
+    with conn:
+        conn.execute(
+            "INSERT INTO run (id, prompt, mode, goal, disposition, backend, model,"
+            " started_at) VALUES (?, 'p', 'closed', 'build the thing', 'create',"
+            " 'faux', 'faux-1', ?)",
+            (RUN_ID, NOW),
+        )
+    yield conn, events_path(state)
+    conn.close()
+
+
+def _mk_item(
+    conn: sqlite3.Connection,
+    iid: str = ITEM,
+    *,
+    ordinal: int = 0,
+    state: str = "ready",
+    verify: tuple[str, ...] = ("test -f out.txt",),
+    timeout_s: int = 60,
+):
+    with conn:
+        conn.execute(
+            "INSERT INTO item (id, run_id, ordinal, statement, kind, owner, state,"
+            " consecutive_failures, frozen, created_at)"
+            " VALUES (?, ?, ?, ?, 'build', 'agent', ?, 0, 0, ?)",
+            (iid, RUN_ID, ordinal, f"do {iid}", state, NOW),
+        )
+        for index, command in enumerate(verify):
+            conn.execute(
+                "INSERT INTO verify_cmd (id, item_id, command, timeout_s)"
+                " VALUES (?, ?, ?, ?)",
+                (f"v_{iid}_{index}", iid, command, timeout_s),
+            )
+        conn.execute("UPDATE item SET frozen = 1")
+
+
+def _happy_script():
+    """PREPARE (read + note), EXECUTE (write + note), COMMIT (summary)."""
+    return [
+        tool_call_response([("read_file", {"path": "big.txt"})]),
+        text_response("note: write out.txt containing built"),
+        tool_call_response([("write_file", {"path": "out.txt", "content": "built\n"})]),
+        text_response("wrote out.txt"),
+        text_response("summary: out.txt added"),
+    ]
+
+
+def _sessions(backend):
+    """Group recorded backend calls by the step named in their first message."""
+    grouped: dict[str, list[dict]] = {}
+    for call in backend.calls:
+        first = call["messages"][0]["content"]
+        step = next(s for s in loop.STEPS if f"the {s} step" in first)
+        grouped.setdefault(step, []).append(call)
+    return grouped
+
+
+# --- payload assembly -------------------------------------------------------
+
+
+def _pinned(**over):
+    base = dict(
+        goal="build the thing",
+        item_id=ITEM,
+        statement="do it",
+        state="running",
+        verify_commands=("test -f out.txt",),
+        blocked=(),
+    )
+    base.update(over)
+    return PinnedContext(**base)
+
+
+def test_payload_renders_pinned_set():
+    payload = assemble_payload(
+        "PREPARE",
+        _pinned(
+            blocked=(
+                BlockedEntry(item_id="i_b", block_kind="sticky", reason="needs a key"),
+            )
+        ),
+        carry="orientation here",
+    )
+    text = payload.render()
+    assert "build the thing" in text
+    assert f"{ITEM} [running] — do it" in text
+    assert "`test -f out.txt`" in text
+    assert "i_b [sticky]: needs a key" in text
+    assert "orientation here" in text
+
+
+def test_payload_rejects_unknown_step():
+    with pytest.raises(UnknownStep):
+        assemble_payload("REVIEW", _pinned())
+
+
+def test_tool_path_confined_to_root(tmp_path):
+    with pytest.raises(PathEscapesRoot):
+        loop._resolve(tmp_path, "../outside.txt")
+
+
+def test_commit_step_has_no_tools(repo):
+    # Since core-plan #14, a disallowed call is model garbage: refused and fed
+    # back as a requery (never dispatched), not a crash of the loop.
+    backend = FauxBackend(
+        script=[
+            tool_call_response([("write_file", {"path": "x", "content": "y"})]),
+            text_response("summary without tools"),
+        ]
+    )
+    payload = assemble_payload("COMMIT", _pinned(), carry="diff stat")
+    result = loop.run_step(payload, backend, repo, model="faux-1")
+    assert result.text == "summary without tools"
+    assert (result.tool_calls, result.requeries) == (1, 1)
+    assert not (repo / "x").exists(), "COMMIT's refused write was dispatched"
+
+
+# --- the loop ---------------------------------------------------------------
+
+
+def test_one_item_produces_one_commit(repo, db):
+    conn, path = db
+    _mk_item(conn)
+    backend = FauxBackend(script=_happy_script())
+    before = _commit_count(repo)
+
+    state = loop.run_item(conn, path, ITEM, backend, repo, now=NOW)
+
+    assert state == "done"
+    assert _commit_count(repo) == before + 1
+    subject = _git(repo, "log", "-1", "--format=%s").strip()
+    assert subject == f"{ITEM}: do {ITEM}"
+    assert (repo / "out.txt").read_text(encoding="utf-8") == "built\n"
+    db_state, failures = conn.execute(
+        "SELECT state, consecutive_failures FROM item WHERE id = ?", (ITEM,)
+    ).fetchone()
+    assert (db_state, failures) == ("done", 0)
+    outcome, ended = conn.execute(
+        "SELECT outcome, ended_at FROM attempt WHERE item_id = ?", (ITEM,)
+    ).fetchone()
+    assert outcome == "ok" and ended is not None
+
+
+def test_large_prepare_read_never_reaches_later_steps(repo, db):
+    conn, path = db
+    _mk_item(conn)
+    backend = FauxBackend(script=_happy_script())
+    loop.run_item(conn, path, ITEM, backend, repo, now=NOW)
+
+    sessions = _sessions(backend)
+    prepare_blob = json.dumps([c["messages"] for c in sessions["PREPARE"]])
+    assert "LEAK-SENTINEL-9f3c1d" in prepare_blob  # the read really happened
+    for step in ("EXECUTE", "COMMIT"):
+        blob = json.dumps([c["messages"] for c in sessions[step]])
+        assert "LEAK-SENTINEL-9f3c1d" not in blob, f"PREPARE's read leaked into {step}"
+
+
+def test_each_step_is_a_fresh_session(repo, db):
+    conn, path = db
+    _mk_item(conn)
+    backend = FauxBackend(script=_happy_script())
+    loop.run_item(conn, path, ITEM, backend, repo, now=NOW)
+
+    sessions = _sessions(backend)
+    assert set(sessions) == set(loop.STEPS)
+    for step, calls in sessions.items():
+        first = calls[0]["messages"]
+        assert len(first) == 1, f"{step} began with inherited history"
+        assert first[0]["role"] == "user"
+
+
+def test_execute_carries_prepares_note_not_transcript(repo, db):
+    conn, path = db
+    _mk_item(conn)
+    backend = FauxBackend(script=_happy_script())
+    loop.run_item(conn, path, ITEM, backend, repo, now=NOW)
+
+    execute_first = _sessions(backend)["EXECUTE"][0]["messages"][0]["content"]
+    assert "note: write out.txt containing built" in execute_first
+
+
+def test_commit_payload_carries_diff_stat_and_verify_outcome(repo, db):
+    conn, path = db
+    _mk_item(conn)
+    backend = FauxBackend(script=_happy_script())
+    loop.run_item(conn, path, ITEM, backend, repo, now=NOW)
+
+    commit_first = _sessions(backend)["COMMIT"][0]["messages"][0]["content"]
+    assert "verify: exit 0" in commit_first
+    assert "staged diff: 1 file(s), +1 -0" in commit_first
+
+
+def test_reclaimed_retry_resets_worktree_before_prepare(repo, db):
+    conn, path = db
+    _mk_item(conn)
+    # A prior worker claimed the item, half-worked, and died.
+    queue.claim(conn, path, ITEM, claim_id="dead-worker", now=NOW - 1000)
+    queue.start_attempt(conn, path, ITEM, started_at=NOW - 1000, model="faux-1")
+    (repo / "README.md").write_text("debris from the dead attempt\n", encoding="utf-8")
+    (repo / "junk.txt").write_text("junk\n", encoding="utf-8")
+    assert queue.reclaim_stale(conn, path, RUN_ID, now=NOW, ttl_s=60) == [ITEM]
+
+    # PREPARE reads README.md: the reset must already have happened.
+    backend = FauxBackend(
+        script=[
+            tool_call_response([("read_file", {"path": "README.md"})]),
+            text_response("note"),
+            tool_call_response(
+                [("write_file", {"path": "out.txt", "content": "built\n"})]
+            ),
+            text_response("done"),
+            text_response("summary"),
+        ]
+    )
+    state = loop.run_item(conn, path, ITEM, backend, repo, now=NOW)
+
+    assert state == "done"
+    read_result = _sessions(backend)["PREPARE"][1]["messages"][2]["content"]
+    assert read_result == "hello repo\n", "PREPARE saw the dead attempt's debris"
+    assert not (repo / "junk.txt").exists()
+
+
+def test_failure_records_and_makes_no_commit(repo, db):
+    conn, path = db
+    _mk_item(conn, verify=("false",))
+    backend = FauxBackend(
+        script=[text_response("note"), text_response("did nothing")]
+    )
+    before = _commit_count(repo)
+
+    state = loop.run_item(conn, path, ITEM, backend, repo, now=NOW)
+
+    assert state == "ready"  # first failure, under the retry limit
+    assert _commit_count(repo) == before
+    outcome, error = conn.execute(
+        "SELECT outcome, error FROM attempt WHERE item_id = ?", (ITEM,)
+    ).fetchone()
+    assert outcome == "failed"
+    assert "verify failed (1): false" in error
+
+
+def test_verify_timeout_is_a_recorded_failure_not_a_crash(repo, db):
+    conn, path = db
+    _mk_item(conn, verify=("sleep 30",), timeout_s=1)
+    backend = FauxBackend(script=[text_response("note"), text_response("did nothing")])
+
+    state = loop.run_item(conn, path, ITEM, backend, repo, now=NOW)
+
+    assert state == "ready"  # failed attempt recorded, item back for retry
+    outcome, error = conn.execute(
+        "SELECT outcome, error FROM attempt WHERE item_id = ?", (ITEM,)
+    ).fetchone()
+    assert outcome == "failed"
+    assert "verify failed (124): sleep 30" in error
+    ran = [e["data"] for e in read_events(path) if e["type"] == "verify.ran"]
+    assert [(d["command"], d["exit_code"]) for d in ran] == [("sleep 30", 124)]
+
+
+def test_failed_retry_starts_from_the_last_commit(repo, db):
+    conn, path = db
+    # Verify demands out.txt AND the absence of the first attempt's debris.
+    _mk_item(conn, verify=("test -f out.txt && test ! -f junk.txt",))
+
+    # Attempt 1 writes only debris; verify fails; junk.txt is left behind.
+    first = FauxBackend(
+        script=[
+            text_response("note"),
+            tool_call_response([("write_file", {"path": "junk.txt", "content": "j\n"})]),
+            text_response("wrote junk"),
+        ]
+    )
+    assert loop.run_item(conn, path, ITEM, first, repo, now=NOW) == "ready"
+    assert (repo / "junk.txt").exists()
+
+    # The retry must reset to the last commit first, or junk.txt fails it.
+    second = FauxBackend(
+        script=[
+            text_response("note"),
+            tool_call_response([("write_file", {"path": "out.txt", "content": "built\n"})]),
+            text_response("wrote out"),
+            text_response("summary"),
+        ]
+    )
+    assert loop.run_item(conn, path, ITEM, second, repo, now=NOW + 10) == "done"
+    assert not (repo / "junk.txt").exists()
+
+
+def test_verify_stops_at_first_failing_command(repo, db):
+    conn, path = db
+    _mk_item(conn, verify=("true", "false", "echo never-runs"))
+    backend = FauxBackend(
+        script=[text_response("note"), text_response("did nothing")]
+    )
+    loop.run_item(conn, path, ITEM, backend, repo, now=NOW)
+
+    ran = [
+        e["data"] for e in read_events(path) if e["type"] == "verify.ran"
+    ]
+    assert [(d["command"], d["exit_code"]) for d in ran] == [("true", 0), ("false", 1)]
+
+
+def test_events_emitted_for_verify_and_commit(repo, db):
+    conn, path = db
+    _mk_item(conn)
+    backend = FauxBackend(script=_happy_script())
+    loop.run_item(conn, path, ITEM, backend, repo, now=NOW)
+
+    events = read_events(path)
+    types = [e["type"] for e in events]
+    assert "verify.ran" in types and "commit.made" in types
+    commit = next(e for e in events if e["type"] == "commit.made")
+    sha = _git(repo, "rev-parse", "HEAD").strip()
+    assert commit["data"] == {
+        "sha": sha,
+        "item_id": ITEM,
+        "files": 1,
+        "insertions": 1,
+        "deletions": 0,
+    }
+
+
+def test_run_item_refuses_non_ready_item(repo, db):
+    conn, path = db
+    _mk_item(conn, state="pending")
+    with pytest.raises(NotReady):
+        loop.run_item(conn, path, ITEM, backend=FauxBackend(script=[]), root=repo, now=NOW)
+
+
+def test_success_attempt_records_summed_usage(repo, db):
+    conn, path = db
+    _mk_item(conn)
+    backend = FauxBackend(script=_happy_script())
+    loop.run_item(conn, path, ITEM, backend, repo, now=NOW)
+
+    tokens_in, tokens_out = conn.execute(
+        "SELECT input_tokens, output_tokens FROM attempt WHERE item_id = ?", (ITEM,)
+    ).fetchone()
+    # 5 faux sends at the default 10 prompt / 5 completion tokens each.
+    assert (tokens_in, tokens_out) == (50, 25)

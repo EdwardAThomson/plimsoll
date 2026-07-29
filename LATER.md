@@ -1,0 +1,44 @@
+# Later
+
+Wanted-but-not-in-scope for Phase 1a. Each entry names the core-plan item it
+was noticed under and where it should land instead of the 1a diff.
+
+- **`max_step_cost` (4× running median step cost).** SPEC.md §5 names it
+  alongside the item cap, but core-plan #14's text bounds *items*, not steps.
+  The seam is ready — `loop.run_item` already checks spend after every
+  `run_step` — a step cap only needs `bounds.step_cost_cap()` and a check
+  against the single step's usage instead of the running total. Belongs with
+  whatever phase picks up §5 in full (or #18 if the safety envelope claims it).
+- **Startup validation: a cost cap set below the observed median is a
+  configuration error** (SPEC.md §3/§5, "the harness says so at startup").
+  There is no startup surface in 1a until the run driver exists; wire it where
+  `harness start` (#16b/#19) assembles the run, using
+  `bounds.item_cost_cap()` against the configured value.
+- **Response-ladder rungs 2–4** (context overflow → condense + retry once;
+  auth failure → rotate credential; repeated hard failure → model fallback,
+  recorded). SPEC.md §4 ladder. #14 ships rung 1 (rate limit / transient 5xx
+  → `turn.TransientBackendError`, bounded backoff in `loop.run_step`); the
+  other rungs need the live adapter (item 6, currently blocked on a key) and
+  a credential/model config surface that 1a does not have.
+- **SCHEMA.md §3 registry lacks `loop.heartbeat`.** Core-plan #16b (added
+  2026-07-29, after SCHEMA.md was written) requires the loop to write its own
+  heartbeat to the event stream, distinct from `watcher.heartbeat`; the type
+  is added to `EVENT_TYPES` in code (`db.py`, schema v5) per §3 rule 1. The
+  SCHEMA.md document is the operator's contract ("do not rewrite") — the §3
+  table amendment (`loop.heartbeat` | pid | loop liveness; staleness = dead,
+  not quiet) is the operator's to make.
+- **Mapping live-backend provider errors onto `turn.TransientBackendError`.**
+  `live_backend.py` delegates retry hardening to llm-backends; whatever still
+  escapes (429s past its internal retries, 5xx) should be wrapped so
+  `run_step`'s backoff sees it. Blocked on the same missing API key as item 6
+  — do it when the smoke test can actually run.
+
+- **Config-driven git execution vectors on agent-writable repos.** Item 18
+  closed the hook vector on the mechanical commit (`core.hooksPath=/dev/null`
+  in `loop._git`) and strips `SSH_AUTH_SOCK` from every harness-side git
+  subprocess, but repo config under `.git/config` is agent-writable and git
+  can be told to execute commands from it (`core.fsmonitor` fires on
+  `git add`, which `receipts.worktree_sha` runs; `core.sshCommand`,
+  `credential.helper`, filters). Full closure means pinning
+  `GIT_CONFIG_*`/`-c` overrides for those keys, or running the receipts-side
+  `git add` inside the sandbox too. Not owed by any Phase 1a verify clause.

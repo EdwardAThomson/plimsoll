@@ -1,0 +1,24 @@
+[project]
+name = "build-harness"
+version = "0.1.0"
+description = "A loop that takes one prompt, writes its own spec and checklist, and works unattended until the goal verifies or the operator stops it."
+requires-python = ">=3.12"
+dependencies = []
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["build_harness"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["wiki", "notes", ".fractal"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]

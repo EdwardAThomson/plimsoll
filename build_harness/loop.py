@@ -1,0 +1,851 @@
+"""Per-item loop — PREPARE → EXECUTE → COMMIT, fresh session per step (core-plan #11).
+
+SPEC.md §4's biggest single change: each step gets a **fresh session with an
+explicit context payload**. The step declares what it needs; the harness
+assembles it. Leak-proofing is a property of construction, not discipline —
+``run_step`` builds a new ``Turn`` from nothing but the payload's rendered
+text, so a large read in PREPARE dies with PREPARE's session and cannot be
+re-billed by every later call (fractal measured that tax at 10×).
+
+The payload's pinned set (§4, exempt from any future condenser): the frozen
+goal, the current item with its verify and state, and the open blocked items.
+Step-specific carry is an explicit string — EXECUTE gets PREPARE's returned
+note, never its transcript; COMMIT gets the staged diff stat and verify
+outcome only.
+
+No REVIEW step: PLAN.md §5 ships three steps in 1a, deliberately. The COMMIT
+session summarizes for the commit body; the git commit itself is made
+mechanically by the harness, citing the item id, as ``build-harness <noreply>``
+and never signed (SPEC.md §9, core-plan #13).
+
+Bounds (core-plan #14, SPEC.md §3 table + §5) are enforced here at their
+seams: ``run_step`` caps tool calls at 25 and requeries at 3 — on either
+limit it autosubmits (tells the model the budget is gone and returns its
+final text) — and wraps every ``send()`` in bounded backoff for
+``TransientBackendError``, so a rate limit is transport weather, never an
+item attempt (§4 ladder). ``run_item`` refuses to claim past the run's
+``ceil(1.5 × items)`` iteration budget and checks the item cost cap after
+every step, aborting the item immediately on a trip rather than winding
+down through the remaining, more expensive steps (§5). Garbage tool calls
+(unknown tool, malformed arguments) are fed back as tool-result errors and
+counted as requeries — "the model produced garbage" is not "the task
+failed" — while ``PathEscapesRoot`` stays a hard raise: that is the §8
+safety envelope, not model garbage.
+
+Ticks are receipt-gated (core-plan #12): every verify execution writes a
+receipt (``build_harness.receipts``), and ``_tick`` runs only behind a
+``check_gate`` verdict of ``ok`` — exit 0 with a current ``tree_sha`` and,
+where defined, a failing negative control. Exit 2 routes to
+``blocked(sticky)`` without failing (SPEC.md §3 on-verify rule 1); an
+assertion-count drop or a passing control halts the item sticky, because a
+retry would just re-run the same lying verify.
+
+Timestamps are parameters, never clocked here (project convention).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import sqlite3
+import subprocess
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from build_harness import bounds, queue, receipts, safety
+from build_harness.events import append_event
+from build_harness.turn import Backend, ToolCall, TransientBackendError, Turn, Usage
+
+STEPS = ("PREPARE", "EXECUTE", "COMMIT")
+
+
+class LoopError(Exception):
+    """Base for per-item-loop failures — always typed, never a silent fallback."""
+
+
+class UnknownStep(LoopError):
+    """Step name is not one of PREPARE / EXECUTE / COMMIT."""
+
+
+class UnknownTool(LoopError):
+    """The model called a tool the step was not given."""
+
+
+class PathEscapesRoot(LoopError):
+    """A tool path resolved outside the worktree — refused, §8 blast radius."""
+
+
+class NotReady(LoopError):
+    """``run_item`` was handed an item that is not ``ready``."""
+
+
+@dataclass(frozen=True)
+class BlockedEntry:
+    """One open blocked item, pinned so the loop cannot re-attempt a park."""
+
+    item_id: str
+    block_kind: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class PinnedContext:
+    """SPEC.md §4's exempt-from-condensing set — present in every payload."""
+
+    goal: str
+    item_id: str
+    statement: str
+    state: str
+    verify_commands: tuple[str, ...]
+    blocked: tuple[BlockedEntry, ...]
+
+
+@dataclass(frozen=True)
+class StepPayload:
+    """Everything a step's session will ever see, as data.
+
+    ``carry`` is the one step-specific field: repo orientation for PREPARE,
+    PREPARE's returned note for EXECUTE, diff stat + verify outcome for
+    COMMIT. There is no transcript field on purpose.
+    """
+
+    step: str
+    pinned: PinnedContext
+    carry: str
+
+    def render(self) -> str:
+        verify = "\n".join(f"- `{c}`" for c in self.pinned.verify_commands)
+        if self.pinned.blocked:
+            blocked = "\n".join(
+                f"- {b.item_id} [{b.block_kind}]: {b.reason}"
+                for b in self.pinned.blocked
+            )
+        else:
+            blocked = "- (none)"
+        return (
+            f"You are the {self.step} step of an autonomous build harness, "
+            "working one checklist item. Do this step's job, then reply with "
+            "a short plain-text note for the next step.\n\n"
+            "Pinned context:\n"
+            f"## Goal\n{self.pinned.goal}\n\n"
+            f"## Current item\n{self.pinned.item_id} "
+            f"[{self.pinned.state}] — {self.pinned.statement}\n\n"
+            f"## Verify\n{verify}\n\n"
+            f"## Open blocked items (do not re-attempt)\n{blocked}\n\n"
+            f"## {self.step} input\n{self.carry}\n"
+        )
+
+
+def assemble_payload(step: str, pinned: PinnedContext, carry: str = "") -> StepPayload:
+    """The one payload constructor — a step cannot receive what this omits."""
+    if step not in STEPS:
+        raise UnknownStep(f"step must be one of {STEPS}, got {step!r}")
+    return StepPayload(step=step, pinned=pinned, carry=carry)
+
+
+# --- tools ------------------------------------------------------------------
+
+READ_FILE_TOOL: dict[str, Any] = {
+    "name": "read_file",
+    "description": "Read a file, path relative to the worktree root.",
+    "input_schema": {
+        "type": "object",
+        "required": ["path"],
+        "properties": {"path": {"type": "string"}},
+    },
+}
+
+WRITE_FILE_TOOL: dict[str, Any] = {
+    "name": "write_file",
+    "description": "Write a file (creating parents), path relative to the worktree root.",
+    "input_schema": {
+        "type": "object",
+        "required": ["path", "content"],
+        "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+    },
+}
+
+# COMMIT gets no tools at all: the harness makes the git commit mechanically,
+# and a session that can still mutate the worktree after verify passed would
+# invalidate the verify it is reporting on.
+STEP_TOOLS: dict[str, tuple[dict[str, Any], ...]] = {
+    "PREPARE": (READ_FILE_TOOL,),
+    "EXECUTE": (READ_FILE_TOOL, WRITE_FILE_TOOL),
+    "COMMIT": (),
+}
+
+
+def _resolve(root: Path, rel: str) -> Path:
+    root = root.resolve()
+    resolved = (root / rel).resolve()
+    if resolved != root and root not in resolved.parents:
+        raise PathEscapesRoot(f"{rel!r} resolves outside the worktree root")
+    return resolved
+
+
+def _dispatch_tool(root: Path, allowed: frozenset[str], call: ToolCall) -> str:
+    """Execute one tool call; the result string goes back into the session."""
+    if call.name not in allowed:
+        raise UnknownTool(f"tool {call.name!r} is not available to this step")
+    path = _resolve(root, str(call.arguments["path"]))
+    if call.name == "read_file":
+        try:
+            return path.read_text(encoding="utf-8")
+        except OSError as exc:
+            return f"error: {exc}"
+    content = str(call.arguments["content"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return f"wrote {len(content.encode('utf-8'))} bytes to {path.relative_to(root)}"
+
+
+# --- step runner ------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class StepResult:
+    text: str
+    tool_calls: int  # calls charged to the cap — garbage counts too (#14)
+    requeries: int  # garbage calls fed back as errors, capped at max_requeries
+    transport_retries: int  # backoffs survived — never item attempts (§4)
+    usages: tuple[Usage, ...]
+
+
+def _send_with_backoff(
+    turn: Turn, *, max_retries: int, sleep: Callable[[float], None]
+) -> tuple[Any, int]:
+    """``turn.send()`` surviving ``TransientBackendError`` — §4's cheapest rung.
+
+    Returns ``(response, retries_taken)``. Past ``max_retries`` the error
+    re-raises: a persistently unreachable backend is the caller's problem,
+    but whatever it costs, it is never recorded as an item attempt.
+    """
+    retries = 0
+    while True:
+        try:
+            return turn.send(), retries
+        except TransientBackendError:
+            if retries >= max_retries:
+                raise
+            sleep(min(2.0**retries, 30.0))
+            retries += 1
+
+
+def _refuse_calls(turn: Turn, calls: tuple[ToolCall, ...], message: str) -> None:
+    """Give undispatched calls an error result so the history stays well-formed."""
+    for call in calls:
+        turn.add_tool_result(call.id, message)
+
+
+def run_step(
+    payload: StepPayload,
+    backend: Backend,
+    root: Path,
+    *,
+    model: str,
+    max_tool_calls: int = bounds.MAX_TOOL_CALLS_PER_STEP,
+    max_requeries: int = bounds.MAX_REQUERIES_PER_STEP,
+    max_transport_retries: int = bounds.MAX_TRANSPORT_RETRIES,
+    sleep: Callable[[float], None] = time.sleep,
+) -> StepResult:
+    """One fresh session: payload in, final text out, bounds enforced (#14).
+
+    The ``Turn`` is constructed here and never escapes, so nothing a step
+    reads can outlive it. Tool availability comes from the step name alone.
+
+    Two per-step bounds share one exit: on the 26th tool call, or the garbage
+    call after the 3rd requery, the step **autosubmits** — undispatched calls
+    get error results, the model is told the budget is gone and asked for its
+    final note without tools, and that reply's text is returned regardless of
+    its finish_reason. A step ends with an answer, never a crash, because
+    "the model produced garbage" must not present as "the task failed".
+    """
+    tools = STEP_TOOLS[payload.step]
+    allowed = frozenset(tool["name"] for tool in tools)
+    turn = Turn(backend=backend, model=model, tools=list(tools) or None)
+    turn.add_user(payload.render())
+    tool_calls = requeries = transport_retries = 0
+
+    def send() -> Any:
+        nonlocal transport_retries
+        response, retries = _send_with_backoff(
+            turn, max_retries=max_transport_retries, sleep=sleep
+        )
+        transport_retries += retries
+        return response
+
+    def finish(response: Any) -> StepResult:
+        return StepResult(
+            text=response.text,
+            tool_calls=tool_calls,
+            requeries=requeries,
+            transport_retries=transport_retries,
+            usages=tuple(turn.usages),
+        )
+
+    def autosubmit(reason: str) -> StepResult:
+        turn.add_user(
+            f"{reason}. No further tool calls will be dispatched. Reply now "
+            "with your final plain-text note for the next step."
+        )
+        return finish(send())
+
+    response = send()
+    while True:
+        if response.finish_reason != "tool_calls":
+            return finish(response)
+        calls = response.tool_calls
+        for index, call in enumerate(calls):
+            if tool_calls >= max_tool_calls:
+                _refuse_calls(
+                    turn, calls[index:], "error: the step's tool budget is exhausted"
+                )
+                return autosubmit(
+                    f"This step's tool budget ({max_tool_calls} calls) is exhausted"
+                )
+            tool_calls += 1
+            try:
+                result = _dispatch_tool(Path(root), allowed, call)
+            except (UnknownTool, KeyError, TypeError) as exc:
+                # Model garbage — unknown/disallowed tool or malformed
+                # arguments. PathEscapesRoot is deliberately NOT here.
+                garbage = f"error: bad tool call {call.name!r}: {exc!r}"
+                if requeries >= max_requeries:
+                    _refuse_calls(turn, calls[index:], garbage)
+                    return autosubmit(
+                        f"The requery limit ({max_requeries}) is exhausted"
+                    )
+                requeries += 1
+                result = f"{garbage}; fix the call and retry"
+            turn.add_tool_result(call.id, result)
+        response = send()
+
+
+# --- git mechanics ----------------------------------------------------------
+
+
+# SPEC.md §9: agent commits are made as ``build-harness <noreply>`` and never
+# signed — a signature would misattribute agent output to the keyholder. The
+# env overrides beat any repo/global user.* config; --no-gpg-sign beats any
+# commit.gpgsign=true the operator has set. Hooks are disabled outright:
+# ``.git/hooks`` is agent-writable, so a hook would be agent code running in
+# the harness environment — outside the safety envelope — and a broken one
+# would crash the mechanical commit besides.
+HARNESS_AUTHOR_NAME = "build-harness"
+HARNESS_AUTHOR_EMAIL = "noreply"
+_COMMIT_ENV = {
+    "GIT_AUTHOR_NAME": HARNESS_AUTHOR_NAME,
+    "GIT_AUTHOR_EMAIL": HARNESS_AUTHOR_EMAIL,
+    "GIT_COMMITTER_NAME": HARNESS_AUTHOR_NAME,
+    "GIT_COMMITTER_EMAIL": HARNESS_AUTHOR_EMAIL,
+}
+
+
+def _git(root: Path, *args: str, env: dict[str, str] | None = None) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(root), "-c", "core.hooksPath=/dev/null", *args],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=safety.agent_env({**os.environ, **(env or {})}),
+    )
+    return proc.stdout
+
+
+def reset_worktree(root: Path) -> None:
+    """Discard a prior attempt's half-work before retrying (SPEC.md §3).
+
+    "The worktree is reset to the last item commit before it is retried, since
+    a half-finished item's tree is not a state the loop reasoned about" — that
+    covers every retry, reclaimed or plainly failed: a failed attempt's debris
+    could even make the retry's verify pass spuriously.
+    """
+    root = Path(root)
+    _git(root, "reset", "--hard")
+    _git(root, "clean", "-fd")
+
+
+@dataclass(frozen=True)
+class CommitInfo:
+    sha: str
+    files: int
+    insertions: int
+    deletions: int
+
+
+def _numstat_totals(numstat: str) -> tuple[int, int, int]:
+    files = insertions = deletions = 0
+    for line in numstat.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 3:
+            continue
+        files += 1
+        added, deleted = parts[0], parts[1]
+        insertions += int(added) if added.isdigit() else 0  # '-' for binary
+        deletions += int(deleted) if deleted.isdigit() else 0
+    return files, insertions, deletions
+
+
+def stage_all(root: Path) -> tuple[int, int, int]:
+    """``git add -A``; return the staged (files, insertions, deletions)."""
+    root = Path(root)
+    _git(root, "add", "-A")
+    return _numstat_totals(_git(root, "diff", "--cached", "--numstat"))
+
+
+def commit_item(root: Path, item_id: str, statement: str, *, body: str = "") -> CommitInfo:
+    """The mechanical commit: subject cites the item id, never model-chosen.
+
+    ``--allow-empty`` keeps the one-item-one-commit invariant even when a
+    verify passed without a diff — resume-from-last-commit (PLAN.md §5 item 7)
+    needs the commit to exist. Author and committer are pinned to the harness
+    identity and signing is forced off, regardless of operator git config.
+    """
+    root = Path(root)
+    _git(root, "add", "-A")
+    message = f"{item_id}: {statement}"
+    if body:
+        message += f"\n\n{body}"
+    _git(root, "commit", "--allow-empty", "--no-gpg-sign", "-m", message, env=_COMMIT_ENV)
+    sha = _git(root, "rev-parse", "HEAD").strip()
+    numstat = _git(root, "diff-tree", "--no-commit-id", "--numstat", "--root", "-r", "HEAD")
+    files, insertions, deletions = _numstat_totals(numstat)
+    return CommitInfo(sha=sha, files=files, insertions=insertions, deletions=deletions)
+
+
+# --- verify -----------------------------------------------------------------
+
+
+def _text(chunk: str | bytes | None) -> str:
+    """TimeoutExpired may carry None or bytes even under ``text=True``."""
+    if chunk is None:
+        return ""
+    if isinstance(chunk, bytes):
+        return chunk.decode("utf-8", errors="replace")
+    return chunk
+
+
+def _run_shell(command: str, root: Path, timeout_s: int) -> tuple[int, str]:
+    """One shell command → (exit_code, combined output); a hang is exit 124.
+
+    The ``timeout(1)`` convention, never an exception: a hung verify on an
+    unattended run must fail the attempt, not crash the loop with the item
+    stranded in ``verifying``.
+
+    Safety envelope (core-plan #18): when the kernel allows it the command
+    runs inside the userns sandbox with ``.env`` masked; otherwise it
+    degrades to a plain shell — a hardened kernel must not brick the loop.
+    Either way the environment is ``agent_env()``, so ``SSH_AUTH_SOCK``
+    never reaches an agent-side command.
+    """
+    argv: str | list[str]
+    if safety.sandbox_available():
+        argv, use_shell = safety.sandboxed_argv(command, root), False
+    else:
+        argv, use_shell = command, True
+    try:
+        proc = subprocess.run(
+            argv,
+            shell=use_shell,
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            env=safety.agent_env(),
+        )
+        return proc.returncode, _text(proc.stdout) + _text(proc.stderr)
+    except subprocess.TimeoutExpired as exc:
+        return 124, _text(exc.stdout) + _text(exc.stderr)
+
+
+def run_verify(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    run_id: str,
+    item_id: str,
+    attempt_id: str,
+    root: Path,
+    *,
+    now: int,
+) -> tuple[str, int]:
+    """Run the item's verify commands in order; stop at the first non-zero.
+
+    Every completed execution — pass, fail, or exit 2 — writes a receipt
+    (SCHEMA.md §1: command as executed, exit, duration, output hash, the
+    worktree SHA it ran against, assertion count, control exit) and emits
+    ``verify.ran`` (SCHEMA.md §3). The negative control runs only after an
+    exit 0, the one case where its result gates a tick; its own hang is
+    exit 124, which counts as "proved it can fail".
+    Returns (command, exit_code) for the last command run.
+    """
+    rows = conn.execute(
+        "SELECT id, command, timeout_s, negative_control, assertion_regex"
+        " FROM verify_cmd WHERE item_id = ? ORDER BY rowid",
+        (item_id,),
+    ).fetchall()
+    command, exit_code = "", 0
+    for vid, command, timeout_s, control, assertion_regex in rows:
+        started = time.monotonic()
+        exit_code, output = _run_shell(command, root, timeout_s)
+        duration_ms = int((time.monotonic() - started) * 1000)
+        tree_sha = receipts.worktree_sha(root)
+        assertion_count = receipts.parse_assertion_count(output, assertion_regex)
+        control_exit = None
+        if exit_code == 0 and control is not None:
+            control_exit, _ = _run_shell(control, root, timeout_s)
+        receipts.write_receipt(
+            conn,
+            path,
+            run_id,
+            item_id=item_id,
+            verify_cmd_id=vid,
+            attempt_id=attempt_id,
+            command=command,
+            exit_code=exit_code,
+            duration_ms=duration_ms,
+            output_sha256=hashlib.sha256(output.encode("utf-8")).hexdigest(),
+            tree_sha=tree_sha,
+            assertion_count=assertion_count,
+            negative_control_exit=control_exit,
+            ran_at=now,
+        )
+        append_event(
+            conn,
+            path,
+            run_id,
+            "verify.ran",
+            item_id=item_id,
+            data={
+                "command": command,
+                "exit_code": exit_code,
+                "assertion_count": assertion_count,
+                "tree_sha": tree_sha,
+            },
+        )
+        if exit_code != 0:
+            break
+    return command, exit_code
+
+
+# --- the per-item loop ------------------------------------------------------
+
+
+def _tick(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    item_id: str,
+    attempt_id: str,
+    *,
+    now: int,
+    cost_usd: float,
+    input_tokens: int,
+    output_tokens: int,
+    transport_retries: int = 0,
+) -> None:
+    """The single path from verify-passed to done; runs only behind a gate
+    verdict of ``ok`` (core-plan #12)."""
+    queue.record_success(
+        conn,
+        path,
+        item_id,
+        attempt_id,
+        now=now,
+        cost_usd=cost_usd,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        transport_retries=transport_retries,
+    )
+
+
+def _pinned(conn: sqlite3.Connection, run_id: str, item_id: str) -> PinnedContext:
+    goal, statement, state = conn.execute(
+        "SELECT r.goal, i.statement, i.state FROM item i JOIN run r ON r.id = i.run_id"
+        " WHERE i.id = ?",
+        (item_id,),
+    ).fetchone()
+    # rowid order is load_checklist's insertion order; verify_cmd ids are
+    # hashes, so ORDER BY id would scramble the authored sequence.
+    commands = tuple(
+        command
+        for (command,) in conn.execute(
+            "SELECT command FROM verify_cmd WHERE item_id = ? ORDER BY rowid",
+            (item_id,),
+        )
+    )
+    blocked = tuple(
+        BlockedEntry(item_id=iid, block_kind=kind, reason=reason or "")
+        for iid, kind, reason in conn.execute(
+            "SELECT id, block_kind, block_reason FROM item"
+            " WHERE run_id = ? AND state = 'blocked' ORDER BY ordinal",
+            (run_id,),
+        )
+    )
+    return PinnedContext(
+        goal=goal,
+        item_id=item_id,
+        statement=statement,
+        state=state,
+        verify_commands=commands,
+        blocked=blocked,
+    )
+
+
+def _orientation(root: Path) -> str:
+    return "Tracked files in the worktree:\n" + _git(root, "ls-files")
+
+
+def run_item(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    item_id: str,
+    backend: Backend,
+    root: Path,
+    *,
+    now: int,
+    model: str = "faux-1",
+    claim_id: str | None = None,
+    control: Callable[[], str | None] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> str:
+    """Drive one ready item through the three steps; return its final state.
+
+    ``control``, when given, is polled before each step and before the verify
+    (SPEC.md §7): a ``'pause'`` answer abandons the in-flight work — the open
+    attempt ends ``outcome='abandoned'`` with its accumulated usage, the claim
+    is released ``running`` → ``ready``, and ``'paused'`` is returned. A
+    committed item is never lost because pause is not polled after the tick.
+    ``'stop'`` is deliberately NOT honored here — stop finishes the current
+    item; the run driver acts on it at the item boundary.
+
+    claim → attempt → (worktree reset when any prior attempt ended — a retry
+    starts from the last commit) → PREPARE → EXECUTE → verifying → verify
+    (receipts written) → gate → tick + mechanical commit; or exit 2 →
+    ``record_precondition_unmet``; gate anomaly → ``record_halt``; anything
+    else non-zero (or a stale receipt) → ``record_failure``.
+
+    Two run-level bounds (#14): the iteration budget is checked before the
+    claim — an exhausted run raises ``bounds.IterationBudgetExhausted`` and
+    nothing is claimed or attempted — and the item cost cap is checked after
+    every step, aborting the item immediately on a trip (SPEC.md §5: the cap
+    "aborts cheaply", never winding down through the remaining steps). Each
+    transport backoff a step survived is emitted as a ``transport.retry``
+    event; the attempt count is untouched by them (§4).
+    """
+    root = Path(root)
+    row = conn.execute(
+        "SELECT run_id, statement, state FROM item WHERE id = ?", (item_id,)
+    ).fetchone()
+    if row is None:
+        raise queue.UnknownItem(f"no item {item_id!r}")
+    run_id, statement, state = row
+    if state != "ready":
+        raise NotReady(f"item {item_id!r} is {state!r}; run_item claims from ready")
+
+    bounds.check_iteration_budget(conn, run_id)
+    cost_cap = bounds.item_cost_cap(conn, run_id)
+
+    prior = conn.execute(
+        "SELECT outcome FROM attempt WHERE item_id = ? AND ended_at IS NOT NULL"
+        " ORDER BY seq DESC LIMIT 1",
+        (item_id,),
+    ).fetchone()
+
+    queue.claim(conn, path, item_id, claim_id=claim_id or f"loop-{item_id}", now=now)
+    attempt = queue.start_attempt(conn, path, item_id, started_at=now, model=model)
+    if prior is not None:
+        # Any ended attempt makes this a retry — reset, reclaimed or failed.
+        reset_worktree(root)
+
+    spent = 0.0
+    transport = 0
+    results: list[StepResult] = []
+
+    def step_done(result: StepResult) -> None:
+        """Fold one step into the item's running spend and transport record."""
+        nonlocal spent, transport
+        results.append(result)
+        spent += sum(u.cost_usd for u in result.usages)
+        transport += result.transport_retries
+        for _ in range(result.transport_retries):
+            append_event(
+                conn,
+                path,
+                run_id,
+                "transport.retry",
+                item_id=item_id,
+                data={
+                    "condition": "rate limit / transient 5xx",
+                    "action": "backed off and retried",
+                    "model_before": model,
+                    "model_after": model,
+                },
+            )
+
+    def abort_over_cap(*, from_running: bool) -> str:
+        """SPEC.md §5: the item cap aborts *that item*, records it, and the
+        loop continues — via ``record_failure``, so the breaker still parks a
+        repeat offender."""
+        error = f"item cost cap tripped: ${spent:.4f} spent > ${cost_cap:.4f} cap"
+        if from_running:
+            queue.start_verifying(conn, path, item_id, reason=error)
+        return queue.record_failure(
+            conn,
+            path,
+            item_id,
+            attempt,
+            now=now,
+            error=error,
+            transport_retries=transport,
+        )
+
+    def pause_requested() -> bool:
+        return control is not None and control() == "pause"
+
+    def pause_item() -> str:
+        """SPEC.md §7 pause: abandon the attempt with its usage, release the claim."""
+        usages = [u for r in results for u in r.usages]
+        queue.release(
+            conn,
+            path,
+            item_id,
+            now=now,
+            reason="pause requested",
+            cost_usd=sum(u.cost_usd for u in usages),
+            input_tokens=sum(u.prompt_tokens for u in usages),
+            output_tokens=sum(u.completion_tokens for u in usages),
+            transport_retries=transport,
+        )
+        return "paused"
+
+    if pause_requested():
+        return pause_item()
+    pinned = _pinned(conn, run_id, item_id)
+    prepare = run_step(
+        assemble_payload("PREPARE", pinned, carry=_orientation(root)),
+        backend,
+        root,
+        model=model,
+        sleep=sleep,
+    )
+    step_done(prepare)
+    if spent > cost_cap:
+        return abort_over_cap(from_running=True)
+    if pause_requested():
+        return pause_item()
+    execute = run_step(
+        assemble_payload("EXECUTE", pinned, carry=prepare.text),
+        backend,
+        root,
+        model=model,
+        sleep=sleep,
+    )
+    step_done(execute)
+    if spent > cost_cap:
+        return abort_over_cap(from_running=True)
+    if pause_requested():
+        return pause_item()
+
+    queue.start_verifying(conn, path, item_id, reason="EXECUTE finished")
+    command, exit_code = run_verify(
+        conn, path, run_id, item_id, attempt, root, now=now
+    )
+
+    if exit_code == 2:
+        # SPEC.md §3 on-verify rule 1: preconditions unmet, nothing asserted —
+        # neither pass nor fail. Parks sticky with the command as what is owed.
+        return queue.record_precondition_unmet(
+            conn,
+            path,
+            item_id,
+            attempt,
+            now=now,
+            command=command,
+            transport_retries=transport,
+        )
+    if exit_code != 0:
+        return queue.record_failure(
+            conn,
+            path,
+            item_id,
+            attempt,
+            now=now,
+            error=f"verify failed ({exit_code}): {command}",
+            transport_retries=transport,
+        )
+
+    verdict = receipts.check_gate(
+        conn, item_id, tree_sha=receipts.worktree_sha(root)
+    )
+    if verdict.status in ("drop", "control_passed"):
+        # The verify itself is lying; a retry re-runs the same lie. Halt.
+        return queue.record_halt(
+            conn,
+            path,
+            item_id,
+            attempt,
+            now=now,
+            reason=verdict.detail,
+            transport_retries=transport,
+        )
+    if verdict.status != "ok":
+        # 'stale' (tree changed under a passing verify) or a missing/failed
+        # receipt: suspicious on an unattended run, but a retry from the last
+        # commit can legitimately re-earn the tick — a failure, not a halt.
+        return queue.record_failure(
+            conn,
+            path,
+            item_id,
+            attempt,
+            now=now,
+            error=f"tick refused ({verdict.status}): {verdict.detail}",
+            transport_retries=transport,
+        )
+
+    files, insertions, deletions = stage_all(root)
+    commit_payload = assemble_payload(
+        "COMMIT",
+        _pinned(conn, run_id, item_id),
+        carry=(
+            f"verify: exit 0 — all {len(pinned.verify_commands)} command(s)"
+            " passed\n"
+            f"staged diff: {files} file(s), +{insertions} -{deletions}"
+        ),
+    )
+    commit_step = run_step(commit_payload, backend, root, model=model, sleep=sleep)
+    step_done(commit_step)
+    if spent > cost_cap:
+        # Still in 'verifying' — the tick was never granted, so the abort is
+        # an ordinary recorded failure, not a retraction.
+        return abort_over_cap(from_running=False)
+
+    usages = [u for r in results for u in r.usages]
+    _tick(
+        conn,
+        path,
+        item_id,
+        attempt,
+        now=now,
+        cost_usd=sum(u.cost_usd for u in usages),
+        input_tokens=sum(u.prompt_tokens for u in usages),
+        output_tokens=sum(u.completion_tokens for u in usages),
+        transport_retries=transport,
+    )
+    info = commit_item(root, item_id, statement, body=commit_step.text)
+    append_event(
+        conn,
+        path,
+        run_id,
+        "commit.made",
+        item_id=item_id,
+        data={
+            "sha": info.sha,
+            "item_id": item_id,
+            "files": info.files,
+            "insertions": info.insertions,
+            "deletions": info.deletions,
+        },
+    )
+    return "done"

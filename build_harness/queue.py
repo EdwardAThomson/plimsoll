@@ -1,0 +1,810 @@
+"""Item queue and state machine — SPEC.md §3, SCHEMA.md §1 (core-plan #10).
+
+``item.state`` is written only by the harness; this module *is* that surface.
+Every state write goes through one internal ``_set_state`` that validates the
+edge against the SPEC.md §3 diagram and emits ``item.state_changed`` — every
+transition, no exceptions. Timestamps are always parameters, never clocked
+here (project convention).
+
+The two rules adopted from ``[Hermes]``, verbatim:
+
+- **#28712** — ``block_kind='sticky'`` never auto-clears. A deliberate park
+  (this needs a human, this needs a credential) survives its dependencies
+  landing; only an explicit ``unblock`` recovers it. ``'dependency'`` blocks
+  auto-clear when deps land.
+- **#35072** — ``consecutive_failures`` is cleared by success only, never by
+  promotion out of ``blocked``, and an item at its effective retry limit is
+  not promoted even with deps satisfied. The limit resolves through the one
+  ``effective_max_retries`` function, shared by the breaker and the promoter,
+  so the two cannot disagree about when an item is permanently parked.
+
+Claims make per-item resume survive an unclean exit: ``running`` holds a
+claim with a heartbeat, and ``reclaim_stale`` returns an expired claim to
+``ready`` with its dead attempt recorded as ``outcome='reclaimed'`` — never
+silently discarded. Resetting the worktree before retry is the per-item
+loop's job (core-plan #11), not the queue's.
+
+``record_success`` is the only path to ``done`` and the only place the
+failure counter clears; core-plan #12 layers the receipt gate around it.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import sqlite3
+from pathlib import Path
+
+from build_harness.events import append_event
+
+# SPEC.md §3 bounds table: "attempts per item | 2, then BLOCKED.md". The run
+# table has no retry column; this is the "run config" that item.max_retries
+# NULL falls through to.
+DEFAULT_MAX_RETRIES = 2
+
+ATTEMPT_OUTCOMES = ("ok", "failed", "abandoned", "reclaimed")
+
+# The SPEC.md §3 transition diagram, as edges. Two edges the diagram does not
+# draw: ('running', 'ready') is claim expiry ("a reclaimed item returns to
+# ready"), taken only by reclaim_stale; ('verifying', 'blocked') is §3's
+# on-verify rule 1 — exit 2 "does not tick and does not fail; it routes to
+# BLOCKED.md" — plus the tick-gate anomaly halts (SCHEMA.md §1), none of
+# which may pass through 'failed' because nothing failed.
+_ALLOWED: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("pending", "ready"),
+        ("ready", "running"),
+        ("running", "verifying"),
+        ("running", "blocked"),
+        ("running", "ready"),  # claim expiry (reclaim) and pause release only
+        ("verifying", "done"),
+        ("verifying", "failed"),
+        ("verifying", "blocked"),  # exit 2 and gate anomalies only
+        ("failed", "ready"),
+        ("failed", "blocked"),
+        ("blocked", "ready"),
+        ("blocked", "abandoned"),
+    }
+)
+
+
+class QueueError(Exception):
+    """Base for queue failures — always typed, never a silent fallback."""
+
+
+class UnknownItem(QueueError):
+    """No item row with the given id."""
+
+
+class UnknownAttempt(QueueError):
+    """No attempt row with the given id."""
+
+
+class InvalidTransition(QueueError):
+    """The requested edge is not in the SPEC.md §3 diagram."""
+
+
+class ClaimMismatch(QueueError):
+    """Heartbeat presented a claim_id the item does not hold."""
+
+
+class AttemptStillOpen(QueueError):
+    """The item already has an attempt with no ``ended_at``."""
+
+
+class AttemptAlreadyEnded(QueueError):
+    """The attempt is completed and therefore immutable (also a v4 trigger)."""
+
+
+class NotBlocked(QueueError):
+    """``unblock`` on an item that is not blocked."""
+
+
+class ClosedRunAbandon(QueueError):
+    """``abandoned`` is for open runs only (SPEC.md §3: a ruled-out approach)."""
+
+
+def effective_max_retries(
+    item_max_retries: int | None, default: int = DEFAULT_MAX_RETRIES
+) -> int:
+    """The sole resolver of the retry limit (SPEC.md §3, #35072).
+
+    ``item.max_retries`` when set, else the run-config default. Both the
+    breaker (``record_failure``) and the promoter (``promote_ready``) read
+    the limit through here, so they cannot disagree.
+    """
+    return item_max_retries if item_max_retries is not None else default
+
+
+def attempt_id(item_id: str, seq: int) -> str:
+    """Mechanical ``a_<12 hex>``: derived, deterministic, never model-chosen."""
+    digest = hashlib.sha256(f"{item_id}:attempt:{seq}".encode()).hexdigest()
+    return f"a_{digest[:12]}"
+
+
+_ITEM_COLS = (
+    "id",
+    "run_id",
+    "state",
+    "block_kind",
+    "block_reason",
+    "consecutive_failures",
+    "max_retries",
+    "claim_id",
+    "heartbeat_at",
+)
+
+
+def _item(conn: sqlite3.Connection, item_id: str) -> dict:
+    row = conn.execute(
+        f"SELECT {', '.join(_ITEM_COLS)} FROM item WHERE id = ?", (item_id,)
+    ).fetchone()
+    if row is None:
+        raise UnknownItem(f"no item {item_id!r}")
+    return dict(zip(_ITEM_COLS, row, strict=True))
+
+
+def _set_state(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    item: dict,
+    to: str,
+    *,
+    reason: str,
+    sets: dict | None = None,
+) -> None:
+    """The one state writer: validate the edge, update, emit item.state_changed.
+
+    ``claim_id``/``heartbeat_at`` are NULL unless ``state='running'`` (§1), so
+    any edge leaving ``running`` clears them unless ``sets`` says otherwise.
+    """
+    frm = item["state"]
+    if (frm, to) not in _ALLOWED:
+        raise InvalidTransition(f"item {item['id']!r}: {frm} → {to} is not an edge")
+    cols = dict(sets or {})
+    if to != "running":
+        cols.setdefault("claim_id", None)
+        cols.setdefault("heartbeat_at", None)
+    assignments = ", ".join(f"{name} = ?" for name in cols)
+    with conn:
+        conn.execute(
+            f"UPDATE item SET state = ?, {assignments} WHERE id = ?",
+            (to, *cols.values(), item["id"]),
+        )
+    append_event(
+        conn,
+        path,
+        item["run_id"],
+        "item.state_changed",
+        item_id=item["id"],
+        data={"from": frm, "to": to, "reason": reason},
+    )
+    item["state"] = to
+    item.update((k, v) for k, v in cols.items() if k in item)
+
+
+def _deps_done(conn: sqlite3.Connection, item_id: str) -> bool:
+    (unmet,) = conn.execute(
+        "SELECT COUNT(*) FROM item_dep d JOIN item p ON p.id = d.depends_on"
+        " WHERE d.item_id = ? AND p.state <> 'done'",
+        (item_id,),
+    ).fetchone()
+    return unmet == 0
+
+
+def promote_ready(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    run_id: str,
+    *,
+    default_max_retries: int = DEFAULT_MAX_RETRIES,
+) -> list[str]:
+    """Promote items whose dependencies are all ``done``; return promoted ids.
+
+    ``pending`` → ``ready`` when deps are done. ``blocked(dependency)`` →
+    ``ready`` only when deps are done AND the item is under its effective
+    retry limit (#35072) — promotion never touches the failure counter.
+    ``blocked(sticky)`` is never promoted (#28712).
+    """
+    rows = conn.execute(
+        "SELECT id, state, block_kind, block_reason, consecutive_failures,"
+        " max_retries FROM item"
+        " WHERE run_id = ? AND (state = 'pending' OR"
+        "   (state = 'blocked' AND block_kind = 'dependency'))"
+        " ORDER BY ordinal",
+        (run_id,),
+    ).fetchall()
+
+    promoted: list[str] = []
+    for iid, state, _kind, block_reason, failures, max_retries in rows:
+        if not _deps_done(conn, iid):
+            continue
+        if state == "blocked":
+            if failures >= effective_max_retries(max_retries, default_max_retries):
+                continue  # at the limit: stays parked even with deps satisfied
+            item = _item(conn, iid)
+            _set_state(
+                conn,
+                path,
+                item,
+                "ready",
+                reason="dependencies satisfied",
+                sets={"block_kind": None, "block_reason": None},
+            )
+            append_event(
+                conn,
+                path,
+                item["run_id"],
+                "blocked.cleared",
+                item_id=iid,
+                data={
+                    "block_kind": "dependency",
+                    "reason": block_reason,
+                    "owed": None,
+                },
+            )
+        else:
+            _set_state(
+                conn, path, _item(conn, iid), "ready", reason="dependencies satisfied"
+            )
+        promoted.append(iid)
+    return promoted
+
+
+def block(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    item_id: str,
+    *,
+    kind: str,
+    reason: str,
+    owed: str | None = None,
+) -> None:
+    """Deliberately park a running item; ``kind='sticky'`` needs explicit unblock."""
+    if kind not in ("sticky", "dependency"):
+        raise ValueError(f"block_kind must be 'sticky' or 'dependency', got {kind!r}")
+    item = _item(conn, item_id)
+    _set_state(
+        conn,
+        path,
+        item,
+        "blocked",
+        reason=reason,
+        sets={"block_kind": kind, "block_reason": reason},
+    )
+    append_event(
+        conn,
+        path,
+        item["run_id"],
+        "blocked.raised",
+        item_id=item_id,
+        data={"block_kind": kind, "reason": reason, "owed": owed},
+    )
+
+
+def unblock(
+    conn: sqlite3.Connection, path: str | Path, item_id: str, *, reason: str
+) -> None:
+    """Explicitly clear a block — the only way out of ``blocked(sticky)``.
+
+    An operator action, so it is not counter-gated; an at-limit item released
+    here that fails again is re-parked by the breaker.
+    """
+    item = _item(conn, item_id)
+    if item["state"] != "blocked":
+        raise NotBlocked(f"item {item_id!r} is {item['state']!r}, not blocked")
+    kind, block_reason = item["block_kind"], item["block_reason"]
+    _set_state(
+        conn,
+        path,
+        item,
+        "ready",
+        reason=reason,
+        sets={"block_kind": None, "block_reason": None},
+    )
+    append_event(
+        conn,
+        path,
+        item["run_id"],
+        "blocked.cleared",
+        item_id=item_id,
+        data={"block_kind": kind, "reason": block_reason, "owed": None},
+    )
+
+
+def claim(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    item_id: str,
+    *,
+    claim_id: str,
+    now: int,
+) -> None:
+    """``ready`` → ``running``, taking the claim and its first heartbeat.
+
+    State and claim columns land in one UPDATE so the §1 table CHECK
+    (running ⇒ claim + heartbeat) can never observe a half-claimed row.
+    """
+    item = _item(conn, item_id)
+    prior_heartbeat = item["heartbeat_at"]
+    _set_state(
+        conn,
+        path,
+        item,
+        "running",
+        reason=f"claimed by {claim_id}",
+        sets={"claim_id": claim_id, "heartbeat_at": now},
+    )
+    append_event(
+        conn,
+        path,
+        item["run_id"],
+        "item.claimed",
+        item_id=item_id,
+        data={"claim_id": claim_id, "prior_heartbeat_at": prior_heartbeat},
+    )
+
+
+def heartbeat(
+    conn: sqlite3.Connection, item_id: str, *, claim_id: str, now: int
+) -> None:
+    """Refresh a running item's heartbeat; the claim must match."""
+    item = _item(conn, item_id)
+    if item["state"] != "running":
+        raise InvalidTransition(
+            f"item {item_id!r} is {item['state']!r}; only running items heartbeat"
+        )
+    if item["claim_id"] != claim_id:
+        raise ClaimMismatch(
+            f"item {item_id!r} is claimed by {item['claim_id']!r}, not {claim_id!r}"
+        )
+    with conn:
+        conn.execute(
+            "UPDATE item SET heartbeat_at = ? WHERE id = ?", (now, item_id)
+        )
+
+
+def reclaim_stale(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    run_id: str,
+    *,
+    now: int,
+    ttl_s: int,
+) -> list[str]:
+    """Return expired claims to ``ready``; record each dead attempt (SPEC §3).
+
+    A running item whose heartbeat is older than ``ttl_s`` lost its worker.
+    Its open attempt, if any, is ended ``outcome='reclaimed'`` — never
+    silently discarded — and the item goes back to ``ready``. The worktree
+    reset to the last item commit is the per-item loop's job (core-plan #11).
+    """
+    rows = conn.execute(
+        "SELECT id FROM item WHERE run_id = ? AND state = 'running'"
+        " AND heartbeat_at < ? ORDER BY ordinal",
+        (run_id, now - ttl_s),
+    ).fetchall()
+
+    reclaimed: list[str] = []
+    for (iid,) in rows:
+        item = _item(conn, iid)
+        open_attempt = conn.execute(
+            "SELECT id FROM attempt WHERE item_id = ? AND ended_at IS NULL"
+            " ORDER BY seq DESC LIMIT 1",
+            (iid,),
+        ).fetchone()
+        if open_attempt is not None:
+            end_attempt(
+                conn, path, open_attempt[0], ended_at=now, outcome="reclaimed"
+            )
+        prior_claim, prior_heartbeat = item["claim_id"], item["heartbeat_at"]
+        _set_state(conn, path, item, "ready", reason="stale claim reclaimed")
+        append_event(
+            conn,
+            path,
+            item["run_id"],
+            "item.reclaimed",
+            item_id=iid,
+            data={"claim_id": prior_claim, "prior_heartbeat_at": prior_heartbeat},
+        )
+        reclaimed.append(iid)
+    return reclaimed
+
+
+def release(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    item_id: str,
+    *,
+    now: int,
+    reason: str,
+    cost_usd: float | None = None,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
+    transport_retries: int = 0,
+) -> None:
+    """``running`` → ``ready`` on request — the ``pause`` verb's queue half.
+
+    SPEC.md §7: pause "abandons the in-flight step, releases the claim" — an
+    interruption must never leave a state no resume path reasoned about, which
+    is why the claim is released rather than the process simply exiting. The
+    open attempt, if any, ends ``outcome='abandoned'`` with whatever usage it
+    accumulated — never silently discarded — and the failure counter is
+    untouched: nothing failed. The worktree reset before the retry is the
+    per-item loop's job, exactly as for a reclaim.
+    """
+    item = _item(conn, item_id)
+    if item["state"] != "running":
+        raise InvalidTransition(
+            f"item {item_id!r} is {item['state']!r}; only running items release"
+        )
+    open_attempt = conn.execute(
+        "SELECT id FROM attempt WHERE item_id = ? AND ended_at IS NULL"
+        " ORDER BY seq DESC LIMIT 1",
+        (item_id,),
+    ).fetchone()
+    if open_attempt is not None:
+        end_attempt(
+            conn,
+            path,
+            open_attempt[0],
+            ended_at=now,
+            outcome="abandoned",
+            error=reason,
+            cost_usd=cost_usd,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            transport_retries=transport_retries,
+        )
+    _set_state(conn, path, item, "ready", reason=reason)
+
+
+def start_attempt(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    item_id: str,
+    *,
+    started_at: int,
+    model: str | None = None,
+) -> str:
+    """Open the item's next attempt row (append-only); return its id."""
+    item = _item(conn, item_id)
+    if item["state"] != "running":
+        raise InvalidTransition(
+            f"item {item_id!r} is {item['state']!r}; attempts start while running"
+        )
+    open_row = conn.execute(
+        "SELECT id FROM attempt WHERE item_id = ? AND ended_at IS NULL", (item_id,)
+    ).fetchone()
+    if open_row is not None:
+        raise AttemptStillOpen(f"item {item_id!r} has open attempt {open_row[0]!r}")
+    (seq,) = conn.execute(
+        "SELECT COALESCE(MAX(seq), -1) + 1 FROM attempt WHERE item_id = ?",
+        (item_id,),
+    ).fetchone()
+    aid = attempt_id(item_id, seq)
+    with conn:
+        conn.execute(
+            "INSERT INTO attempt (id, item_id, seq, started_at, model)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (aid, item_id, seq, started_at, model),
+        )
+    append_event(
+        conn,
+        path,
+        item["run_id"],
+        "attempt.started",
+        item_id=item_id,
+        data={"seq": seq, "outcome": None, "wall_ms": None, "cost_usd": None},
+    )
+    return aid
+
+
+def end_attempt(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    attempt_id: str,
+    *,
+    ended_at: int,
+    outcome: str,
+    error: str | None = None,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
+    cost_usd: float | None = None,
+    wall_ms: int | None = None,
+    transport_retries: int = 0,
+) -> None:
+    """Complete an open attempt — once; a completed row is immutable (db v4)."""
+    if outcome not in ATTEMPT_OUTCOMES:
+        raise ValueError(f"outcome must be one of {ATTEMPT_OUTCOMES}, got {outcome!r}")
+    row = conn.execute(
+        "SELECT item_id, seq, started_at, ended_at FROM attempt WHERE id = ?",
+        (attempt_id,),
+    ).fetchone()
+    if row is None:
+        raise UnknownAttempt(f"no attempt {attempt_id!r}")
+    item_id, seq, started_at, already_ended = row
+    if already_ended is not None:
+        raise AttemptAlreadyEnded(f"attempt {attempt_id!r} already ended")
+    if wall_ms is None:
+        wall_ms = (ended_at - started_at) * 1000
+    with conn:
+        conn.execute(
+            "UPDATE attempt SET ended_at = ?, outcome = ?, error = ?,"
+            " input_tokens = ?, output_tokens = ?, cost_usd = ?, wall_ms = ?,"
+            " transport_retries = ? WHERE id = ?",
+            (
+                ended_at,
+                outcome,
+                error,
+                input_tokens,
+                output_tokens,
+                cost_usd,
+                wall_ms,
+                transport_retries,
+                attempt_id,
+            ),
+        )
+    (run_id,) = conn.execute(
+        "SELECT run_id FROM item WHERE id = ?", (item_id,)
+    ).fetchone()
+    append_event(
+        conn,
+        path,
+        run_id,
+        "attempt.ended",
+        item_id=item_id,
+        data={"seq": seq, "outcome": outcome, "wall_ms": wall_ms, "cost_usd": cost_usd},
+    )
+
+
+def _require_verifying(conn: sqlite3.Connection, item_id: str) -> dict:
+    """Gate for the outcome recorders: check the edge BEFORE ending the attempt.
+
+    ``end_attempt`` is irreversible (db v4), so recording an outcome on an
+    item that never reached ``verifying`` must fail before the attempt row is
+    consumed — otherwise history shows a completed attempt for a transition
+    that never happened, and the trigger forbids correcting it.
+    """
+    item = _item(conn, item_id)
+    if item["state"] != "verifying":
+        raise InvalidTransition(
+            f"item {item_id!r} is {item['state']!r}; outcomes are recorded"
+            " from verifying"
+        )
+    return item
+
+
+def start_verifying(
+    conn: sqlite3.Connection, path: str | Path, item_id: str, *, reason: str
+) -> None:
+    """``running`` → ``verifying``: work done, the tick not yet earned."""
+    _set_state(conn, path, _item(conn, item_id), "verifying", reason=reason)
+
+
+def record_success(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    item_id: str,
+    attempt_id: str,
+    *,
+    now: int,
+    cost_usd: float | None = None,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
+    transport_retries: int = 0,
+) -> None:
+    """``verifying`` → ``done``; the ONLY clear of ``consecutive_failures``.
+
+    Transitions mechanically here; core-plan #12 layers the receipt gate
+    around this single entry point to ``done``.
+    """
+    item = _require_verifying(conn, item_id)
+    end_attempt(
+        conn,
+        path,
+        attempt_id,
+        ended_at=now,
+        outcome="ok",
+        cost_usd=cost_usd,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        transport_retries=transport_retries,
+    )
+    _set_state(
+        conn,
+        path,
+        item,
+        "done",
+        reason="verified",
+        sets={"consecutive_failures": 0},
+    )
+
+
+def record_failure(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    item_id: str,
+    attempt_id: str,
+    *,
+    now: int,
+    error: str,
+    default_max_retries: int = DEFAULT_MAX_RETRIES,
+    transport_retries: int = 0,
+) -> str:
+    """``verifying`` → ``failed``, then retry or trip the breaker; return new state.
+
+    Under the effective limit the item returns to ``ready``; at the limit it
+    parks as ``blocked(dependency)`` — the recoverable class (Hermes
+    ``gave_up``), but promotion is counter-gated so it stays parked (#35072).
+    The counter increments here and clears only in ``record_success``.
+    """
+    item = _require_verifying(conn, item_id)
+    end_attempt(
+        conn,
+        path,
+        attempt_id,
+        ended_at=now,
+        outcome="failed",
+        error=error,
+        transport_retries=transport_retries,
+    )
+    failures = item["consecutive_failures"] + 1
+    _set_state(
+        conn,
+        path,
+        item,
+        "failed",
+        reason=error,
+        sets={"consecutive_failures": failures},
+    )
+    limit = effective_max_retries(item["max_retries"], default_max_retries)
+    if failures >= limit:
+        block_reason = f"retry limit reached ({failures}/{limit}): {error}"
+        _set_state(
+            conn,
+            path,
+            item,
+            "blocked",
+            reason=block_reason,
+            sets={"block_kind": "dependency", "block_reason": block_reason},
+        )
+        append_event(
+            conn,
+            path,
+            item["run_id"],
+            "blocked.raised",
+            item_id=item_id,
+            data={"block_kind": "dependency", "reason": block_reason, "owed": None},
+        )
+        return "blocked"
+    _set_state(conn, path, item, "ready", reason=f"retry {failures}/{limit}")
+    return "ready"
+
+
+def _park_sticky_from_verifying(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    item_id: str,
+    attempt_id: str,
+    *,
+    now: int,
+    outcome: str,
+    reason: str,
+    owed: str | None,
+    transport_retries: int = 0,
+) -> str:
+    """Shared tail of the two verifying→blocked recorders.
+
+    Sticky on purpose: neither routing is a failure the counter should see,
+    and neither is a condition a retry can change — exit 2 waits on something
+    owed, and a gate anomaly means the verify itself is lying (#28712: a
+    deliberate park never auto-clears). The edge is checked BEFORE the
+    attempt is ended, because ``end_attempt`` is irreversible under v4.
+    """
+    item = _require_verifying(conn, item_id)
+    end_attempt(
+        conn,
+        path,
+        attempt_id,
+        ended_at=now,
+        outcome=outcome,
+        error=reason,
+        transport_retries=transport_retries,
+    )
+    _set_state(
+        conn,
+        path,
+        item,
+        "blocked",
+        reason=reason,
+        sets={"block_kind": "sticky", "block_reason": reason},
+    )
+    append_event(
+        conn,
+        path,
+        item["run_id"],
+        "blocked.raised",
+        item_id=item_id,
+        data={"block_kind": "sticky", "reason": reason, "owed": owed},
+    )
+    return "blocked"
+
+
+def record_precondition_unmet(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    item_id: str,
+    attempt_id: str,
+    *,
+    now: int,
+    command: str,
+    transport_retries: int = 0,
+) -> str:
+    """Exit 2: ``verifying`` → ``blocked(sticky)`` — neither pass nor fail.
+
+    SPEC.md §3 on-verify rule 1: "preconditions unmet, nothing asserted" —
+    an absent API key is not a failed criterion, so the failure counter is
+    untouched and the attempt ends ``abandoned``, not ``failed``. What is
+    owed is the command itself: run it to 0 and the item can be unblocked.
+    """
+    reason = f"preconditions unmet (exit 2): {command}"
+    return _park_sticky_from_verifying(
+        conn,
+        path,
+        item_id,
+        attempt_id,
+        now=now,
+        outcome="abandoned",
+        reason=reason,
+        owed=command,
+        transport_retries=transport_retries,
+    )
+
+
+def record_halt(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    item_id: str,
+    attempt_id: str,
+    *,
+    now: int,
+    reason: str,
+    transport_retries: int = 0,
+) -> str:
+    """Gate anomaly: ``verifying`` → ``blocked(sticky)``, attempt ``failed``.
+
+    For SCHEMA.md §1's two halts — an assertion-count drop or a negative
+    control that passed. The verify reported green over less ground than it
+    appeared to cover; retrying the item re-runs the same lying verify, so
+    the park is sticky and waits for an operator.
+    """
+    return _park_sticky_from_verifying(
+        conn,
+        path,
+        item_id,
+        attempt_id,
+        now=now,
+        outcome="failed",
+        reason=reason,
+        owed=None,
+        transport_retries=transport_retries,
+    )
+
+
+def abandon(
+    conn: sqlite3.Connection, path: str | Path, item_id: str, *, reason: str
+) -> None:
+    """``blocked`` → ``abandoned`` — open runs only: a ruled-out approach.
+
+    Rendering the obstruction into FINDINGS.md is a later item's scope; the
+    queue records the transition. Block columns are kept as the diagnostic.
+    """
+    item = _item(conn, item_id)
+    (mode,) = conn.execute(
+        "SELECT mode FROM run WHERE id = ?", (item["run_id"],)
+    ).fetchone()
+    if mode != "open":
+        raise ClosedRunAbandon(
+            f"item {item_id!r} is on a closed run; abandoned is for open runs"
+        )
+    _set_state(conn, path, item, "abandoned", reason=reason)
