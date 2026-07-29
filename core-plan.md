@@ -150,6 +150,31 @@ Ordering is load-bearing. Do not start an item whose dependencies are unticked.
   killed run's claim is reclaimed on next start with the dead attempt recorded.
   *deps:* 10
 
+- [ ] **16b. Detached operation**
+  *Added 2026-07-29, after the run started — numbering is non-contiguous so
+  that existing commit references stay valid.*
+  `harness start` must **return immediately and keep running after the invoking
+  terminal, SSH session or laptop goes away**. This is a requirement, not a
+  convenience: the loop's whole purpose is to be left alone, and every other
+  item assumes something keeps the process alive.
+  - detach with `setsid` + redirected stdio, or host in tmux as fractal does;
+    either way `start` exits 0 without waiting
+  - write `.harness/run.pid` and a **run lock**. `start` against a worktree that
+    already has a live run must refuse, not launch a second loop — two loops on
+    one worktree would corrupt the queue and the tree
+  - the loop writes its own heartbeat to the event stream; a stale heartbeat is
+    what `progress` and the watcher read to tell "working" from "dead"
+  - `attach` to observe a running loop without disturbing it
+  - if a supervisor is used, **absolute paths only**: a systemd user unit
+    reported `active` while finding no binary, because user units do not get
+    `~/.local/bin` on PATH
+  *verify:* `python -m pytest tests/test_detached.py -q` — asserts `start`
+  returns before the run ends, that the run survives its parent process exiting
+  (`SIGHUP` to the parent leaves the child alive), that a second `start` against
+  a locked worktree is refused, and that a killed loop leaves a stale heartbeat
+  the watcher reports rather than reads as quiet.
+  *deps:* 15, 16
+
 - [ ] **17. Watcher**
   Separate process over events and queue. FAIL / STALL / BLOCKED(sticky) /
   ENDED / SILENT, pluggable `--notify-cmd`, own heartbeat.
