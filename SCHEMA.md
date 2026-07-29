@@ -1,0 +1,330 @@
+# Schemas — draft 0.1
+
+The three contracts `PLAN.md` Phase 1a says to write before any other code:
+the **data model**, **INTERPRET's output**, and the **event stream**. Everything
+in Phase 1a reads or writes one of them.
+
+Written by hand on 2026-07-29 rather than derived by a run, because a wrong
+event schema propagates silently through every later item and event schemas are
+the hardest thing to change once anything reads them.
+
+---
+
+## 1. Data model
+
+SQLite, at `.harness/state.db` in the run's worktree. Chosen because fractal
+survived restarts by keeping state out of the process and `[Hermes]` does the
+same; the durable queue is also what makes `resume` nearly free (§7).
+
+### The one rule the schema exists to enforce
+
+**`item.state` is written only by the harness.** No model output sets it, and
+no file in the worktree is authoritative for it. This is P1 made structural:
+the loop reports what it did, the harness decides what that earns.
+
+```sql
+CREATE TABLE run (
+  id            TEXT PRIMARY KEY,        -- r_<12 hex>
+  prompt        TEXT NOT NULL,           -- verbatim, never edited
+  mode          TEXT NOT NULL CHECK (mode IN ('closed','open')),
+  goal          TEXT NOT NULL,           -- frozen at INTERPRET; immutable
+  disposition   TEXT NOT NULL CHECK (disposition IN ('create','adopt','extend')),
+  preset        TEXT NOT NULL DEFAULT 'full',
+  backend       TEXT NOT NULL,           -- llm-backends id
+  model         TEXT NOT NULL,
+  ceiling_unit  TEXT CHECK (ceiling_unit IN ('usd','hours','iterations')),
+  ceiling_value REAL,                    -- alerts at each multiple; never stops
+  started_at    INTEGER NOT NULL,
+  ended_at      INTEGER,
+  end_reason    TEXT CHECK (end_reason IN ('goal_verified','operator_stopped'))
+);
+```
+
+`end_reason` has exactly two legal values (§1, decided 2026-07-28). A run that
+ends any other way is a harness bug, and the CHECK constraint is there so it
+surfaces as one rather than as a plausible-looking row.
+
+```sql
+CREATE TABLE item (
+  id             TEXT PRIMARY KEY,       -- i_<12 hex>
+  run_id         TEXT NOT NULL REFERENCES run(id),
+  ordinal        INTEGER NOT NULL,
+  statement      TEXT NOT NULL,          -- one line, imperative
+  kind           TEXT NOT NULL CHECK (kind IN ('build','inquiry')),
+  owner          TEXT NOT NULL CHECK (owner IN ('agent','HUMAN')),
+  bears_on       TEXT,                   -- open runs: how it serves the goal. NOT NULL in practice
+  state          TEXT NOT NULL CHECK (state IN (
+                   'pending','ready','running','verifying',
+                   'done','failed','blocked','abandoned')),
+  block_kind     TEXT CHECK (block_kind IN ('sticky','dependency')),
+  block_reason   TEXT,
+  consecutive_failures INTEGER NOT NULL DEFAULT 0,
+  max_retries    INTEGER,                -- NULL falls through to run config
+  claim_id       TEXT,                   -- NULL unless state='running'
+  heartbeat_at   INTEGER,
+  frozen         INTEGER NOT NULL DEFAULT 0,
+  created_at     INTEGER NOT NULL,
+  UNIQUE (run_id, ordinal)
+);
+
+CREATE TABLE item_dep (
+  item_id    TEXT NOT NULL REFERENCES item(id),
+  depends_on TEXT NOT NULL REFERENCES item(id),
+  PRIMARY KEY (item_id, depends_on)
+);
+```
+
+Invariants the code must hold, each traceable to a documented failure:
+
+- `consecutive_failures` is cleared **by success only**, never by promotion out
+  of `blocked`. `[Hermes]` #35072: without this an item cycles block → recover →
+  exhaust → block forever, and the breaker never trips.
+- an item at its effective retry limit is **not** promoted out of `blocked` even
+  when its deps are `done`. The limit resolves identically wherever it is read.
+- `block_kind='sticky'` never auto-clears; `'dependency'` clears when deps land
+  (`[Hermes]` `_has_sticky_block`, #28712).
+- `state='running'` implies `claim_id IS NOT NULL AND heartbeat_at IS NOT NULL`.
+- on a **closed** run, `frozen=1` after PLAN and no row may be inserted,
+  deleted, or have `statement`/`ordinal`/`verify` changed thereafter. On an
+  **open** run the goal is frozen and rows may be added.
+
+```sql
+CREATE TABLE verify_cmd (
+  id               TEXT PRIMARY KEY,
+  item_id          TEXT NOT NULL REFERENCES item(id),
+  command          TEXT NOT NULL,
+  timeout_s        INTEGER NOT NULL DEFAULT 600,
+  negative_control TEXT,                 -- must exit non-zero; NULL = not yet built
+  assertion_regex  TEXT                  -- extracts a count from stdout, if the runner emits one
+);
+```
+
+Exit-code contract, from fractal's `acceptance.sh`: **0 pass, 2 preconditions
+unmet, anything else fail.** A 2 is neither a tick nor a failure — it routes to
+`blocked` with what is owed.
+
+```sql
+CREATE TABLE attempt (                   -- append-only. [Hermes] task_runs
+  id          TEXT PRIMARY KEY,
+  item_id     TEXT NOT NULL REFERENCES item(id),
+  seq         INTEGER NOT NULL,
+  started_at  INTEGER NOT NULL,
+  ended_at    INTEGER,
+  outcome     TEXT CHECK (outcome IN ('ok','failed','abandoned','reclaimed')),
+  error       TEXT,
+  model       TEXT,
+  input_tokens  INTEGER,
+  output_tokens INTEGER,
+  cost_usd    REAL,                      -- NULL on subscription backends, and that is correct
+  wall_ms     INTEGER,
+  transport_retries INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (item_id, seq)
+);
+```
+
+`transport_retries` is separate from `seq` deliberately. A rate limit must never
+consume one of an item's two attempts (§4) — count them apart, and surface them
+apart, because a run that is slow from throttling and a run that is stuck look
+identical otherwise.
+
+`cost_usd` is nullable and stays NULL on CLI/subscription backends. The ceiling
+reads `wall_ms` and attempt counts there instead (§5).
+
+```sql
+CREATE TABLE receipt (                   -- the tick is earned here, nowhere else
+  id                   TEXT PRIMARY KEY,
+  item_id              TEXT NOT NULL REFERENCES item(id),
+  verify_cmd_id        TEXT NOT NULL REFERENCES verify_cmd(id),
+  attempt_id           TEXT NOT NULL REFERENCES attempt(id),
+  command              TEXT NOT NULL,    -- as executed, post-expansion
+  exit_code            INTEGER NOT NULL,
+  duration_ms          INTEGER NOT NULL,
+  output_sha256        TEXT NOT NULL,
+  tree_sha             TEXT NOT NULL,    -- worktree SHA at execution
+  assertion_count      INTEGER,
+  negative_control_exit INTEGER,         -- non-zero = the control proved it can fail
+  ran_at               INTEGER NOT NULL
+);
+```
+
+**An item may enter `done` only when**, for every `verify_cmd` it owns, a
+receipt exists with `exit_code = 0`, `tree_sha` equal to the current worktree
+SHA, and — where a negative control is defined — `negative_control_exit <> 0`.
+
+`tree_sha` is what makes a receipt expire: change the tree after verifying and
+the receipt is stale, so the tick is not carried. This and the negative control
+are the two things `[Goose]`'s `SuccessCheck::Shell` does not do (§15), and they
+are the whole of what is new here.
+
+**Assertion-count drop is an anomaly, not a pass.** If the latest receipt's
+`assertion_count` is lower than the previous receipt for the same
+`verify_cmd_id`, halt the item. Fractal's `npm test` ran 8 of 21 and stayed
+green: *a verification that silently covers less than intended reports success,
+not failure.*
+
+```sql
+CREATE TABLE finding (                   -- open runs. FINDINGS.md is a rendering
+  id          TEXT PRIMARY KEY,
+  run_id      TEXT NOT NULL REFERENCES run(id),
+  item_id     TEXT REFERENCES item(id),
+  status      TEXT NOT NULL CHECK (status IN ('established','ruled_out')),
+  claim       TEXT NOT NULL,
+  evidence    TEXT NOT NULL,             -- no claim without one
+  obtained_by TEXT NOT NULL,             -- the route; what the receipt verified
+  obstruction TEXT,                      -- required when status='ruled_out'
+  recorded_at INTEGER NOT NULL
+);
+
+CREATE TABLE assumption (                -- ASSUMPTIONS.md is a rendering
+  id            TEXT PRIMARY KEY,
+  run_id        TEXT NOT NULL REFERENCES run(id),
+  item_id       TEXT REFERENCES item(id),
+  ambiguity     TEXT NOT NULL,
+  choice        TEXT NOT NULL,
+  rejected      TEXT NOT NULL,
+  reversal_cost TEXT NOT NULL CHECK (reversal_cost IN ('cheap','moderate','expensive')),
+  recorded_at   INTEGER NOT NULL
+);
+```
+
+`finding.evidence` and `obtained_by` are `NOT NULL` on purpose. An inquiry item
+verifies that the work happened, so a claim with no recorded route to its
+evidence is precisely the thing the schema should refuse to store.
+
+The dead-end ledger is `status='ruled_out'`, read before the frontier grows.
+Without it a long run rediscovers the same obstruction indefinitely.
+
+---
+
+## 2. INTERPRET and PLAN output contract
+
+### Provenance stamp — how SURVEY tells generated from human
+
+Every file the harness writes begins with YAML frontmatter:
+
+```yaml
+---
+harness:
+  generated_by: build-harness/0.1
+  run_id: r_9f3c1a7b22de
+  generated_at: 2026-07-29T09:14:02Z
+  regenerable: true
+---
+```
+
+**No stamp means human-authored, which means read-only** (§1). This is the
+whole mechanism, and it fails safe: an unparseable or absent stamp is treated as
+human, never as generated. A run that cannot tell will not overwrite.
+
+### `SPEC.md` (generated)
+
+Stamp, then these sections, in order. PLAN parses `## Goal` and
+`## Acceptance` and may ignore the rest:
+
+| section | content |
+| --- | --- |
+| `## Goal` | one paragraph. On an open run this is the frozen goal, verbatim into `run.goal` |
+| `## Mode` | `closed` or `open`, and why |
+| `## Acceptance` | a list; every entry has a runnable command |
+| `## Scope` | what is in |
+| `## Out of scope` | what was considered and excluded |
+| `## Environment` | volatile facts, each with the probe that re-derives it (§6) |
+
+An `## Acceptance` entry that cannot carry a command is not written here — it
+goes to `assumption` as an acknowledged gap. A spec whose acceptance criteria
+cannot fail is not a spec.
+
+### `checklist.yaml` — emitted once by PLAN, then frozen
+
+```yaml
+---
+harness: { generated_by: build-harness/0.1, run_id: r_9f3c1a7b22de, regenerable: false }
+---
+mode: closed
+items:
+  - id: i_4a2f9c1e77b0
+    statement: "Turn/Response/Usage seam returns tool_calls from a live backend"
+    kind: build
+    owner: agent
+    bears_on: "nothing else can be built until tool calling exists"
+    deps: []
+    verify:
+      - command: "python -m pytest tests/test_turn.py -q"
+        negative_control: "python -m pytest tests/test_turn_broken.py -q"
+        assertion_regex: '(\d+) passed'
+```
+
+Loaded into `item` / `verify_cmd` / `item_dep`, validated, then `frozen=1`. From
+that moment **SQLite is authoritative and the file is a rendering** — which is
+what makes "the model cannot tick a box" true rather than aspirational.
+
+Validation before freeze, all fatal:
+
+1. every `id` unique; every `deps` entry resolves
+2. no dependency cycles
+3. every `agent` item has at least one `verify.command`
+4. `bears_on` non-empty on open runs
+5. `ordinal` is a topological order consistent with `deps`
+
+### `ASSUMPTIONS.md` and `FINDINGS.md`
+
+Renderings of their tables, regenerated whole. Never hand-edited by the loop —
+it inserts rows, the harness renders. One `###` block per row, fields in table
+order.
+
+---
+
+## 3. Event stream
+
+`.harness/events.jsonl`, one JSON object per line, append-only, never rewritten.
+The `event` table carries the same records; the file is the tail-able projection
+so `progress` and the watcher need no database handle and no scraping.
+
+Common envelope on every line:
+
+```json
+{"ts":"2026-07-29T09:14:02.331Z","run_id":"r_9f3c1a7b22de","seq":41,
+ "type":"item.state_changed","item_id":"i_4a2f9c1e77b0","data":{}}
+```
+
+`seq` is monotonic per run and gap-free. **A gap means events were lost**, which
+is itself an alerting condition — a watcher that cannot tell "nothing happened"
+from "I stopped receiving" is the failure P6 names.
+
+| type | `data` | emitted when |
+| --- | --- | --- |
+| `run.started` | mode, preset, model, backend, ceiling | first thing written |
+| `run.ended` | end_reason, items_done, items_total | one of two legal reasons |
+| `interpret.completed` | mode, disposition, acceptance_count | SPEC.md written |
+| `plan.frozen` | item_count, commit_sha | checklist loaded and frozen |
+| `item.state_changed` | from, to, reason | every transition, no exceptions |
+| `item.claimed` / `item.reclaimed` | claim_id, prior_heartbeat_at | claim taken / stale claim recovered |
+| `attempt.started` / `attempt.ended` | seq, outcome, wall_ms, cost_usd | per attempt |
+| `verify.ran` | command, exit_code, assertion_count, tree_sha | every execution, pass or fail |
+| `receipt.written` | receipt_id, verify_cmd_id | a tick is earned |
+| `commit.made` | sha, item_id, files, insertions, deletions | per item |
+| `blocked.raised` / `blocked.cleared` | block_kind, reason, owed | park and unpark |
+| `finding.recorded` | status, claim | established or ruled out |
+| `assumption.recorded` | ambiguity, choice, reversal_cost | a decision was made for you |
+| `stall.detected` | window, items_since_result, tried | §3's stall signal |
+| `ceiling.alert` | unit, value, multiple | at each multiple, not once |
+| `transport.retry` | condition, action, model_before, model_after | rate limit, overflow, failover |
+| `audit.ran` | findings_count, window | DOC AUDIT, **including when it found nothing** |
+| `watcher.heartbeat` | pid | watcher liveness; its absence is an alert |
+
+Three rules, each from a bug in the source notes:
+
+1. **Every alerting condition has an event.** The watcher reads this file and
+   the queue, nothing else. If a condition cannot be seen here it cannot be
+   alerted on.
+2. **A check that found nothing emits `found nothing`.** `audit.ran` with
+   `findings_count: 0` is a required line, not an omission. Three monitoring
+   bugs had one shape: *a check that reports nothing looks exactly like
+   all-clear.*
+3. **Match on fields, never on whole strings.** Consumers read `data.end_reason`,
+   not a rendered message. `exited (cost budget reserve reached (...))` never
+   equals `exited`, so exact-match against a status set fires never, silently,
+   forever.
+
+Every consumer of this file gets a negative-control test (§10): a deliberately
+malformed or truncated stream that it must report on rather than treat as quiet.

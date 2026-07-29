@@ -678,6 +678,22 @@ item cost** for a closed one. Both are starting points chosen to fire on
 something worth looking at rather than on normal operation — a cap set below
 observed cost is a configuration error and the harness says so at startup.
 
+**Where dollars are not the currency, the ceiling is not dollars.** A CLI
+backend on a subscription (`claude -p`, and §12's three CLI backends generally)
+reports cost that means nothing about what the run is spending. The ceiling is
+therefore expressed in whichever unit the backend actually charges in:
+
+| backend | ceiling unit |
+| --- | --- |
+| API, metered | USD |
+| CLI, subscription | **wall-clock hours** and **iterations**, not dollars |
+
+The mechanism is unchanged — alert at each multiple, never stop — only the
+counter differs. This matters because the ceiling is what makes an unbounded
+open run safe to walk away from (§1), and a dollar ceiling that can never trip
+is a control that silently does not exist, which is P6 again. On a subscription
+run, **stall detection (§3) becomes the primary signal**, not the ceiling.
+
 The alert repeats at each multiple of the ceiling rather than firing once. A
 single alert at hour two of a sixty-hour run is indistinguishable from no alert,
 and P6 says a signal nobody receives is a failed signal.
@@ -742,6 +758,62 @@ its own probe is a failed watcher, not a quiet one.
 **Ship `progress` as a command from day one.** It was the single most useful
 thing built this week and it was built on day three, after two days of not
 knowing what was happening.
+
+### The watcher, and watching the watcher
+
+`progress` is pull. A run you have logged out of needs push, and the source
+notes are unambiguous that `fractal-watch` paid for itself. It is a separate
+process reading the event stream and the queue, alerting on:
+
+`FAIL` · `STALL` · `BLOCKED(sticky)` · `ENDED` · **`SILENT`**
+
+`SILENT` — no events for longer than the expected step time — is the one that
+matters most and the one usually forgotten. Every other alert requires the run
+to be alive enough to emit something.
+
+**Three failure modes, all observed, all designed against:**
+
+1. **The watcher dies and its silence reads as all-clear.** So the watcher
+   emits its own heartbeat, and *absence of watcher heartbeat* is itself an
+   alerting condition. Something must watch the watcher, even if that something
+   is a cron line comparing a timestamp.
+2. **The watcher runs but cannot see.** A systemd user unit reported `active`
+   while finding no binary on its minimal PATH — user units do not get
+   `~/.local/bin`. A watcher that cannot reach the state it is watching alerts
+   in the same channel it would use for a real alert. It never resolves to
+   quiet.
+3. **Status matching that silently never fires.** Terminal statuses carry a
+   reason — `exited (cost budget reserve reached (...))` — so exact-match
+   against a status set matches nothing, forever, silently. Match on prefix or
+   parsed field, never on the whole string, and **test with a deliberately
+   broken input** (§10) proving the alert fires.
+
+Alert delivery is a pluggable command, not a built-in integration. `--notify-cmd`
+taking the alert on stdin covers a log file, `ntfy`, email or a phone push
+without the harness knowing about any of them.
+
+### Lifecycle: stop, pause, resume
+
+A run measured in days will be interrupted deliberately, not just by crashes.
+Four verbs, and the queue (§3) is what makes them nearly free — the durable item
+state *is* the resume mechanism, so none of this needs a separate checkpoint
+system:
+
+| verb | effect |
+| --- | --- |
+| `stop` | finish the current item, commit it, exit. The clean one. |
+| `pause` | abandon the in-flight step, release the claim, exit now. Loses the current item's work, never a committed one. |
+| `resume` | reclaim from queue state and carry on. No arguments — the queue knows. |
+| `kill` | immediate. The claim expires and is reclaimed on next start (§3). |
+
+`stop` and `pause` differ only in whether the current item gets to finish. Both
+are resumable; `kill` is resumable too, just via claim expiry rather than a
+clean handoff. What must never happen is an interruption that leaves the tree in
+a state no resume path reasoned about — which is why `pause` releases its claim
+rather than simply exiting.
+
+Resume granularity stays per-item (§13 Q4). `[LangGraph]`-style time-travel to
+any step is not needed when items are small and every one ends in a commit.
 
 ### The operator files, disjoint by purpose
 
