@@ -178,7 +178,7 @@ boundary, not two `Backend`s:
 
 ## Phase 3 — It still works
 
-- [ ] **1b-16. End-to-end closed run on the delegate**
+- [x] **1b-16. End-to-end closed run on the delegate**
   1a item 19's scenario, `--executor delegate`, against a real `claude -p`.
   *verify:* `scripts/e2e_closed_delegate.sh` — exit 2 if `claude` is absent.
   *deps:* 1b-3, 1b-4, 1b-5, 1b-7
