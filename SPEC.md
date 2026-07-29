@@ -792,6 +792,33 @@ Alert delivery is a pluggable command, not a built-in integration. `--notify-cmd
 taking the alert on stdin covers a log file, `ntfy`, email or a phone push
 without the harness knowing about any of them.
 
+### It runs detached, or none of this matters
+
+`start` **returns immediately and the run continues without it.** Not a
+deployment concern to solve later — the loop exists to be left alone, and a run
+tied to the terminal that launched it is a run you cannot leave. fractal gets
+this right: node and watcher live in their own tmux sessions and the launcher
+exits at once, so nothing depends on an SSH connection.
+
+- detach via `setsid` with redirected stdio, or host in tmux. Either satisfies
+  the requirement; tmux additionally gives `attach` for free.
+- **A run lock, and it is the part worth being careful about.** `.harness/run.pid`
+  plus a lock on the worktree. `start` against a worktree that already has a
+  live run **refuses**. Two loops sharing one queue and one tree would interleave
+  claims and commits, and the damage would look like a model failure rather than
+  an operator one.
+- the loop emits a heartbeat event; a stale heartbeat is how `progress` and the
+  watcher distinguish *working* from *dead*. Detached is not supervised — a
+  process nobody can see failing is exactly P6.
+- **absolute paths in any supervisor.** A systemd user unit reported `active`
+  while finding no binary on its PATH, because user units do not get
+  `~/.local/bin`. It looked healthy and did nothing.
+
+Surviving a reboot is a stronger requirement and is not claimed here. Per-item
+commits plus claim expiry (§3) make a restarted run resume correctly; what is
+missing is something to restart it, and that is a supervisor's job, not the
+loop's.
+
 ### Lifecycle: stop, pause, resume
 
 A run measured in days will be interrupted deliberately, not just by crashes.

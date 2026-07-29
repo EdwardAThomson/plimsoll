@@ -124,6 +124,12 @@ the queue exists: durable item state *is* the resume mechanism, so this is four
 verbs over it, not a checkpoint system. `pause` must release its claim rather
 than just exiting, or a paused run looks identical to a crashed one.
 
+**10b. Detached operation** (§7). `start` returns immediately and the run
+survives the terminal, SSH session or laptop closing — the requirement every
+other item silently assumed. Run lock and PID file so a second `start` against a
+live worktree refuses rather than putting two loops on one queue; heartbeat so a
+dead run is distinguishable from a quiet one. Added 2026-07-29.
+
 **11. The watcher** (§7). Separate process over the event stream and queue,
 alerting on FAIL / STALL / BLOCKED(sticky) / ENDED / **SILENT**, with a
 pluggable `--notify-cmd`. It emits its own heartbeat and absence of that
@@ -286,7 +292,7 @@ Recorded 2026-07-28 so later drafts do not relitigate them:
 | **Ship Phase 1a before hardening** | nine pieces, not eleven; find out whether INTERPRET reads prompts correctly before building a failover ladder |
 | **Freeze the plan** | conservative default, no rework to relax later. Held as a default to test, not a belief — nothing in the review set freezes (`SPEC.md` §13 Q6) |
 | **Spend ceiling alerts, never stops** | defaults $50 open / 3× median item closed, re-alerting at each multiple. On a CLI/subscription backend the unit is wall-clock and iterations, not dollars (`SPEC.md` §5) |
-| **Watcher and lifecycle ship in 1a** | added 2026-07-29 — neither was in the plan; a run you log out of needs push alerts and a resume path |
+| **Watcher, lifecycle and detached operation ship in 1a** | added 2026-07-29 — none were in the plan; a run you log out of needs push alerts, a resume path, and to not die with the terminal |
 | **Agent commits are unsigned** | `commit.gpgsign false` at repo scope, per `SPEC.md` §9. Global signing untouched; sign the merge |
 | **The loop never pushes** | no remote-write path at all, so there is nothing to misconfigure. `pre-push` allowlist stays as defence in depth and should never fire |
 
