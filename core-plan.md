@@ -195,7 +195,7 @@ Ordering is load-bearing. Do not start an item whose dependencies are unticked.
 
 ## Phase 5 — It works
 
-- [ ] **19. End-to-end closed run**
+- [x] **19. End-to-end closed run**
   One prompt, faux backend, empty directory → spec, assumptions, frozen
   checklist, two items built, two commits, `progress` reporting 2/2.
   *verify:* `scripts/e2e_closed.sh`
