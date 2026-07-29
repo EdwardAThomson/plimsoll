@@ -31,7 +31,7 @@ Ordering is load-bearing. Do not start an item whose dependencies are unticked.
   *verify:* `python -m pytest tests/test_faux_backend.py -q`
   *deps:* 1
 
-- [ ] **3. Data model**
+- [x] **3. Data model**
   `SCHEMA.md` §1 as SQLite DDL at `.harness/state.db`: all eight tables,
   constraints, indices, open/create/migrate.
   *verify:* `python -m pytest tests/test_schema.py -q` — asserts every table

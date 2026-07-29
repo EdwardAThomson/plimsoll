@@ -1,0 +1,191 @@
+"""SQLite data model: SCHEMA.md §1 at ``.harness/state.db``.
+
+Eight tables — run, item, item_dep, verify_cmd, attempt, receipt, finding,
+assumption. The ``event`` table belongs to the event stream (SCHEMA.md §3) and
+is not created here.
+
+Migration is tracked with ``PRAGMA user_version``: ``open_db`` applies each DDL
+step from the stored version up to ``SCHEMA_VERSION``, so a fresh database is
+just the 0→1 migration and reopening an up-to-date one applies nothing.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+SCHEMA_VERSION = 1
+
+HARNESS_DIR = ".harness"
+DB_FILENAME = "state.db"
+
+# SCHEMA.md §1 verbatim, plus one structural addition: the §1 invariant
+# "state='running' implies claim_id AND heartbeat_at NOT NULL" is enforced as
+# a table-level CHECK on item so the database itself rejects a running row
+# with no claim.
+_DDL_V1 = """
+CREATE TABLE run (
+  id            TEXT PRIMARY KEY,        -- r_<12 hex>
+  prompt        TEXT NOT NULL,           -- verbatim, never edited
+  mode          TEXT NOT NULL CHECK (mode IN ('closed','open')),
+  goal          TEXT NOT NULL,           -- frozen at INTERPRET; immutable
+  disposition   TEXT NOT NULL CHECK (disposition IN ('create','adopt','extend')),
+  preset        TEXT NOT NULL DEFAULT 'full',
+  backend       TEXT NOT NULL,           -- llm-backends id
+  model         TEXT NOT NULL,
+  ceiling_unit  TEXT CHECK (ceiling_unit IN ('usd','hours','iterations')),
+  ceiling_value REAL,                    -- alerts at each multiple; never stops
+  started_at    INTEGER NOT NULL,
+  ended_at      INTEGER,
+  end_reason    TEXT CHECK (end_reason IN ('goal_verified','operator_stopped'))
+);
+
+CREATE TABLE item (
+  id             TEXT PRIMARY KEY,       -- i_<12 hex>
+  run_id         TEXT NOT NULL REFERENCES run(id),
+  ordinal        INTEGER NOT NULL,
+  statement      TEXT NOT NULL,          -- one line, imperative
+  kind           TEXT NOT NULL CHECK (kind IN ('build','inquiry')),
+  owner          TEXT NOT NULL CHECK (owner IN ('agent','HUMAN')),
+  bears_on       TEXT,                   -- open runs: how it serves the goal
+  state          TEXT NOT NULL CHECK (state IN (
+                   'pending','ready','running','verifying',
+                   'done','failed','blocked','abandoned')),
+  block_kind     TEXT CHECK (block_kind IN ('sticky','dependency')),
+  block_reason   TEXT,
+  consecutive_failures INTEGER NOT NULL DEFAULT 0,
+  max_retries    INTEGER,                -- NULL falls through to run config
+  claim_id       TEXT,                   -- NULL unless state='running'
+  heartbeat_at   INTEGER,
+  frozen         INTEGER NOT NULL DEFAULT 0,
+  created_at     INTEGER NOT NULL,
+  UNIQUE (run_id, ordinal),
+  CHECK (state <> 'running'
+         OR (claim_id IS NOT NULL AND heartbeat_at IS NOT NULL))
+);
+
+CREATE TABLE item_dep (
+  item_id    TEXT NOT NULL REFERENCES item(id),
+  depends_on TEXT NOT NULL REFERENCES item(id),
+  PRIMARY KEY (item_id, depends_on)
+);
+
+CREATE TABLE verify_cmd (
+  id               TEXT PRIMARY KEY,
+  item_id          TEXT NOT NULL REFERENCES item(id),
+  command          TEXT NOT NULL,
+  timeout_s        INTEGER NOT NULL DEFAULT 600,
+  negative_control TEXT,                 -- must exit non-zero; NULL = not yet built
+  assertion_regex  TEXT                  -- extracts a count from stdout
+);
+
+CREATE TABLE attempt (                   -- append-only
+  id          TEXT PRIMARY KEY,
+  item_id     TEXT NOT NULL REFERENCES item(id),
+  seq         INTEGER NOT NULL,
+  started_at  INTEGER NOT NULL,
+  ended_at    INTEGER,
+  outcome     TEXT CHECK (outcome IN ('ok','failed','abandoned','reclaimed')),
+  error       TEXT,
+  model       TEXT,
+  input_tokens  INTEGER,
+  output_tokens INTEGER,
+  cost_usd    REAL,                      -- NULL on subscription backends
+  wall_ms    INTEGER,
+  transport_retries INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (item_id, seq)
+);
+
+CREATE TABLE receipt (                   -- the tick is earned here, nowhere else
+  id                   TEXT PRIMARY KEY,
+  item_id              TEXT NOT NULL REFERENCES item(id),
+  verify_cmd_id        TEXT NOT NULL REFERENCES verify_cmd(id),
+  attempt_id           TEXT NOT NULL REFERENCES attempt(id),
+  command              TEXT NOT NULL,    -- as executed, post-expansion
+  exit_code            INTEGER NOT NULL,
+  duration_ms          INTEGER NOT NULL,
+  output_sha256        TEXT NOT NULL,
+  tree_sha             TEXT NOT NULL,    -- worktree SHA at execution
+  assertion_count      INTEGER,
+  negative_control_exit INTEGER,         -- non-zero = the control proved it can fail
+  ran_at               INTEGER NOT NULL
+);
+
+CREATE TABLE finding (                   -- open runs. FINDINGS.md is a rendering
+  id          TEXT PRIMARY KEY,
+  run_id      TEXT NOT NULL REFERENCES run(id),
+  item_id     TEXT REFERENCES item(id),
+  status      TEXT NOT NULL CHECK (status IN ('established','ruled_out')),
+  claim       TEXT NOT NULL,
+  evidence    TEXT NOT NULL,             -- no claim without one
+  obtained_by TEXT NOT NULL,             -- the route; what the receipt verified
+  obstruction TEXT,                      -- required when status='ruled_out'
+  recorded_at INTEGER NOT NULL
+);
+
+CREATE TABLE assumption (                -- ASSUMPTIONS.md is a rendering
+  id            TEXT PRIMARY KEY,
+  run_id        TEXT NOT NULL REFERENCES run(id),
+  item_id       TEXT REFERENCES item(id),
+  ambiguity     TEXT NOT NULL,
+  choice        TEXT NOT NULL,
+  rejected      TEXT NOT NULL,
+  reversal_cost TEXT NOT NULL CHECK (reversal_cost IN ('cheap','moderate','expensive')),
+  recorded_at   INTEGER NOT NULL
+);
+
+CREATE INDEX idx_item_run_id ON item(run_id);
+CREATE INDEX idx_item_state ON item(state);
+CREATE INDEX idx_item_dep_depends_on ON item_dep(depends_on);
+CREATE INDEX idx_verify_cmd_item_id ON verify_cmd(item_id);
+CREATE INDEX idx_attempt_item_id ON attempt(item_id);
+CREATE INDEX idx_receipt_item_id ON receipt(item_id);
+CREATE INDEX idx_finding_run_id ON finding(run_id);
+CREATE INDEX idx_assumption_run_id ON assumption(run_id);
+"""
+
+_MIGRATIONS: dict[int, str] = {1: _DDL_V1}
+
+TABLES = (
+    "run",
+    "item",
+    "item_dep",
+    "verify_cmd",
+    "attempt",
+    "receipt",
+    "finding",
+    "assumption",
+)
+
+
+def db_path(root: str | Path) -> Path:
+    """The state database path for a run rooted at ``root``."""
+    return Path(root) / HARNESS_DIR / DB_FILENAME
+
+
+def open_db(root: str | Path) -> sqlite3.Connection:
+    """Open (creating and migrating as needed) the state db under ``root``.
+
+    Creates ``<root>/.harness/`` if absent, enables foreign keys and WAL, and
+    applies migrations up to ``SCHEMA_VERSION`` idempotently.
+    """
+    path = db_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    _migrate(conn)
+    return conn
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    (version,) = conn.execute("PRAGMA user_version").fetchone()
+    if version > SCHEMA_VERSION:
+        raise RuntimeError(
+            f"state.db is schema v{version}, newer than supported v{SCHEMA_VERSION}"
+        )
+    while version < SCHEMA_VERSION:
+        version += 1
+        with conn:
+            conn.executescript(_MIGRATIONS[version])
+            conn.execute(f"PRAGMA user_version = {version}")
