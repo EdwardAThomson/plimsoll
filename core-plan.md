@@ -134,7 +134,7 @@ Ordering is load-bearing. Do not start an item whose dependencies are unticked.
 
 ## Phase 4 — Operating it
 
-- [ ] **15. `progress`**
+- [x] **15. `progress`**
   Both renderings from `SPEC.md` §7 — closed (done/total, cost per shipped
   item) and open (established, ruled out, frontier, windows since a result,
   distance **unknown**).

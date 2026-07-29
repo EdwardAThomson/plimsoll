@@ -1,0 +1,292 @@
+"""``progress`` renderings (core-plan #15) against fixture databases.
+
+Closed mode shows done/total, current/next item and cost per shipped item;
+open mode shows established/ruled-out findings, the frontier with ``bears_on``
+and an *unknown* distance. The mandated negative: an open rendering never
+prints a completion percentage or a done/total fraction. Assertions stay on
+substrings/regexes, not golden output — renderings will evolve.
+"""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+
+import pytest
+
+from build_harness.db import open_db
+from build_harness.progress import main, render_progress
+
+RUN_ID = "r_1234567890ab"
+NOW = 1_753_747_200
+
+FRACTION = re.compile(r"\d+\s*/\s*\d+")
+PERCENTAGE = re.compile(r"\d+\s*%")
+
+
+def _mk_run(conn: sqlite3.Connection, *, mode: str, goal: str, run_id: str = RUN_ID):
+    conn.execute(
+        "INSERT INTO run (id, prompt, mode, goal, disposition, backend, model,"
+        " started_at) VALUES (?, 'p', ?, ?, 'create', 'faux', 'faux-1', ?)",
+        (run_id, mode, goal, NOW - 7200),
+    )
+
+
+def _mk_item(
+    conn: sqlite3.Connection,
+    iid: str,
+    ordinal: int,
+    *,
+    state: str = "pending",
+    run_id: str = RUN_ID,
+    **cols,
+):
+    base = {
+        "id": iid,
+        "run_id": run_id,
+        "ordinal": ordinal,
+        "statement": f"do {iid}",
+        "kind": "build",
+        "owner": "agent",
+        "state": state,
+        "consecutive_failures": 0,
+        "frozen": 0,
+        "created_at": NOW - 7200,
+    }
+    base.update(cols)
+    names = ", ".join(base)
+    conn.execute(
+        f"INSERT INTO item ({names}) VALUES ({', '.join('?' * len(base))})",
+        tuple(base.values()),
+    )
+
+
+def _mk_attempt(
+    conn: sqlite3.Connection,
+    aid: str,
+    iid: str,
+    *,
+    seq: int = 1,
+    started_at: int = NOW - 3600,
+    cost_usd: float | None = None,
+):
+    conn.execute(
+        "INSERT INTO attempt (id, item_id, seq, started_at, ended_at, outcome,"
+        " cost_usd, wall_ms) VALUES (?, ?, ?, ?, ?, 'ok', ?, 1000)",
+        (aid, iid, seq, started_at, started_at + 60, cost_usd),
+    )
+
+
+def _mk_receipt(conn: sqlite3.Connection, iid: str, aid: str, *, exit_code: int = 0):
+    conn.execute(
+        "INSERT INTO verify_cmd (id, item_id, command) VALUES (?, ?, 'pytest -q')",
+        (f"v_{iid}", iid),
+    )
+    conn.execute(
+        "INSERT INTO receipt (id, item_id, verify_cmd_id, attempt_id, command,"
+        " exit_code, duration_ms, output_sha256, tree_sha, ran_at)"
+        " VALUES (?, ?, ?, ?, 'pytest -q', ?, 500, 'deadbeef', 'cafe', ?)",
+        (f"rc_{iid}", iid, f"v_{iid}", aid, exit_code, NOW - 600),
+    )
+
+
+def _mk_finding(
+    conn: sqlite3.Connection,
+    fid: str,
+    *,
+    status: str,
+    claim: str,
+    obtained_by: str = "route",
+    obstruction: str | None = None,
+    recorded_at: int = NOW - 3600,
+):
+    conn.execute(
+        "INSERT INTO finding (id, run_id, status, claim, evidence, obtained_by,"
+        " obstruction, recorded_at) VALUES (?, ?, ?, ?, 'the evidence', ?, ?, ?)",
+        (fid, RUN_ID, status, claim, obtained_by, obstruction, recorded_at),
+    )
+
+
+@pytest.fixture
+def closed_db(tmp_path):
+    conn = open_db(tmp_path)
+    with conn:
+        _mk_run(conn, mode="closed", goal="ship the widget")
+        _mk_item(conn, "i_1", 1, state="done")
+        _mk_item(conn, "i_2", 2, state="done")
+        _mk_item(
+            conn,
+            "i_3",
+            3,
+            state="running",
+            claim_id="c_1",
+            heartbeat_at=NOW - 30,
+        )
+        _mk_item(conn, "i_4", 4, state="ready")
+        _mk_item(conn, "i_5", 5, state="pending")
+        _mk_attempt(conn, "a_1", "i_1", started_at=NOW - 3600, cost_usd=0.10)
+        _mk_attempt(conn, "a_2", "i_2", started_at=NOW - 2400, cost_usd=0.30)
+        _mk_attempt(conn, "a_3", "i_3", started_at=NOW - 1200, cost_usd=None)
+        _mk_receipt(conn, "i_2", "a_2", exit_code=0)
+    yield conn
+    conn.close()
+
+
+@pytest.fixture
+def open_db_fixture(tmp_path):
+    conn = open_db(tmp_path)
+    with conn:
+        _mk_run(conn, mode="open", goal="find why the bridge resonates")
+        _mk_item(conn, "i_1", 1, state="done")
+        _mk_item(conn, "i_2", 2, state="ready", bears_on="tests the damper hypothesis")
+        _mk_item(
+            conn,
+            "i_3",
+            3,
+            state="blocked",
+            block_kind="sticky",
+            block_reason="needs wind-tunnel time",
+        )
+        _mk_finding(
+            conn,
+            "f_1",
+            status="established",
+            claim="the two modes are coupled",
+            obtained_by="pytest tests/test_modes.py",
+            recorded_at=NOW - 3600,
+        )
+        _mk_finding(
+            conn,
+            "f_2",
+            status="ruled_out",
+            claim="wind alone drives it",
+            obstruction="reproduced in still air",
+            recorded_at=NOW - 3000,
+        )
+        _mk_attempt(conn, "a_1", "i_1", started_at=NOW - 7000, cost_usd=0.50)
+        _mk_attempt(conn, "a_2", "i_2", started_at=NOW - 1800, cost_usd=0.25)
+    yield conn
+    conn.close()
+
+
+class TestClosedRendering:
+    def test_done_total_current_next(self, closed_db):
+        out = render_progress(closed_db, now=NOW)
+        assert "(closed)" in out
+        assert "goal: ship the widget" in out
+        assert "2/5" in out
+        assert "current: #3 do i_3 (running)" in out
+        assert "next: #4 do i_4" in out
+
+    def test_cost_series_and_cost_per_shipped_item(self, closed_db):
+        out = render_progress(closed_db, now=NOW)
+        # Series in start order; the open (NULL-cost) attempt is unmetered.
+        assert "iteration costs: $0.1000, $0.3000, unmetered" in out
+        # Two shipped items cost $0.40 total.
+        assert "cost per shipped item: $0.2000" in out
+
+    def test_last_verification(self, closed_db):
+        out = render_progress(closed_db, now=NOW)
+        assert "last verification: exit 0" in out
+        assert "pytest -q" in out
+
+    def test_no_last_commit_line_without_git_root(self, closed_db):
+        out = render_progress(closed_db, now=NOW, git_root=None)
+        assert "last commit" not in out
+
+    def test_shipped_item_without_attempts_is_unavailable_not_zero(self, tmp_path):
+        conn = open_db(tmp_path)
+        with conn:
+            _mk_run(conn, mode="closed", goal="g")
+            _mk_item(conn, "i_1", 1, state="done")
+        out = render_progress(conn, now=NOW)
+        assert "cost per shipped item: metered cost unavailable (no attempts)" in out
+        assert "$0.0000" not in out
+        conn.close()
+
+    def test_null_cost_shipped_item_is_unavailable_not_zero(self, tmp_path):
+        conn = open_db(tmp_path)
+        with conn:
+            _mk_run(conn, mode="closed", goal="g")
+            _mk_item(conn, "i_1", 1, state="done")
+            _mk_attempt(conn, "a_1", "i_1", cost_usd=None)
+        out = render_progress(conn, now=NOW)
+        assert "cost per shipped item: metered cost unavailable" in out
+        assert "$0.0000" not in out
+        conn.close()
+
+
+class TestOpenRendering:
+    def test_goal_verbatim_and_findings(self, open_db_fixture):
+        out = render_progress(open_db_fixture, now=NOW)
+        assert "(open)" in out
+        assert "goal: find why the bridge resonates" in out
+        assert "the two modes are coupled" in out
+        assert "obtained by: pytest tests/test_modes.py" in out
+        assert "wind alone drives it" in out
+        assert "obstruction: reproduced in still air" in out
+
+    def test_frontier_with_bears_on(self, open_db_fixture):
+        out = render_progress(open_db_fixture, now=NOW)
+        assert "#2 do i_2 (ready)" in out
+        assert "bears on goal: tests the damper hypothesis" in out
+        assert "#3 do i_3 (blocked)" in out
+        # The done item is not frontier.
+        assert "#1 do i_1" not in out
+
+    def test_distance_unknown_and_windows(self, open_db_fixture):
+        out = render_progress(open_db_fixture, now=NOW)
+        assert "distance to goal: unknown" in out
+        # Last established at NOW-3600 with injected now=NOW.
+        assert "since last established: 1h 0m" in out
+        # Only a_2 started after the last established finding.
+        assert "cost since last established: $0.2500" in out
+
+    def test_never_prints_completion_percentage(self, open_db_fixture):
+        out = render_progress(open_db_fixture, now=NOW)
+        assert not FRACTION.search(out), out
+        assert not PERCENTAGE.search(out), out
+
+    def test_no_findings_never_fabricates_a_window(self, tmp_path):
+        conn = open_db(tmp_path)
+        with conn:
+            _mk_run(conn, mode="open", goal="g")
+            _mk_item(conn, "i_1", 1, state="ready")
+        out = render_progress(conn, now=NOW)
+        assert "established: nothing yet" in out
+        assert "since last established: never" in out
+        assert "cost since last established" not in out
+        assert "distance to goal: unknown" in out
+        assert not FRACTION.search(out), out
+        assert not PERCENTAGE.search(out), out
+        conn.close()
+
+
+class TestCommand:
+    def test_missing_db_fails_loudly(self, tmp_path, capsys):
+        assert main([str(tmp_path / "nowhere")]) == 1
+        err = capsys.readouterr().err
+        assert "progress: FAIL" in err
+        assert "no state database" in err
+
+    def test_empty_db_fails_loudly(self, tmp_path, capsys):
+        open_db(tmp_path).close()
+        assert main([str(tmp_path)]) == 1
+        err = capsys.readouterr().err
+        assert "progress: FAIL" in err
+        assert "no run" in err
+
+    def test_renders_latest_run_to_stdout(self, tmp_path, capsys):
+        conn = open_db(tmp_path)
+        with conn:
+            _mk_run(conn, mode="closed", goal="ship it")
+            _mk_item(conn, "i_1", 1, state="done")
+        conn.close()
+        assert main([str(tmp_path)]) == 0
+        out = capsys.readouterr().out
+        assert "goal: ship it" in out
+        assert "1/1" in out
+
+    def test_usage_error(self, capsys):
+        assert main([]) == 1
+        assert "usage:" in capsys.readouterr().err
