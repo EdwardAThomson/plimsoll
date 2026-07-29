@@ -130,7 +130,7 @@ boundary, not two `Backend`s:
   *verify:* `scripts/py.sh -m pytest tests/test_empty_extraction.py -q`
   *deps:* 1b-1
 
-- [ ] **1b-10. `systemd-inhibit` around long runs** (§7)
+- [x] **1b-10. `systemd-inhibit` around long runs** (§7)
   A suspended host froze an overnight eval run — alive, not progressing.
   *verify:* `scripts/py.sh -m pytest tests/test_inhibit.py -q` — asserts the wrapper
   is applied when available and its absence is warned, not fatal.

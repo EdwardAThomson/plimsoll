@@ -41,7 +41,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from build_harness import lifecycle, safety
+from build_harness import inhibit, lifecycle, safety
 from build_harness.db import HARNESS_DIR, ensure_state_dir, open_db
 from build_harness.events import events_path, read_events
 from build_harness.executor import DelegateExecutor, select_executor
@@ -358,17 +358,21 @@ def main(argv: list[str] | None = None) -> int:
     conn = open_db(state_root)
     try:
         _record_executor(conn, args.run_id, executor_kind)
-        status = lifecycle.run_loop(
-            conn,
-            events_path(state_root),
-            args.run_id,
-            backend,
-            root,
-            now=int(time.time()),
-            model=args.model,
-            control_root=state_root,
-            executor=executor,
-        )
+        # Held for exactly the run's duration (1b-10, SPEC §7): a suspended
+        # host freezes the run in the worst shape — alive-looking, not
+        # progressing. Absence warns to run.log and the run proceeds.
+        with inhibit.inhibited(args.run_id):
+            status = lifecycle.run_loop(
+                conn,
+                events_path(state_root),
+                args.run_id,
+                backend,
+                root,
+                now=int(time.time()),
+                model=args.model,
+                control_root=state_root,
+                executor=executor,
+            )
     finally:
         conn.close()
     print(f"run_loop returned {status!r}", flush=True)
