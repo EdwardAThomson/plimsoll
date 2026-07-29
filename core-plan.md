@@ -24,7 +24,7 @@ Ordering is load-bearing. Do not start an item whose dependencies are unticked.
   *verify:* `python -m pytest -q && python -m ruff check .`
   *deps:* none
 
-- [ ] **2. Faux backend**
+- [x] **2. Faux backend**
   A deterministic fake model (`[Pi]`'s pattern, `SPEC.md` §10): scripted
   responses including tool calls, no network, no key. Everything downstream is
   tested against this rather than against a paid nondeterministic oracle.
