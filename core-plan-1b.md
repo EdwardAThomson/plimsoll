@@ -40,7 +40,7 @@ boundary, not two `Backend`s:
 `Turn`, `Backend`, `FauxBackend` and `LiveBackend` are untouched — they are the
 `LoopExecutor` path and stay the reference implementation.
 
-- [ ] **1b-1. Executor protocol**
+- [x] **1b-1. Executor protocol**
   Extract the EXECUTE boundary from `loop.run_step` into an `Executor` protocol:
   given an item, a worktree and a payload, return a `StepResult`. Wrap the
   existing 1a path as `LoopExecutor` with no behaviour change.

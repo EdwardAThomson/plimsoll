@@ -39,11 +39,15 @@ import sqlite3
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from build_harness import bounds, loop, queue, stall
 from build_harness.db import HARNESS_DIR, ensure_state_dir
 from build_harness.events import append_event
 from build_harness.turn import Backend
+
+if TYPE_CHECKING:
+    from build_harness.executor import Executor
 
 CONTROL_FILENAME = "control"
 CONTROL_VERBS = ("stop", "pause")
@@ -237,6 +241,7 @@ def run_loop(
     control_root: str | Path | None = None,
     sleep: Callable[[float], None] = time.sleep,
     stall_window: int = stall.DEFAULT_STALL_WINDOW,
+    executor: Executor | None = None,
 ) -> str:
     """Drive the run item by item until done, halted, or told otherwise.
 
@@ -257,6 +262,10 @@ def run_loop(
 
     ``control_root`` is where ``.harness/control`` lives — defaults to
     ``root``, the production layout; tests keep state beside the worktree.
+
+    ``executor`` (SPEC.md §16) is forwarded to every ``run_item``; ``None``
+    means each item builds the default ``LoopExecutor`` over ``backend`` —
+    the pre-seam behaviour, unchanged.
 
     Open runs only: after every completed item attempt, ``stall.check_stall``
     compares the last ``stall_window`` attempts against what they yielded and
@@ -315,6 +324,7 @@ def run_loop(
                 model=model,
                 control=poll_control,
                 sleep=sleep,
+                executor=executor,
             )
         except bounds.IterationBudgetExhausted:
             # A refusal, not an ending: nothing was claimed, and the run row
@@ -339,6 +349,7 @@ def resume(
     ttl_s: int = CLAIM_TTL_S,
     control_root: str | Path | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    executor: Executor | None = None,
 ) -> str:
     """Carry on from queue state. No item or step arguments — the queue knows.
 
@@ -359,4 +370,5 @@ def resume(
         ttl_s=ttl_s,
         control_root=control_root,
         sleep=sleep,
+        executor=executor,
     )

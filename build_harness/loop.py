@@ -53,11 +53,14 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from build_harness import bounds, queue, receipts, safety
 from build_harness.events import append_event
 from build_harness.turn import Backend, ToolCall, TransientBackendError, Turn, Usage
+
+if TYPE_CHECKING:
+    from build_harness.executor import Executor
 
 STEPS = ("PREPARE", "EXECUTE", "COMMIT")
 
@@ -609,8 +612,13 @@ def run_item(
     claim_id: str | None = None,
     control: Callable[[], str | None] | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    executor: Executor | None = None,
 ) -> str:
     """Drive one ready item through the three steps; return its final state.
+
+    ``executor`` is the SPEC.md §16 seam: every step runs through it. When
+    ``None`` (every 1a caller), a ``LoopExecutor`` over ``backend``/``model``/
+    ``sleep`` is built here, which is exactly the pre-seam behaviour.
 
     ``control``, when given, is polled before each step and before the verify
     (SPEC.md §7): a ``'pause'`` answer abandons the in-flight work — the open
@@ -635,6 +643,12 @@ def run_item(
     event; the attempt count is untouched by them (§4).
     """
     root = Path(root)
+    if executor is None:
+        # Imported here, not at module top: executor.py wraps this module's
+        # run_step, so a top-level import would be circular.
+        from build_harness.executor import LoopExecutor
+
+        executor = LoopExecutor(backend=backend, model=model, sleep=sleep)
     row = conn.execute(
         "SELECT run_id, statement, state FROM item WHERE id = ?", (item_id,)
     ).fetchone()
@@ -723,24 +737,16 @@ def run_item(
     if pause_requested():
         return pause_item()
     pinned = _pinned(conn, run_id, item_id)
-    prepare = run_step(
-        assemble_payload("PREPARE", pinned, carry=_orientation(root)),
-        backend,
-        root,
-        model=model,
-        sleep=sleep,
+    prepare = executor.run_step(
+        item_id, root, assemble_payload("PREPARE", pinned, carry=_orientation(root))
     )
     step_done(prepare)
     if spent > cost_cap:
         return abort_over_cap(from_running=True)
     if pause_requested():
         return pause_item()
-    execute = run_step(
-        assemble_payload("EXECUTE", pinned, carry=prepare.text),
-        backend,
-        root,
-        model=model,
-        sleep=sleep,
+    execute = executor.run_step(
+        item_id, root, assemble_payload("EXECUTE", pinned, carry=prepare.text)
     )
     step_done(execute)
     if spent > cost_cap:
@@ -814,7 +820,7 @@ def run_item(
             f"staged diff: {files} file(s), +{insertions} -{deletions}"
         ),
     )
-    commit_step = run_step(commit_payload, backend, root, model=model, sleep=sleep)
+    commit_step = executor.run_step(item_id, root, commit_payload)
     step_done(commit_step)
     if spent > cost_cap:
         # Still in 'verifying' — the tick was never granted, so the abort is
