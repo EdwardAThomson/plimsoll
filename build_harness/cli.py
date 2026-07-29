@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import os
 import secrets
+import sqlite3
 import subprocess
 import sys
 import time
@@ -92,6 +93,52 @@ def _commit_preamble(root: Path, run_id: str) -> None:
     )
 
 
+# `backend` and `executor` answer different questions (SCHEMA.md §1): what
+# carried the bytes, and which side owned the tool loop. Both keys here are
+# llm-backends' own ids (`llm_interface.initialize_llm` accepts exactly
+# 'codex', 'api', 'gemini-cli', 'claude-cli'), so §1's "llm-backends id"
+# stays literally true on the delegate path — the harness parses the CLI's
+# JSON itself rather than through `claude_cli_interface`, which drops the
+# usage this project exists to record, but the transport is the same one.
+_BACKEND_ID = {"loop": "api", "delegate": "claude-cli"}
+
+
+def _insert_run_row(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    prompt: str,
+    executor_kind: str,
+    model: str,
+    preset: str,
+    now: int,
+) -> None:
+    """The run row at run start, `backend` and `executor` kept distinct.
+
+    Both once received the same value: the executor kind went into
+    `backend`'s placeholder and `executor` was never named at all, so it took
+    its `'loop'` default. Every delegate run therefore recorded the wrong
+    transport and claimed the harness had owned the loop — and because
+    `lifecycle._emit_run_started_once` reads the executor off this row, the
+    `run.started` event said so too.
+    """
+    with conn:
+        conn.execute(
+            "INSERT INTO run (id, prompt, mode, goal, disposition, backend,"
+            " model, preset, executor, started_at) VALUES (?, ?, 'closed', '',"
+            " 'create', ?, ?, ?, ?, ?)",
+            (
+                run_id,
+                prompt,
+                _BACKEND_ID[executor_kind],
+                model,
+                preset,
+                executor_kind,
+                now,
+            ),
+        )
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     root = Path(args.directory).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -134,13 +181,15 @@ def cmd_run(args: argparse.Namespace) -> int:
             flush=True,
         )
 
-        with conn:
-            conn.execute(
-                "INSERT INTO run (id, prompt, mode, goal, disposition, backend,"
-                " model, preset, started_at) VALUES (?, ?, 'closed', '', 'create',"
-                " ?, ?, ?, ?)",
-                (run_id, args.prompt, executor_kind, model, args.preset, now),
-            )
+        _insert_run_row(
+            conn,
+            run_id=run_id,
+            prompt=args.prompt,
+            executor_kind=executor_kind,
+            model=model,
+            preset=args.preset,
+            now=now,
+        )
 
         interp = interpret(
             args.prompt,
