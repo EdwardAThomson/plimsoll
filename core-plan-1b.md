@@ -115,7 +115,7 @@ boundary, not two `Backend`s:
   `core-plan.md` and `core-plan-1b.md` executes from a bare shell.
   *deps:* 1b-6
 
-- [ ] **1b-8. Retries resume, never restart** (§4)
+- [x] **1b-8. Retries resume, never restart** (§4)
   A retry re-enters with completed work intact; anything committed, written or
   verified stays. `[NullClaw]` restarted on transport failure and turned a
   correct edit into an empty patch.

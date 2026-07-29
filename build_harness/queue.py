@@ -59,6 +59,9 @@ _ALLOWED: frozenset[tuple[str, str]] = frozenset(
         ("verifying", "done"),
         ("verifying", "failed"),
         ("verifying", "blocked"),  # exit 2 and gate anomalies only
+        # Release only: the COMMIT step runs in 'verifying', so transport
+        # exhaustion there (§4, 1b-8) abandons back to ready like any release.
+        ("verifying", "ready"),
         ("failed", "ready"),
         ("failed", "blocked"),
         ("blocked", "ready"),
@@ -422,20 +425,24 @@ def release(
     output_tokens: int | None = None,
     transport_retries: int = 0,
 ) -> None:
-    """``running`` → ``ready`` on request — the ``pause`` verb's queue half.
+    """``running``/``verifying`` → ``ready`` on request — pause's queue half,
+    and transport exhaustion's (§4, 1b-8).
 
     SPEC.md §7: pause "abandons the in-flight step, releases the claim" — an
     interruption must never leave a state no resume path reasoned about, which
     is why the claim is released rather than the process simply exiting. The
     open attempt, if any, ends ``outcome='abandoned'`` with whatever usage it
     accumulated — never silently discarded — and the failure counter is
-    untouched: nothing failed. The worktree reset before the retry is the
-    per-item loop's job, exactly as for a reclaim.
+    untouched: nothing failed. ``verifying`` releases too because the COMMIT
+    step runs there and its backend can exhaust like any other. The worktree
+    reset before the retry is the per-item loop's job, exactly as for a
+    reclaim — as is skipping it on the transport reason prefix.
     """
     item = _item(conn, item_id)
-    if item["state"] != "running":
+    if item["state"] not in ("running", "verifying"):
         raise InvalidTransition(
-            f"item {item_id!r} is {item['state']!r}; only running items release"
+            f"item {item_id!r} is {item['state']!r}; only running or verifying"
+            " items release"
         )
     open_attempt = conn.execute(
         "SELECT id FROM attempt WHERE item_id = ? AND ended_at IS NULL"

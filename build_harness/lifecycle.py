@@ -260,8 +260,13 @@ def run_loop(
     wait for the item.
 
     Returns one of ``'goal_verified'`` / ``'stopped'`` / ``'paused'`` /
-    ``'blocked'`` / ``'budget_exhausted'``. Only the first two end the run
-    row; the rest leave it open for a resume or an operator decision.
+    ``'blocked'`` / ``'budget_exhausted'`` / ``'transport_exhausted'``. Only
+    the first two end the run row; the rest leave it open for a resume or an
+    operator decision. Transport exhaustion (§4, 1b-8) exits like a pause —
+    the backend outlived every backoff, so a tight re-claim here would spin
+    against a dead backend; resuming when the weather clears is the
+    supervisor's call (§7), and the abandoned attempt's worktree survives
+    untouched for it.
 
     ``control_root`` is where ``.harness/control`` lives — defaults to
     ``root``, the production layout; tests keep state beside the worktree.
@@ -336,6 +341,8 @@ def run_loop(
         if state == "paused":
             clear_control(control_root)
             return "paused"
+        if state == "transport_exhausted":
+            return "transport_exhausted"
         if mode == "open":
             stall.check_stall(conn, path, run_id, window=stall_window)
 

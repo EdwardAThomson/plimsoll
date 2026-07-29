@@ -64,6 +64,13 @@ if TYPE_CHECKING:
 
 STEPS = ("PREPARE", "EXECUTE", "COMMIT")
 
+# SPEC.md §4: past the bounded in-conversation backoff, transport exhaustion
+# abandons the attempt (release semantics — nothing failed) with this reason
+# prefix. The retry reads the prefix back to skip the worktree reset, so work
+# the model already wrote survives; SCHEMA.md pins the attempt outcomes, and
+# 'abandoned' + this prefix is how exhaustion rides them without a migration.
+TRANSPORT_EXHAUSTED = "transport exhausted"
+
 
 class LoopError(Exception):
     """Base for per-item-loop failures — always typed, never a silent fallback."""
@@ -365,6 +372,10 @@ def reset_worktree(root: Path) -> None:
     a half-finished item's tree is not a state the loop reasoned about" — that
     covers every retry, reclaimed or plainly failed: a failed attempt's debris
     could even make the retry's verify pass spuriously.
+
+    The one exception (§4, 1b-8): a transport-exhausted abandon. There the
+    tree IS a state the loop reasoned about — the model's own written work,
+    interrupted by weather — and ``run_item`` skips this reset to resume it.
     """
     root = Path(root)
     _git(root, "reset", "--hard")
@@ -629,7 +640,8 @@ def run_item(
     item; the run driver acts on it at the item boundary.
 
     claim → attempt → (worktree reset when any prior attempt ended — a retry
-    starts from the last commit) → PREPARE → EXECUTE → verifying → verify
+    starts from the last commit, EXCEPT after a transport-exhausted abandon,
+    which resumes the written tree per §4) → PREPARE → EXECUTE → verifying → verify
     (receipts written) → gate → tick + mechanical commit; or exit 2 →
     ``record_precondition_unmet``; gate anomaly → ``record_halt``; anything
     else non-zero (or a stale receipt) → ``record_failure``.
@@ -640,7 +652,11 @@ def run_item(
     every step, aborting the item immediately on a trip (SPEC.md §5: the cap
     "aborts cheaply", never winding down through the remaining steps). Each
     transport backoff a step survived is emitted as a ``transport.retry``
-    event; the attempt count is untouched by them (§4).
+    event; the attempt count is untouched by them (§4). Past a step's bounded
+    backoff, ``TransientBackendError`` does not escape either: the attempt is
+    abandoned with the ``transport exhausted`` reason, the claim released, and
+    ``'transport_exhausted'`` returned — never a crash with the claim held,
+    and never an item attempt consumed by weather.
     """
     root = Path(root)
     if executor is None:
@@ -662,7 +678,7 @@ def run_item(
     cost_cap = bounds.item_cost_cap(conn, run_id)
 
     prior = conn.execute(
-        "SELECT outcome FROM attempt WHERE item_id = ? AND ended_at IS NOT NULL"
+        "SELECT outcome, error FROM attempt WHERE item_id = ? AND ended_at IS NOT NULL"
         " ORDER BY seq DESC LIMIT 1",
         (item_id,),
     ).fetchone()
@@ -670,8 +686,14 @@ def run_item(
     queue.claim(conn, path, item_id, claim_id=claim_id or f"loop-{item_id}", now=now)
     attempt = queue.start_attempt(conn, path, item_id, started_at=now, model=model)
     if prior is not None:
-        # Any ended attempt makes this a retry — reset, reclaimed or failed.
-        reset_worktree(root)
+        # Any ended attempt makes this a retry — reset, reclaimed or failed —
+        # EXCEPT a transport-exhausted abandon: §4, a retry resumes, never
+        # restarts. The model's written work is the state being resumed;
+        # wiping it is NullClaw's bug. Pause and every other abandon still
+        # reset — their debris could make the retry's verify pass spuriously.
+        outcome, error = prior
+        if not (outcome == "abandoned" and (error or "").startswith(TRANSPORT_EXHAUSTED)):
+            reset_worktree(root)
 
     # Toolchain preflight (SPEC.md §8, 1b-6): a verify naming an absent binary
     # can never pass, so park it exit-2-style now and spend zero executor
@@ -762,20 +784,46 @@ def run_item(
         )
         return "paused"
 
+    def release_exhausted(exc: TransientBackendError) -> str:
+        """§4 past the ladder's cheapest rung: the step's bounded backoff is
+        spent and the backend is still down. Nothing failed — abandon the
+        attempt with the completed steps' usage, release the claim, and leave
+        the worktree exactly as the model left it: the transport reason prefix
+        tells the retry to skip the reset and resume from the written state."""
+        usages = [u for r in results for u in r.usages]
+        queue.release(
+            conn,
+            path,
+            item_id,
+            now=now,
+            reason=f"{TRANSPORT_EXHAUSTED}: {exc}",
+            cost_usd=sum(u.cost_usd for u in usages),
+            input_tokens=sum(u.prompt_tokens for u in usages),
+            output_tokens=sum(u.completion_tokens for u in usages),
+            transport_retries=transport,
+        )
+        return "transport_exhausted"
+
     if pause_requested():
         return pause_item()
     pinned = _pinned(conn, run_id, item_id)
-    prepare = executor.run_step(
-        item_id, root, assemble_payload("PREPARE", pinned, carry=_orientation(root))
-    )
+    try:
+        prepare = executor.run_step(
+            item_id, root, assemble_payload("PREPARE", pinned, carry=_orientation(root))
+        )
+    except TransientBackendError as exc:
+        return release_exhausted(exc)
     step_done(prepare)
     if spent > cost_cap:
         return abort_over_cap(from_running=True)
     if pause_requested():
         return pause_item()
-    execute = executor.run_step(
-        item_id, root, assemble_payload("EXECUTE", pinned, carry=prepare.text)
-    )
+    try:
+        execute = executor.run_step(
+            item_id, root, assemble_payload("EXECUTE", pinned, carry=prepare.text)
+        )
+    except TransientBackendError as exc:
+        return release_exhausted(exc)
     step_done(execute)
     if spent > cost_cap:
         return abort_over_cap(from_running=True)
@@ -840,10 +888,12 @@ def run_item(
 
     files, insertions, deletions = stage_all(root)
     # The item's whole footprint (1b-4): the worktree was reset to the last
-    # commit at attempt start, so the staged name-list at this moment is
-    # exactly what this item touched. Captured here — COMMIT has no tools and
-    # cannot change the tree. -z: raw NUL-separated names, so core.quotepath
-    # never octal-escapes a non-ASCII path into a spurious mismatch.
+    # commit at attempt start (or resumed from a transport-abandoned attempt's
+    # tree — still this item's own writing), so the staged name-list at this
+    # moment is exactly what this item touched. Captured here — COMMIT has no
+    # tools and cannot change the tree. -z: raw NUL-separated names, so
+    # core.quotepath never octal-escapes a non-ASCII path into a spurious
+    # mismatch.
     staged_paths = tuple(
         p for p in _git(root, "diff", "--cached", "--name-only", "-z").split("\0") if p
     )
@@ -856,7 +906,12 @@ def run_item(
             f"staged diff: {files} file(s), +{insertions} -{deletions}"
         ),
     )
-    commit_step = executor.run_step(item_id, root, commit_payload)
+    try:
+        commit_step = executor.run_step(item_id, root, commit_payload)
+    except TransientBackendError as exc:
+        # Still in 'verifying' — release accepts that too (the COMMIT step
+        # runs there), and the passed verify's receipt survives the abandon.
+        return release_exhausted(exc)
     step_done(commit_step)
     if spent > cost_cap:
         # Still in 'verifying' — the tick was never granted, so the abort is
