@@ -4,8 +4,9 @@ An autonomous build loop: takes **one prompt**, writes its own spec and
 checklist, and builds it unattended — committing per item, stopping cleanly when
 it genuinely cannot continue.
 
-Nothing is built yet. This directory currently holds the design and the evidence
-it was derived from.
+Phase 1a is built and merged — 20 of 21 checklist items, 274 tests, verified
+independently rather than taken from the checklist. Item 6 is deliberately
+unticked and recorded in `BLOCKED.md`. Phase 1b is specified, not started.
 
 ## What's here
 

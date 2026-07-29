@@ -8,7 +8,7 @@ scratch. Two inputs:
 - **`~/Projects/agent-reviews`** — code-level review of 23 open-source agents.
   Prior art for every problem below; cited inline as `[agent]`.
 
-Status: draft for discussion. Nothing built. Benchmarking deferred — the rig in
+Status: Phase 1a built and merged; 1b specified. Benchmarking deferred — the rig in
 `agent-reviews/scripts/evals/swebench` can measure this against 6+ harnesses on
 a fixed model once it exists.
 
