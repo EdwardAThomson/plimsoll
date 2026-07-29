@@ -175,7 +175,7 @@ Ordering is load-bearing. Do not start an item whose dependencies are unticked.
   the watcher reports rather than reads as quiet.
   *deps:* 15, 16
 
-- [ ] **17. Watcher**
+- [x] **17. Watcher**
   Separate process over events and queue. FAIL / STALL / BLOCKED(sticky) /
   ENDED / SILENT, pluggable `--notify-cmd`, own heartbeat.
   *verify:* `python -m pytest tests/test_watcher.py -q` — SILENT fires on an

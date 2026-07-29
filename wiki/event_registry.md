@@ -4,7 +4,7 @@ desc: The event-type registry is closed and CHECK-enforced — route new signals
 tags: []
 sources: []
 created: 2026-07-29T03:45:00Z
-updated: 2026-07-29T03:45:00Z
+updated: 2026-07-29T04:45:00Z
 ---
 
 # event_registry
@@ -31,6 +31,15 @@ Practical consequences when designing a feature that "should emit an event":
 - If a genuinely new alerting condition arises, the fix is a SCHEMA.md
   change (with the operator), never a local addition to `EVENT_TYPES` — the
   schema file is the contract, hand-written on purpose.
+- **`watcher.heartbeat` never appears in `events.jsonl`.** The watcher holds
+  no database handle, so it cannot use `append_event` (which allocates `seq`
+  inside a DB transaction), and a second writer on a run's seq counter is
+  exactly the interleaving the run lock exists to prevent. It appends its
+  heartbeats to a separate stream, `.harness/watcher.jsonl`, under stream id
+  `watcher` with its own contiguous `seq` from 0 — same envelope, validated
+  by the same `read_events`. Consumers of the run stream must not wait for
+  `watcher.heartbeat` there; watch-the-watcher goes through
+  `watcher.watcher_heartbeat_status` (fresh|stale|missing).
 - **When the operator's plan itself mandates a new type** (core-plan #16b
   added `loop.heartbeat` after SCHEMA.md was written), the addition is
   legitimate: extend `EVENT_TYPES`, and — because the CHECK is baked into
