@@ -55,7 +55,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from build_harness import bounds, queue, receipts, safety, scope, toolchain
+from build_harness import audit, bounds, queue, receipts, safety, scope, toolchain
 from build_harness.events import append_event
 from build_harness.turn import Backend, ToolCall, TransientBackendError, Turn, Usage
 
@@ -1017,6 +1017,24 @@ def run_item(
         # Still in 'verifying' — the tick was never granted, so the abort is
         # an ordinary recorded failure, not a retraction.
         return abort_over_cap(from_running=False)
+
+    # DOC AUDIT, per-item half (SPEC.md §3, 1b-13): the loop writes the dated
+    # DEVLOG entry itself — after the staged footprint was captured, so the
+    # log never enters a scope diff — and COMMIT will not complete unless the
+    # item id appears in it. The grep is a structural obligation; a miss is
+    # an ordinary recorded failure riding the §3 breaker, still in
+    # 'verifying' with the tick never granted.
+    audit.append_devlog(root, item_id, statement, commit_step.text, now=now)
+    if not audit.devlog_mentions(root, item_id):
+        return queue.record_failure(
+            conn,
+            path,
+            item_id,
+            attempt,
+            now=now,
+            error=f"doc audit: item id missing from {audit.DEVLOG}",
+            transport_retries=transport,
+        )
 
     usages = [u for r in results for u in r.usages]
     _tick(

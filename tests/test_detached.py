@@ -241,6 +241,8 @@ def _faux_item_script():
         ),
         text_response("wrote out1.txt"),
         text_response("summary: out1.txt added"),
+        # Run-end DOC AUDIT (1b-13): found nothing.
+        tool_call_response([("emit_audit", {"findings": []})]),
     ]
 
 
@@ -278,6 +280,7 @@ class TestRealChild:
                     },
                     {"text": "wrote out1.txt"},
                     {"text": "summary: out1.txt added"},
+                    {"tool_calls": [["emit_audit", {"findings": []}]]},
                 ]
             ),
             encoding="utf-8",

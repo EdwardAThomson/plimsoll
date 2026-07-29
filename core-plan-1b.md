@@ -151,7 +151,7 @@ boundary, not two `Backend`s:
   enables `auto-push` and that `dry` executes nothing.
   *deps:* none
 
-- [ ] **1b-13. DOC AUDIT** (§3)
+- [x] **1b-13. DOC AUDIT** (§3)
   Per item: COMMIT blocks unless the item id appears in `DEVLOG.md` — a `grep`.
   Every 5 items and at run end: one cheap call over the artifacts and the
   commits since the last audit. Reports *ran, found nothing* rather than

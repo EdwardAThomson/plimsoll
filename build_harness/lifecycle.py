@@ -41,7 +41,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from build_harness import bounds, loop, presets, queue, stall
+from build_harness import audit, bounds, loop, presets, queue, stall
 from build_harness.db import HARNESS_DIR, ensure_state_dir
 from build_harness.events import append_event
 from build_harness.turn import Backend
@@ -319,8 +319,13 @@ def run_loop(
         verb = poll_control()
         if verb == "stop":
             # No item in flight at a boundary, so stop ends the run now —
-            # also how an operator resolves a budget/blocked halt.
+            # also how an operator resolves a budget/blocked halt. Run-end
+            # audit first (SPEC.md §3): a stop is a legal end, and the last
+            # unaudited commits must not slip out unexamined.
             clear_control(control_root)
+            audit.run_audit(
+                conn, path, run_id, root, backend=backend, model=model, now=now
+            )
             end_run(conn, path, run_id, end_reason="operator_stopped", now=now)
             return "stopped"
         if verb == "pause":
@@ -336,6 +341,10 @@ def run_loop(
         if row is None:
             done, total = _item_counts(conn, run_id)
             if done == total:
+                # Run-end audit (SPEC.md §3, 1b-13) before the row closes.
+                audit.run_audit(
+                    conn, path, run_id, root, backend=backend, model=model, now=now
+                )
                 end_run(conn, path, run_id, end_reason="goal_verified", now=now)
                 return "goal_verified"
             # Nothing ready and not everything done: blocked items hold the
@@ -370,6 +379,13 @@ def run_loop(
         if state == "transport_exhausted":
             return "transport_exhausted"
         items_this_call += 1
+        # DOC AUDIT every N items (SPEC.md §3, 1b-13): the window is derived
+        # from the event stream, so a resumed run picks up its predecessor's
+        # unaudited commits rather than restarting the count.
+        if len(audit.commits_since_audit(conn, run_id)) >= audit.AUDIT_EVERY_ITEMS:
+            audit.run_audit(
+                conn, path, run_id, root, backend=backend, model=model, now=now
+            )
         if mode == "open":
             stall.check_stall(conn, path, run_id, window=stall_window)
 

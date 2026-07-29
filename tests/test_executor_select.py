@@ -268,6 +268,7 @@ class TestDetachedEntry:
                     },
                     {"text": "wrote out1.txt"},
                     {"text": "summary: out1.txt added"},
+                    {"tool_calls": [["emit_audit", {"findings": []}]]},
                 ]
             ),
             encoding="utf-8",

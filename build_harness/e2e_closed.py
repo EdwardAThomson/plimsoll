@@ -115,6 +115,9 @@ def _script() -> list:
         tool_call_response([("emit_checklist", _checklist_call())]),
         *_item_script(1),
         *_item_script(2),
+        # Run-end DOC AUDIT (1b-13): one cheap call over the two commits;
+        # the record kept up, so it reports "ran, found nothing".
+        tool_call_response([("emit_audit", {"findings": []})]),
     ]
 
 

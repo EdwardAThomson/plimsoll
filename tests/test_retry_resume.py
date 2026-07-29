@@ -243,6 +243,8 @@ def test_written_work_survives_transport_death_and_resume_completes(repo, db, st
             text_response("plan: out.txt is already written"),
             text_response("nothing to do; the work survived"),
             text_response("summary: resumed and finished"),
+            # Run-end DOC AUDIT (1b-13): found nothing.
+            tool_call_response([("emit_audit", {"findings": []})]),
         ]
     )
     status = lifecycle.resume(

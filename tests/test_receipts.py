@@ -170,7 +170,13 @@ def test_pass_writes_receipt_and_ticks(repo, db):
     assert control_exit is None  # no control defined
     assert ran_at == NOW
     assert output_sha == hashlib.sha256(b"3 passed\n").hexdigest()
-    assert tree_sha == receipts.worktree_sha(repo)  # commit did not change the tree
+    # The receipt pins the tree the verify ran against. The commit itself
+    # changes nothing the verify saw, but the DEVLOG entry (1b-13) is
+    # appended after the verify, so the post-commit tree differs by exactly
+    # that append — remove it and the shas must agree again.
+    assert tree_sha != receipts.worktree_sha(repo)
+    (repo / "DEVLOG.md").unlink()
+    assert tree_sha == receipts.worktree_sha(repo)
 
     events = read_events(path)
     written = [e for e in events if e["type"] == "receipt.written"]

@@ -196,6 +196,11 @@ def _item_script(artifact):
     ]
 
 
+def _audit_ok():
+    """Run-end DOC AUDIT (1b-13): one emit_audit reply, found nothing."""
+    return [tool_call_response([("emit_audit", {"findings": []})])]
+
+
 def _states(conn):
     return dict(
         conn.execute("SELECT id, state FROM item WHERE run_id = ?", (RUN_ID,))
@@ -298,7 +303,7 @@ class TestOneItemPerGoAhead:
             conn,
             path,
             RUN_ID,
-            FauxBackend(script=_item_script("out2.txt")),
+            FauxBackend(script=_item_script("out2.txt") + _audit_ok()),
             repo,
             now=NOW,
             control_root=state,
@@ -318,7 +323,9 @@ class TestOneItemPerGoAhead:
             path,
             RUN_ID,
             FauxBackend(
-                script=_item_script("out1.txt") + _item_script("out2.txt")
+                script=_item_script("out1.txt")
+                + _item_script("out2.txt")
+                + _audit_ok()
             ),
             repo,
             now=NOW,

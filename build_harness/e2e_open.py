@@ -364,8 +364,12 @@ def _run(project: Path) -> None:
         ).fetchone()[0]
         _check(ended_before is None, "run ended without an operator stop")
         lifecycle.request_stop(project)
+        # The stop is a legal run end, so the run-end DOC AUDIT (1b-13) makes
+        # one call over the two unaudited commits before the row closes.
         status = lifecycle.run_loop(
-            conn, path, RUN_ID, FauxBackend(script=[]), project, now=NOW
+            conn, path, RUN_ID,
+            FauxBackend(script=[tool_call_response([("emit_audit", {"findings": []})])]),
+            project, now=NOW,
         )
         _check(status == "stopped", f"stop loop ended {status!r}, not stopped")
         ended_at, end_reason = conn.execute(

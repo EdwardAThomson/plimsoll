@@ -104,6 +104,11 @@ def _item_script():
     ]
 
 
+def _audit_ok() -> list:
+    """Run-end DOC AUDIT (1b-13): one emit_audit reply, found nothing."""
+    return [tool_call_response([("emit_audit", {"findings": []})])]
+
+
 def _item_row(conn):
     return conn.execute(
         "SELECT state, claim_id, heartbeat_at FROM item WHERE id = ?", (ITEM,)
@@ -183,7 +188,7 @@ class TestHeartbeatsOnRunning:
             conn,
             path,
             RUN_ID,
-            FauxBackend(script=_item_script()),
+            FauxBackend(script=_item_script() + _audit_ok()),
             repo,
             now=NOW,
             control_root=state,
@@ -210,7 +215,7 @@ class TestReclaimOnRestart:
             conn,
             path,
             RUN_ID,
-            FauxBackend(script=_item_script()),
+            FauxBackend(script=_item_script() + _audit_ok()),
             repo,
             now=NOW,
             control_root=state,
@@ -258,7 +263,7 @@ class TestReclaimOnRestart:
             conn,
             path,
             RUN_ID,
-            FauxBackend(script=_item_script()),
+            FauxBackend(script=_item_script() + _audit_ok()),
             repo,
             now=NOW,
             control_root=state,
