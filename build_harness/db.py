@@ -157,13 +157,14 @@ CREATE INDEX idx_finding_run_id ON finding(run_id);
 CREATE INDEX idx_assumption_run_id ON assumption(run_id);
 """
 
-# SCHEMA.md §3 event-type registry. The §3 table has 18 rows; three rows name
+# SCHEMA.md §3 event-type registry. The §3 table has 22 rows; three rows name
 # a pair of types (claimed/reclaimed, started/ended, raised/cleared), so the
-# registry holds 21 distinct strings — plus ``loop.heartbeat``, required by
-# core-plan #16b (post-SCHEMA addition: the loop's own liveness signal, kept
-# distinct from ``watcher.heartbeat`` so #17 can tell the two processes
-# apart). The event table's CHECK is generated from this tuple so the
-# database and the writer cannot drift apart.
+# registry holds 25 distinct strings and the two are now in step — the four
+# types added to code ahead of the document (``loop.heartbeat``,
+# ``scope.exceeded``, ``pricing.unknown_model``, ``verify.suspect``, each
+# admitted under §3 rule 1) were written back into §3 on 2026-07-29. The event
+# table's CHECK is generated from this tuple so the database and the writer
+# cannot drift apart.
 EVENT_TYPES: tuple[str, ...] = (
     "run.started",
     "run.ended",

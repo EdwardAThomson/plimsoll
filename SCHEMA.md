@@ -1,4 +1,4 @@
-# Schemas — draft 0.1
+# Schemas
 
 The three contracts `PLAN.md` Phase 1a says to write before any other code:
 the **data model**, **INTERPRET's output**, and the **event stream**. Everything
@@ -32,6 +32,8 @@ CREATE TABLE run (
   preset        TEXT NOT NULL DEFAULT 'full',
   backend       TEXT NOT NULL,           -- llm-backends id
   model         TEXT NOT NULL,
+  executor      TEXT NOT NULL DEFAULT 'loop'
+                CHECK (executor IN ('loop','delegate')),
   ceiling_unit  TEXT CHECK (ceiling_unit IN ('usd','hours','iterations')),
   ceiling_value REAL,                    -- alerts at each multiple; never stops
   started_at    INTEGER NOT NULL,
@@ -43,6 +45,15 @@ CREATE TABLE run (
 `end_reason` has exactly two legal values (§1, decided 2026-07-28). A run that
 ends any other way is a harness bug, and the CHECK constraint is there so it
 surfaces as one rather than as a plausible-looking row.
+
+`executor` says which side owned the tool loop: `loop` is the harness's own step
+machine, `delegate` hands the interior to `claude -p` (§16). **A run's numbers
+are not comparable across executors** — step counts, transport retries and
+per-step model tiering all mean different things on the two paths — so the
+column exists to stop two runs being averaged together. The default is truthful:
+every run written before this column existed went through the harness-owned
+loop. Added by migration, so on disk it lands last; it reads here beside
+`backend` and `model` because that is where it belongs logically.
 
 ```sql
 CREATE TABLE item (
@@ -72,6 +83,12 @@ CREATE TABLE item_dep (
   depends_on TEXT NOT NULL REFERENCES item(id),
   PRIMARY KEY (item_id, depends_on)
 );
+
+CREATE TABLE item_scope (                -- optional; no rows = unscoped
+  item_id TEXT NOT NULL REFERENCES item(id),
+  pattern TEXT NOT NULL,                 -- glob, matched against staged paths
+  PRIMARY KEY (item_id, pattern)
+);
 ```
 
 Invariants the code must hold, each traceable to a documented failure:
@@ -87,6 +104,12 @@ Invariants the code must hold, each traceable to a documented failure:
 - on a **closed** run, `frozen=1` after PLAN and no row may be inserted,
   deleted, or have `statement`/`ordinal`/`verify` changed thereafter. On an
   **open** run the goal is frozen and rows may be added.
+- `item_scope` is a **side table, never a column on `item`**, and carries the
+  same freeze triggers as the checklist: once `item.frozen=1`, insert, update
+  and delete all `RAISE(ABORT)`. Declared scope is immutable with the rest of
+  the checklist. It is **advisory** — an item whose staged footprint falls
+  outside its patterns emits `scope.exceeded` *after* `commit.made`, so the
+  commit stands regardless. Scope describes intent; it does not gate work.
 
 ```sql
 CREATE TABLE verify_cmd (
@@ -248,15 +271,21 @@ items:
     owner: agent
     bears_on: "nothing else can be built until tool calling exists"
     deps: []
+    scope: ["build_harness/turn.py", "tests/test_turn.py"]   # optional
     verify:
       - command: "python -m pytest tests/test_turn.py -q"
         negative_control: "python -m pytest tests/test_turn_broken.py -q"
         assertion_regex: '(\d+) passed'
 ```
 
-Loaded into `item` / `verify_cmd` / `item_dep`, validated, then `frozen=1`. From
-that moment **SQLite is authoritative and the file is a rendering** — which is
-what makes "the model cannot tick a box" true rather than aspirational.
+`scope` is optional and advisory (§1, `item_scope`): a list of glob patterns
+naming the item's declared footprint. Omitted or empty means the item declares
+none, and no `scope.exceeded` can fire for it.
+
+Loaded into `item` / `verify_cmd` / `item_dep` / `item_scope`, validated, then
+`frozen=1`. From that moment **SQLite is authoritative and the file is a
+rendering** — which is what makes "the model cannot tick a box" true rather than
+aspirational.
 
 Validation before freeze, all fatal:
 
@@ -265,6 +294,7 @@ Validation before freeze, all fatal:
 3. every `agent` item has at least one `verify.command`
 4. `bears_on` non-empty on open runs
 5. `ordinal` is a topological order consistent with `deps`
+6. `scope`, where present, is a list of non-empty strings with no repeats
 
 ### `ASSUMPTIONS.md` and `FINDINGS.md`
 
@@ -293,7 +323,7 @@ from "I stopped receiving" is the failure P6 names.
 
 | type | `data` | emitted when |
 | --- | --- | --- |
-| `run.started` | mode, preset, model, backend, ceiling | first thing written |
+| `run.started` | mode, preset, model, backend, executor, ceiling | first thing written |
 | `run.ended` | end_reason, items_done, items_total | one of two legal reasons |
 | `interpret.completed` | mode, disposition, acceptance_count | SPEC.md written |
 | `plan.frozen` | item_count, commit_sha | checklist loaded and frozen |
@@ -310,9 +340,19 @@ from "I stopped receiving" is the failure P6 names.
 | `ceiling.alert` | unit, value, multiple | at each multiple, not once |
 | `transport.retry` | condition, action, model_before, model_after | rate limit, overflow, failover |
 | `pricing.unknown_model` | model, prompt_tokens, completion_tokens | metering backend, model absent from its price table; cost stays NULL |
-| `audit.ran` | findings_count, window | DOC AUDIT, **including when it found nothing** |
+| `audit.ran` | findings_count, findings, window, mode | DOC AUDIT, **including when it found nothing** |
+| `scope.exceeded` | item_id, patterns, files | staged footprint fell outside the item's declared scope. Advisory, emitted after `commit.made`, never blocking |
+| `loop.heartbeat` | pid | loop liveness, at startup and every control poll — including the per-step hook inside a long item. A stale beat means **dead, not quiet** |
 | `watcher.heartbeat` | pid | watcher liveness; its absence is an alert |
 | `verify.suspect` | reason, error | every attempt failed identically — the *verify* may be the culprit, not the work |
+
+`audit.ran` carries `findings` — the entries themselves, `{question, finding}` —
+not just a count, because the audit's `BLOCKED.md` append is uncommitted until
+the next item's commit sweeps it, and a retry's worktree reset reverts the file.
+**The stream is the durable record; the file is a rendering that can be lost.**
+`window` is the list of item ids audited; `mode` is `model` or `mechanical` —
+with no backend to call, the audit degrades to the per-window `DEVLOG.md` grep
+and says so, rather than presenting a thin check as a full one.
 
 Three rules, each from a bug in the source notes:
 
