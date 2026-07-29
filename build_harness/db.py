@@ -308,14 +308,30 @@ def db_path(root: str | Path) -> Path:
     return Path(root) / HARNESS_DIR / DB_FILENAME
 
 
+def ensure_state_dir(state_dir: str | Path) -> Path:
+    """Create the state dir with a self-ignoring ``.gitignore`` (contents ``*``).
+
+    The state dir lives inside the run's worktree (SCHEMA.md §1), and the
+    loop's ``git add -A`` must never sweep harness state into an item commit —
+    so the dir ignores itself rather than editing the target repo's own
+    .gitignore (core-plan #13).
+    """
+    state_dir = Path(state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    gitignore = state_dir / ".gitignore"
+    if not gitignore.exists():
+        gitignore.write_text("*\n", encoding="utf-8")
+    return state_dir
+
+
 def open_db(root: str | Path) -> sqlite3.Connection:
     """Open (creating and migrating as needed) the state db under ``root``.
 
-    Creates ``<root>/.harness/`` if absent, enables foreign keys and WAL, and
-    applies migrations up to ``SCHEMA_VERSION`` idempotently.
+    Creates ``<root>/.harness/`` (self-ignoring) if absent, enables foreign
+    keys and WAL, and applies migrations up to ``SCHEMA_VERSION`` idempotently.
     """
     path = db_path(root)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_state_dir(path.parent)
     conn = sqlite3.connect(path)
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")

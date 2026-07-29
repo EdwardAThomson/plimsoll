@@ -15,9 +15,9 @@ outcome only.
 
 No REVIEW step: PLAN.md §5 ships three steps in 1a, deliberately. The COMMIT
 session summarizes for the commit body; the git commit itself is made
-mechanically by the harness, citing the item id (identity assertions are
-core-plan #13's scope). Tool calls are counted but not capped; the bounds are
-#14's, this module leaves them the counter.
+mechanically by the harness, citing the item id, as ``build-harness <noreply>``
+and never signed (SPEC.md §9, core-plan #13). Tool calls are counted but not
+capped; the bounds are #14's, this module leaves them the counter.
 
 Ticks are receipt-gated (core-plan #12): every verify execution writes a
 receipt (``build_harness.receipts``), and ``_tick`` runs only behind a
@@ -33,6 +33,7 @@ Timestamps are parameters, never clocked here (project convention).
 from __future__ import annotations
 
 import hashlib
+import os
 import sqlite3
 import subprocess
 import time
@@ -226,12 +227,27 @@ def run_step(
 # --- git mechanics ----------------------------------------------------------
 
 
-def _git(root: Path, *args: str) -> str:
+# SPEC.md §9: agent commits are made as ``build-harness <noreply>`` and never
+# signed — a signature would misattribute agent output to the keyholder. The
+# env overrides beat any repo/global user.* config; --no-gpg-sign beats any
+# commit.gpgsign=true the operator has set.
+HARNESS_AUTHOR_NAME = "build-harness"
+HARNESS_AUTHOR_EMAIL = "noreply"
+_COMMIT_ENV = {
+    "GIT_AUTHOR_NAME": HARNESS_AUTHOR_NAME,
+    "GIT_AUTHOR_EMAIL": HARNESS_AUTHOR_EMAIL,
+    "GIT_COMMITTER_NAME": HARNESS_AUTHOR_NAME,
+    "GIT_COMMITTER_EMAIL": HARNESS_AUTHOR_EMAIL,
+}
+
+
+def _git(root: Path, *args: str, env: dict[str, str] | None = None) -> str:
     proc = subprocess.run(
         ["git", "-C", str(root), *args],
         capture_output=True,
         text=True,
         check=True,
+        env={**os.environ, **env} if env else None,
     )
     return proc.stdout
 
@@ -282,14 +298,15 @@ def commit_item(root: Path, item_id: str, statement: str, *, body: str = "") -> 
 
     ``--allow-empty`` keeps the one-item-one-commit invariant even when a
     verify passed without a diff — resume-from-last-commit (PLAN.md §5 item 7)
-    needs the commit to exist. Identity and signing assertions are #13's.
+    needs the commit to exist. Author and committer are pinned to the harness
+    identity and signing is forced off, regardless of operator git config.
     """
     root = Path(root)
     _git(root, "add", "-A")
     message = f"{item_id}: {statement}"
     if body:
         message += f"\n\n{body}"
-    _git(root, "commit", "--allow-empty", "-m", message)
+    _git(root, "commit", "--allow-empty", "--no-gpg-sign", "-m", message, env=_COMMIT_ENV)
     sha = _git(root, "rev-parse", "HEAD").strip()
     numstat = _git(root, "diff-tree", "--no-commit-id", "--numstat", "--root", "-r", "HEAD")
     files, insertions, deletions = _numstat_totals(numstat)

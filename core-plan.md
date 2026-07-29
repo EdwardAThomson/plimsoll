@@ -117,7 +117,7 @@ Ordering is load-bearing. Do not start an item whose dependencies are unticked.
   refused.
   *deps:* 11
 
-- [ ] **13. Commit per item**
+- [x] **13. Commit per item**
   One commit per item citing its id, distinct identity, unsigned.
   *verify:* `python -m pytest tests/test_commit.py -q` — asserts the item id
   appears in the message, the author is the harness identity and not the

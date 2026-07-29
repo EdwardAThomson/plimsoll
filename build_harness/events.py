@@ -28,7 +28,7 @@ import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
-from build_harness.db import EVENT_TYPES, HARNESS_DIR
+from build_harness.db import EVENT_TYPES, HARNESS_DIR, ensure_state_dir
 
 __all__ = [
     "EVENT_TYPES",
@@ -94,7 +94,12 @@ def append_event(
     payload = data if data is not None else {}
     ts = _now_iso()
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.parent.name == HARNESS_DIR:
+        # Same self-ignoring rule as open_db: harness state never gets swept
+        # into an item commit by the loop's ``git add -A``.
+        ensure_state_dir(path.parent)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
 
     conn.execute("BEGIN IMMEDIATE")
     try:
