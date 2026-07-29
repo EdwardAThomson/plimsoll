@@ -21,9 +21,12 @@ and never signed (SPEC.md §9, core-plan #13).
 Bounds (core-plan #14, SPEC.md §3 table + §5) are enforced here at their
 seams: ``run_step`` caps tool calls at 25 and requeries at 3 — on either
 limit it autosubmits (tells the model the budget is gone and returns its
-final text) — and wraps every ``send()`` in bounded backoff for
-``TransientBackendError``, so a rate limit is transport weather, never an
-item attempt (§4 ladder). ``run_item`` refuses to claim past the run's
+final text) — and wraps every ``send()`` in the §4 response ladder
+(``_send_on_ladder``, 1b-14): bounded backoff for ``TransientBackendError``
+(a rate limit is transport weather, never an item attempt), one
+condense-and-retry for ``ContextOverflow``, credential rotation for
+``AuthFailure`` (exhausted → the item parks ``blocked``), and a recorded
+model fallback on repeated hard failure. ``run_item`` refuses to claim past the run's
 ``ceil(1.5 × items)`` iteration budget and checks the item cost cap after
 every step, aborting the item immediately on a trip rather than winding
 down through the remaining, more expensive steps (§5). Garbage tool calls
@@ -57,7 +60,15 @@ from typing import TYPE_CHECKING, Any
 
 from build_harness import audit, bounds, queue, receipts, safety, scope, toolchain
 from build_harness.events import append_event
-from build_harness.turn import Backend, ToolCall, TransientBackendError, Turn, Usage
+from build_harness.turn import (
+    AuthFailure,
+    Backend,
+    ContextOverflow,
+    ToolCall,
+    TransientBackendError,
+    Turn,
+    Usage,
+)
 
 if TYPE_CHECKING:
     from build_harness.executor import Executor
@@ -231,32 +242,157 @@ def _dispatch_tool(root: Path, allowed: frozenset[str], call: ToolCall) -> str:
 
 
 @dataclass(frozen=True)
+class LadderRecord:
+    """One §4 ladder action above rung 1, recorded per SCHEMA.md §3.
+
+    Field names are ``transport.retry``'s own — ``run_item`` emits one event
+    per record verbatim. Rung 1 stays a bare count (``transport_retries``):
+    its backoffs never change what the model sees, while every record here
+    marks a send whose history, credential or model was altered — the
+    "cheaper model silently finishing the run" class the SPEC insists is
+    recorded, not inferred.
+    """
+
+    condition: str
+    action: str
+    model_before: str
+    model_after: str
+
+
+@dataclass(frozen=True)
 class StepResult:
     text: str
     tool_calls: int  # calls charged to the cap — garbage counts too (#14)
     requeries: int  # garbage calls and empty replies fed back as errors
     transport_retries: int  # backoffs survived — never item attempts (§4)
     usages: tuple[Usage, ...]
+    ladder: tuple[LadderRecord, ...] = ()  # rungs 2–4 taken (1b-14)
 
 
-def _send_with_backoff(
-    turn: Turn, *, max_retries: int, sleep: Callable[[float], None]
-) -> tuple[Any, int]:
-    """``turn.send()`` surviving ``TransientBackendError`` — §4's cheapest rung.
+# The user-role splice that stands in for a condensed span. A marker, not a
+# summary: the condenser that could summarize needs the very call that just
+# overflowed, so keep-recent is the only honest mechanical condense (§4).
+_CONDENSE_MARKER = (
+    "[context condensed after overflow: {dropped} earlier message(s) dropped;"
+    " the step payload above and the most recent messages are intact]"
+)
 
-    Returns ``(response, retries_taken)``. Past ``max_retries`` the error
-    re-raises: a persistently unreachable backend is the caller's problem,
-    but whatever it costs, it is never recorded as an item attempt.
+
+def _condense_messages(
+    messages: list[dict[str, Any]], *, keep_recent: int = bounds.CONDENSE_KEEP_RECENT
+) -> tuple[list[dict[str, Any]], int]:
+    """Keep-recent condense preserving §4's pinned set; returns (new, dropped).
+
+    ``messages[0]`` is the rendered step payload — the pinned set travels
+    inside it, so preserving that one message preserves the exemption. The
+    tail keeps the last ``keep_recent`` messages, extended backwards past any
+    leading ``tool`` results so no kept result orphans its dropped
+    ``tool_calls`` message. Dropping nothing returns the list unchanged with
+    ``dropped == 0`` — the caller must treat that as "condensing cannot help".
+    """
+    cut = len(messages) - keep_recent
+    while cut > 1 and messages[cut]["role"] == "tool":
+        cut -= 1
+    if cut <= 1:
+        return messages, 0
+    dropped = cut - 1
+    marker = {"role": "user", "content": _CONDENSE_MARKER.format(dropped=dropped)}
+    return [messages[0], marker, *messages[cut:]], dropped
+
+
+def _send_on_ladder(
+    turn: Turn,
+    *,
+    max_retries: int,
+    sleep: Callable[[float], None],
+    rotate: Callable[[], Backend | None] | None = None,
+    fallback: Callable[[], tuple[Backend, str] | None] | None = None,
+) -> tuple[Any, int, tuple[LadderRecord, ...]]:
+    """``turn.send()`` surviving SPEC.md §4's response ladder, cheapest rung first.
+
+    Returns ``(response, rung1_retries, ladder_records)``. Per rung:
+
+    - transient / rate limit → bounded backoff (unchanged 1a behaviour); past
+      ``max_retries`` the error re-raises — the caller's problem, but never
+      an item attempt.
+    - context overflow → condense the history once (pinned payload and recent
+      tail kept) and retry; a second overflow, or one that condensing cannot
+      shrink, propagates — deterministic failures must not loop.
+    - auth failure → ``rotate()`` for the next credential's backend and retry;
+      ``None`` (or no rotator) propagates for ``run_item`` to park the item.
+    - any other error is a hard failure: with no ``fallback`` it propagates
+      exactly as before this ladder existed; with one, the same model is
+      retried once — "repeated" — and the second failure swaps in the
+      fallback's (backend, model) and retries, recorded. A hard failure on
+      the fallback itself propagates: the ladder has no further rung.
+
+    Rungs 2–4 retry without sleeping: their conditions are deterministic, so
+    the retry is justified by the changed state (condensed history, new
+    credential, new model), never by waiting.
     """
     retries = 0
+    records: list[LadderRecord] = []
+    condensed = False
+    hard_failures = 0
+    fell_back = False
     while True:
         try:
-            return turn.send(), retries
+            return turn.send(), retries, tuple(records)
         except TransientBackendError:
             if retries >= max_retries:
                 raise
             sleep(min(2.0**retries, 30.0))
             retries += 1
+        except ContextOverflow:
+            if condensed:
+                raise
+            turn.messages, dropped = _condense_messages(turn.messages)
+            if dropped == 0:
+                raise
+            condensed = True
+            records.append(
+                LadderRecord(
+                    condition="context overflow",
+                    action=f"condensed history ({dropped} message(s) dropped),"
+                    " retrying once",
+                    model_before=turn.model,
+                    model_after=turn.model,
+                )
+            )
+        except AuthFailure:
+            replacement = rotate() if rotate is not None else None
+            if replacement is None:
+                raise
+            turn.backend = replacement
+            records.append(
+                LadderRecord(
+                    condition="auth failure",
+                    action="rotated credential, retrying",
+                    model_before=turn.model,
+                    model_after=turn.model,
+                )
+            )
+        except Exception as exc:
+            if fallback is None or fell_back:
+                raise
+            hard_failures += 1
+            if hard_failures < bounds.HARD_FAILURES_BEFORE_FALLBACK:
+                continue  # one same-model retry first — then it is "repeated"
+            swapped = fallback()
+            if swapped is None:
+                raise
+            backend, model = swapped
+            records.append(
+                LadderRecord(
+                    condition="repeated hard failure",
+                    action=f"failover: fell back after {exc!r}",
+                    model_before=turn.model,
+                    model_after=model,
+                )
+            )
+            turn.backend = backend
+            turn.model = model
+            fell_back = True
 
 
 def _refuse_calls(turn: Turn, calls: tuple[ToolCall, ...], message: str) -> None:
@@ -288,6 +424,8 @@ def run_step(
     max_requeries: int = bounds.MAX_REQUERIES_PER_STEP,
     max_transport_retries: int = bounds.MAX_TRANSPORT_RETRIES,
     sleep: Callable[[float], None] = time.sleep,
+    rotate: Callable[[], Backend | None] | None = None,
+    fallback: Callable[[], tuple[Backend, str] | None] | None = None,
 ) -> StepResult:
     """One fresh session: payload in, final text out, bounds enforced (#14).
 
@@ -315,13 +453,19 @@ def run_step(
     turn = Turn(backend=backend, model=model, tools=list(tools) or None)
     turn.add_user(payload.render())
     tool_calls = requeries = transport_retries = 0
+    ladder: list[LadderRecord] = []
 
     def send() -> Any:
         nonlocal transport_retries
-        response, retries = _send_with_backoff(
-            turn, max_retries=max_transport_retries, sleep=sleep
+        response, retries, records = _send_on_ladder(
+            turn,
+            max_retries=max_transport_retries,
+            sleep=sleep,
+            rotate=rotate,
+            fallback=fallback,
         )
         transport_retries += retries
+        ladder.extend(records)
         return response
 
     def finish(response: Any) -> StepResult:
@@ -331,6 +475,7 @@ def run_step(
             requeries=requeries,
             transport_retries=transport_retries,
             usages=tuple(turn.usages),
+            ladder=tuple(ladder),
         )
 
     def autosubmit(reason: str) -> StepResult:
@@ -822,6 +967,23 @@ def run_item(
                     "model_after": model,
                 },
             )
+        # Rungs 2–4 (1b-14): one event per ladder action, the record's own
+        # fields — a fallback that changed the model is visible in the stream,
+        # never inferred from confusing output (§4).
+        for record in result.ladder:
+            append_event(
+                conn,
+                path,
+                run_id,
+                "transport.retry",
+                item_id=item_id,
+                data={
+                    "condition": record.condition,
+                    "action": record.action,
+                    "model_before": record.model_before,
+                    "model_after": record.model_after,
+                },
+            )
 
     def abort_over_cap(*, from_running: bool) -> str:
         """SPEC.md §5: the item cap aborts *that item*, records it, and the
@@ -896,6 +1058,23 @@ def run_item(
             transport_retries=transport,
         )
 
+    def park_auth(exc: AuthFailure, *, from_running: bool) -> str:
+        """§4 rung 3, rotations exhausted: the credential is rejected and no
+        replacement exists. "If none left, ``blocked`` with the reason" — a
+        sticky park waiting on a credential, not a failure the counter sees:
+        a retry re-presents the same rejected key."""
+        if from_running:
+            queue.start_verifying(conn, path, item_id, reason="auth failure")
+        return queue.record_auth_blocked(
+            conn,
+            path,
+            item_id,
+            attempt,
+            now=now,
+            reason=str(exc),
+            transport_retries=transport,
+        )
+
     if pause_requested():
         return pause_item()
     pinned = _pinned(conn, run_id, item_id)
@@ -905,6 +1084,8 @@ def run_item(
         )
     except TransientBackendError as exc:
         return release_exhausted(exc)
+    except AuthFailure as exc:
+        return park_auth(exc, from_running=True)
     except EmptyExtraction as exc:
         return record_empty(exc, from_running=True)
     step_done(prepare)
@@ -918,6 +1099,8 @@ def run_item(
         )
     except TransientBackendError as exc:
         return release_exhausted(exc)
+    except AuthFailure as exc:
+        return park_auth(exc, from_running=True)
     except EmptyExtraction as exc:
         return record_empty(exc, from_running=True)
     step_done(execute)
@@ -1008,6 +1191,10 @@ def run_item(
         # Still in 'verifying' — release accepts that too (the COMMIT step
         # runs there), and the passed verify's receipt survives the abandon.
         return release_exhausted(exc)
+    except AuthFailure as exc:
+        # Also still in 'verifying' — the park's recorder requires it, and
+        # the tick was never granted, so this is a park, not a retraction.
+        return park_auth(exc, from_running=False)
     except EmptyExtraction as exc:
         # Also still in 'verifying': the tick was never granted, so a mute
         # COMMIT step is an ordinary recorded failure, not a retraction.

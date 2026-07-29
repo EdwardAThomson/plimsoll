@@ -99,6 +99,13 @@ class LoopExecutor:
     max_requeries: int = bounds.MAX_REQUERIES_PER_STEP
     max_transport_retries: int = bounds.MAX_TRANSPORT_RETRIES
     sleep: Callable[[float], None] = field(default=time.sleep)
+    # §4 ladder rungs 3 and 4 (1b-14), LoopExecutor-only — the delegate owns
+    # its own transport. ``rotate`` yields the next credential's backend (or
+    # ``None``: exhausted); ``fallback`` yields the (backend, model) to fall
+    # back to after repeated hard failure (or ``None``: no fallback
+    # configured). Both default None: behaviour identical to before 1b-14.
+    rotate: Callable[[], Backend | None] | None = None
+    fallback: Callable[[], tuple[Backend, str] | None] | None = None
 
     def run_step(
         self, item_id: str, worktree: Path, payload: StepPayload
@@ -114,6 +121,8 @@ class LoopExecutor:
             max_requeries=self.max_requeries,
             max_transport_retries=self.max_transport_retries,
             sleep=self.sleep,
+            rotate=self.rotate,
+            fallback=self.fallback,
         )
 
 

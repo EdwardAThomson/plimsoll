@@ -32,6 +32,25 @@ class RateLimited(TransientBackendError):
     """The 429 flavor, kept distinct so ``progress`` can name it (§4)."""
 
 
+class ContextOverflow(Exception):
+    """The prompt exceeds the model's window — §4 ladder rung 2.
+
+    Deliberately NOT a ``TransientBackendError``: waiting cannot heal a
+    deterministic overflow, so rung 1's backoff would burn its whole retry
+    budget re-sending the same too-large prompt. The ladder's answer is to
+    condense the history (preserving §4's pinned set) and retry exactly once.
+    """
+
+
+class AuthFailure(Exception):
+    """The credential was rejected — §4 ladder rung 3.
+
+    Also not transient: a 401/403 does not clear by waiting. The ladder's
+    answer is to rotate to another credential; with none left, the item is
+    parked ``blocked`` with the reason (SPEC.md §4), never silently retried.
+    """
+
+
 @dataclass(frozen=True)
 class ToolCall:
     id: str

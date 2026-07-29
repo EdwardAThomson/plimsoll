@@ -159,7 +159,7 @@ boundary, not two `Backend`s:
   *verify:* `scripts/py.sh -m pytest tests/test_doc_audit.py -q`
   *deps:* none
 
-- [ ] **1b-14. Response ladder rungs 2–4** (§4)
+- [x] **1b-14. Response ladder rungs 2–4** (§4)
   Context overflow → condense and retry once; auth failure → rotate, else
   block; repeated hard failure → fall back and **record it**. `LoopExecutor`
   only — the delegate handles its own transport.

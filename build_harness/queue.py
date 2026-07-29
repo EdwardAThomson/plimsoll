@@ -768,6 +768,36 @@ def record_precondition_unmet(
     )
 
 
+def record_auth_blocked(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    item_id: str,
+    attempt_id: str,
+    *,
+    now: int,
+    reason: str,
+    transport_retries: int = 0,
+) -> str:
+    """Auth failure, rotations exhausted: ``verifying`` → ``blocked(sticky)``.
+
+    SPEC.md §4 rung 3: "rotate credential; if none left, ``blocked`` with the
+    reason". Like exit 2, this asserts nothing about the item — the attempt
+    ends ``abandoned``, the failure counter is untouched, and what is owed is
+    a working credential, which no retry can conjure.
+    """
+    return _park_sticky_from_verifying(
+        conn,
+        path,
+        item_id,
+        attempt_id,
+        now=now,
+        outcome="abandoned",
+        reason=f"auth failure: {reason}",
+        owed="configure a valid credential, then unblock",
+        transport_retries=transport_retries,
+    )
+
+
 def record_halt(
     conn: sqlite3.Connection,
     path: str | Path,

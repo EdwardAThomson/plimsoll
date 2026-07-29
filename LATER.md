@@ -14,12 +14,12 @@ was noticed under and where it should land instead of the 1a diff.
   There is no startup surface in 1a until the run driver exists; wire it where
   `harness start` (#16b/#19) assembles the run, using
   `bounds.item_cost_cap()` against the configured value.
-- **Response-ladder rungs 2–4** (context overflow → condense + retry once;
-  auth failure → rotate credential; repeated hard failure → model fallback,
-  recorded). SPEC.md §4 ladder. #14 ships rung 1 (rate limit / transient 5xx
-  → `turn.TransientBackendError`, bounded backoff in `loop.run_step`); the
-  other rungs need the live adapter (item 6, currently blocked on a key) and
-  a credential/model config surface that 1a does not have.
+- **Run-driver config for ladder rungs 3–4.** 1b-14 ships the mechanism —
+  `LoopExecutor(rotate=..., fallback=...)`, both optional, exercised in
+  `tests/test_response_ladder.py` — but no 1b item gives the operator a
+  config surface (credential list, fallback model) that populates them at
+  `harness start`. SPEC.md §4 notes fallback "is a config list rather than
+  an integration"; wire it where the run driver assembles the executor.
 - **SCHEMA.md §3 registry lacks `loop.heartbeat`.** Core-plan #16b (added
   2026-07-29, after SCHEMA.md was written) requires the loop to write its own
   heartbeat to the event stream, distinct from `watcher.heartbeat`; the type
@@ -27,12 +27,6 @@ was noticed under and where it should land instead of the 1a diff.
   SCHEMA.md document is the operator's contract ("do not rewrite") — the §3
   table amendment (`loop.heartbeat` | pid | loop liveness; staleness = dead,
   not quiet) is the operator's to make.
-- **Mapping live-backend provider errors onto `turn.TransientBackendError`.**
-  `live_backend.py` delegates retry hardening to llm-backends; whatever still
-  escapes (429s past its internal retries, 5xx) should be wrapped so
-  `run_step`'s backoff sees it. Blocked on the same missing API key as item 6
-  — do it when the smoke test can actually run.
-
 - **Config-driven git execution vectors on agent-writable repos.** Item 18
   closed the hook vector on the mechanical commit (`core.hooksPath=/dev/null`
   in `loop._git`) and strips `SSH_AUTH_SOCK` from every harness-side git

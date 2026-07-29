@@ -25,7 +25,15 @@ from __future__ import annotations
 
 from typing import Any
 
-from build_harness.turn import Response, ToolCall, Usage
+from build_harness.turn import (
+    AuthFailure,
+    ContextOverflow,
+    RateLimited,
+    Response,
+    ToolCall,
+    TransientBackendError,
+    Usage,
+)
 
 # USD per million tokens (input, output). Anthropic first-party rates.
 PRICES_PER_MTOK: dict[str, tuple[float, float]] = {
@@ -35,6 +43,31 @@ PRICES_PER_MTOK: dict[str, tuple[float, float]] = {
 }
 
 DEFAULT_MODEL = "claude-haiku-4-5"
+
+
+def _map_error(exc: Exception) -> Exception | None:
+    """Classify a provider error into the seam's §4 ladder types, or ``None``.
+
+    Classification only, never retry — llm-backends' client carries its own
+    retry hardening, and an adapter that retried on top of it would multiply
+    both budgets. Without this mapping the ladder can never fire on the live
+    path: the "control that silently does not exist" anti-pattern (§14).
+
+    Anthropic errors carry ``status_code``; an overflow is a 413, or a 400
+    whose message names the prompt/context as too long. Anything unrecognized
+    returns ``None`` and propagates untouched — rung 4's hard-failure class.
+    """
+    status = getattr(exc, "status_code", None)
+    if status in (401, 403):
+        return AuthFailure(str(exc))
+    if status == 429:
+        return RateLimited(str(exc))
+    message = str(exc).lower()
+    if status == 413 or "prompt is too long" in message or "context window" in message:
+        return ContextOverflow(str(exc))
+    if isinstance(status, int) and status >= 500:
+        return TransientBackendError(str(exc))
+    return None
 
 
 def _to_anthropic_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -132,5 +165,11 @@ class LiveBackend:
         }
         if tools:
             kwargs["tools"] = tools
-        raw = self._get_client().messages.create(**kwargs)
+        try:
+            raw = self._get_client().messages.create(**kwargs)
+        except Exception as exc:
+            mapped = _map_error(exc)
+            if mapped is not None:
+                raise mapped from exc
+            raise
         return _response_from(raw, self.model)
