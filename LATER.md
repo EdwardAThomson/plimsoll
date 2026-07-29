@@ -67,3 +67,36 @@ was noticed under and where it should land instead of the 1a diff.
   amendment is the operator's to make — SCHEMA.md is the contract, "do not
   rewrite". A follow-on could re-render lost `## Doc audit` sections into
   BLOCKED.md from the event stream after a retry reset.
+
+## Memory invalidation is not built (SPEC.md §6) — the largest known gap
+
+There is no `build_harness/memory.py`. The durable/volatile split, the probe
+command carried by every volatile entry, and the re-probe at the first step of
+every run are all specified in §6 and absent from 1a and 1b.
+
+This is the one fractal failure the harness does not yet defend against, and
+the assessment calls it fractal's single systemic design flaw: the node probed
+for Docker, found none, wrote *"Do not re-derive this each iteration, and do
+not try to install Docker"* into its own memory, and believed itself for eleven
+hours after Docker was installed — ~$77 of elaborate workarounds for a command
+it could by then have run.
+
+It does not bite a single short run, which is why 1a and 1b got away without
+it. It bites the moment the same project is run repeatedly — which is exactly
+the `llm-brain-demo` rebuild that Phase 2 exists to do. Build it before that
+comparison, not after.
+
+A cached *negative* capability is the expensive kind: it does not stop the
+build, it silently redirects it into workarounds, and every workaround looks
+like diligence in the log. Nothing reads as wrong.
+
+## INTERPRET and PLAN need a `Backend`, which §16 got wrong
+
+Recorded 2026-07-29 while building the entry point. §16 claimed INTERPRET and
+PLAN "work fine over the CLI because they need `str -> str`". They do not —
+both validate a *tool call* (`emit_spec`, `emit_checklist`), so both need a
+`Backend`, and the delegate path had none. `delegate_backend.DelegateBackend`
+now covers it by asking `claude -p` for the arguments as a lone JSON object and
+synthesizing the `ToolCall`. That is structured output over a text channel; it
+is safe only because both call sites already validate every field. If a
+stronger channel is ever needed, that is where to look.

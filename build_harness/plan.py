@@ -543,7 +543,9 @@ def freeze_checklist(conn: sqlite3.Connection, run_id: str) -> None:
     conn.execute("UPDATE item SET frozen = 1 WHERE run_id = ?", (run_id,))
 
 
-def _render_prompt(prompt: str, interpretation: InterpretResult) -> str:
+def _render_prompt(
+    prompt: str, interpretation: InterpretResult, environment: str = ""
+) -> str:
     acceptance = "\n".join(
         f"- {e.criterion} — verified by: {e.command}" for e in interpretation.acceptance
     )
@@ -557,7 +559,8 @@ def _render_prompt(prompt: str, interpretation: InterpretResult) -> str:
         f"Mode: {interpretation.mode} — {interpretation.mode_reason}\n\n"
         f"Goal:\n{interpretation.goal}\n\n"
         f"Acceptance:\n{acceptance}\n\n"
-        f"Operator prompt:\n{prompt}"
+        + (f"{environment}\n\n" if environment else "")
+        + f"Operator prompt:\n{prompt}"
     )
 
 
@@ -572,6 +575,7 @@ def plan(
     generated_at: str,
     created_at: int,
     model: str = "faux-1",
+    environment: str = "",
 ) -> PlanResult:
     """Drive one turn, validate, render ``checklist.yaml``, load, freeze.
 
@@ -582,7 +586,7 @@ def plan(
     root = Path(root)
 
     turn = Turn(backend=backend, model=model, tools=[EMIT_CHECKLIST_TOOL])
-    turn.add_user(_render_prompt(prompt, interpretation))
+    turn.add_user(_render_prompt(prompt, interpretation, environment))
     response = turn.send()
 
     call = next((c for c in response.tool_calls if c.name == "emit_checklist"), None)

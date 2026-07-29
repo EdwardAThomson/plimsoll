@@ -22,3 +22,6 @@ extend-exclude = ["wiki", "notes", ".fractal"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP"]
+
+[project.scripts]
+harness = "build_harness.cli:main"

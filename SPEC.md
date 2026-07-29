@@ -1344,6 +1344,16 @@ and declared correctness from static reading (§8).
 
 ### Two mechanisms delegation requires
 
+**INTERPRET and PLAN still need a `Backend`.** An earlier draft of this section
+claimed they "work fine over the CLI because they need `str -> str`". That was
+wrong, and building the entry point proved it: both validate a *tool call*
+(`emit_spec`, `emit_checklist`), so both need a `Backend` the delegate path does
+not otherwise have. `DelegateBackend` asks `claude -p` for the call's arguments
+as a lone JSON object and synthesizes the `ToolCall` — structured output over a
+text channel, safe only because both call sites validate every field and refuse
+malformed arguments. Without it the delegate path can build items but cannot
+produce the checklist that gives it items to build.
+
 **Usage must be parsed, not inherited.** `claude -p --output-format json`
 reports usage and `total_cost_usd` — fractal read cost from this exact surface.
 `llm-backends`' wrapper throws it away, so `DelegateExecutor` parses the JSON

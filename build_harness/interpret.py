@@ -347,7 +347,9 @@ def _write_stamped(path: Path, stamp: str, body: str) -> None:
     path.write_text(stamp + "\n" + body, encoding="utf-8")
 
 
-def _render_prompt(prompt: str, inventory: list[SurveyEntry], decision: str) -> str:
+def _render_prompt(
+    prompt: str, inventory: list[SurveyEntry], decision: str, environment: str = ""
+) -> str:
     if inventory:
         lines = "\n".join(f"- {e.path} [{e.provenance}]" for e in inventory)
         inventory_block = f"Documents already present (SURVEY inventory):\n{lines}"
@@ -362,7 +364,8 @@ def _render_prompt(prompt: str, inventory: list[SurveyEntry], decision: str) -> 
         "rejected alternative as an assumption.\n\n"
         f"{inventory_block}\n\n"
         f"Documentation decision (mechanical, already made): {decision}.\n\n"
-        f"Operator prompt:\n{prompt}"
+        + (f"{environment}\n\n" if environment else "")
+        + f"Operator prompt:\n{prompt}"
     )
 
 
@@ -376,6 +379,7 @@ def interpret(
     generated_at: str,
     model: str = "faux-1",
     preset: Preset | None = None,
+    environment: str = "",
 ) -> InterpretResult:
     """Drive one turn, validate the ``emit_spec`` call, write the §2 files.
 
@@ -393,7 +397,7 @@ def interpret(
     decision = classify_decision(inventory)
 
     turn = Turn(backend=backend, model=model, tools=[EMIT_SPEC_TOOL])
-    turn.add_user(_render_prompt(prompt, inventory, decision))
+    turn.add_user(_render_prompt(prompt, inventory, decision, environment))
     response = turn.send()
 
     call = next((c for c in response.tool_calls if c.name == "emit_spec"), None)

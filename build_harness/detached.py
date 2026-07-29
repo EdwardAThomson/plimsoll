@@ -325,7 +325,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--backend", choices=("faux", "live"), default="faux")
     parser.add_argument("--script", default=None, help="faux backend: JSON response script")
-    parser.add_argument("--model", default="faux-1")
+    parser.add_argument(
+        "--model",
+        default="faux-1",
+        help="delegate: a claude CLI alias or full id; loop: an API model id",
+    )
     parser.add_argument(
         "--executor",
         choices=("loop", "delegate"),
@@ -349,7 +353,10 @@ def main(argv: list[str] | None = None) -> int:
         # The delegate owns the loop; no transport backend exists to build,
         # and run_item never touches ``backend`` when an executor is given.
         backend = None
-        executor = DelegateExecutor()
+        # --model must reach the delegate: DelegateExecutor() took the field's
+        # default, so a run's model was whatever the CLI happened to be
+        # configured to regardless of what the operator asked for.
+        executor = DelegateExecutor(model=args.model)
     else:
         backend = _build_backend(args.backend, args.script, args.model)
         # executor=None: run_item builds the default LoopExecutor — the
