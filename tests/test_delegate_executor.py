@@ -133,7 +133,15 @@ def test_usage_populated_from_json(tmp_path):
     # The prompt went over stdin, rendered exactly as any executor sees it.
     (call,) = _calls(log)
     assert call["stdin"] == _payload().render()
-    assert call["argv"][:3] == ["-p", "--output-format", "json"]
+    # bypassPermissions is load-bearing: without it a headless -p run denies
+    # every file edit (found by smoke_delegate, 1b-3).
+    assert call["argv"][:5] == [
+        "-p",
+        "--output-format",
+        "json",
+        "--permission-mode",
+        "bypassPermissions",
+    ]
 
 
 # --- the env walls ----------------------------------------------------------

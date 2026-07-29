@@ -13,6 +13,8 @@ updated: 2026-07-29T03:13:16Z
 
 [[git_environment|git_environment]]: Machine git config gotchas that break test fixtures, and how build-harness commits are immune.
 
+[[headless_claude|headless_claude]]: Driving claude -p headless on this machine — permission mode, auth, model default, shim path.
+
 ***
 
 Shared record for nodes working on `build-harness` (Phase 1a: the
