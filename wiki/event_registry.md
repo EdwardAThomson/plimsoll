@@ -56,3 +56,12 @@ Practical consequences when designing a feature that "should emit an event":
   indexes or triggers, so nothing else needs recreating). Record the
   SCHEMA.md §3 doc delta in `LATER.md` for the operator rather than editing
   the contract. Registry count as of #16b: 22 strings.
+- **The event's `data` is the durable record; operator files are renderings.**
+  Lifecycle-level appends to project files (e.g. doc-audit findings into
+  `BLOCKED.md`) stay uncommitted until the next item's commit sweeps them —
+  and a retry's worktree reset (`git reset --hard` + `clean -fd`) reverts
+  the file first. Anything whose loss would falsify an already-emitted event
+  must be carried in the event `data` itself (extra fields beyond SCHEMA §3's
+  list are additive and safe — consumers match on fields, rule 3). Same
+  split as `ASSUMPTIONS.md` vs the `assumption` table. Record the field-list
+  delta in `LATER.md` for the operator.
