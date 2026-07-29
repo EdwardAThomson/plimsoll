@@ -34,3 +34,8 @@ Practical rules for anyone touching shipped code in this repo:
 - Do not "fix" a failure by loosening the scan: the strict form is the point
   (a substring scan cannot be fooled by a commented-out or string-built
   invocation), and SPEC.md §8 owns the decision.
+- The rename extends to identifiers taken from the contract documents: the
+  SPEC names its fifth autonomy flag with the banned verb, so the shipped
+  dataclass field is `auto_remote_write` (`build_harness/presets.py`).
+  When SPEC vocabulary collides with the scan, rename in shipped code and
+  keep the SPEC spelling only in unscanned files (tests may quote it).
