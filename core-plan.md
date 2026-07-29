@@ -91,7 +91,7 @@ Ordering is load-bearing. Do not start an item whose dependencies are unticked.
 
 ## Phase 3 — The loop
 
-- [ ] **10. Item queue and state machine**
+- [x] **10. Item queue and state machine**
   States and transitions from `SPEC.md` §3, claims, sticky vs dependency
   blocks, append-only attempts.
   *verify:* `python -m pytest tests/test_queue.py -q` — must include the two

@@ -6,6 +6,9 @@ stream (SCHEMA.md §3); its writer and reader live in ``build_harness.events``.
 Schema v3 adds the freeze triggers: the §1 invariant that on a closed run,
 once ``frozen=1``, no item row may be inserted or deleted and no
 ``statement``/``ordinal``/verify may change, enforced by the storage layer.
+Schema v4 makes the §1 "append-only" comment on ``attempt`` a storage rule:
+no row is ever deleted, and a row is writable only while open — an open
+attempt may be completed once, then it is immutable.
 
 Migration is tracked with ``PRAGMA user_version``: ``open_db`` applies each DDL
 step from the stored version up to ``SCHEMA_VERSION``, so a fresh database is
@@ -17,7 +20,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 HARNESS_DIR = ".harness"
 DB_FILENAME = "state.db"
@@ -266,7 +269,27 @@ BEGIN
 END;
 """
 
-_MIGRATIONS: dict[int, str] = {1: _DDL_V1, 2: _DDL_V2, 3: _DDL_V3}
+# SCHEMA.md §1 marks attempt "append-only" and SPEC.md §3 says why: "an item
+# whose failure field was overwritten twice tells you nothing." Same pattern
+# as the v3 freeze triggers — the database rejects the write, so history
+# cannot be rewritten by a persuasive caller. An open row (ended_at NULL) may
+# still be updated: that is how an attempt is completed, exactly once.
+_DDL_V4 = """
+CREATE TRIGGER trg_attempt_no_delete
+BEFORE DELETE ON attempt
+BEGIN
+  SELECT RAISE(ABORT, 'attempts are append-only: rows are never deleted');
+END;
+
+CREATE TRIGGER trg_attempt_no_update_ended
+BEFORE UPDATE ON attempt
+WHEN OLD.ended_at IS NOT NULL
+BEGIN
+  SELECT RAISE(ABORT, 'attempts are append-only: a completed attempt is immutable');
+END;
+"""
+
+_MIGRATIONS: dict[int, str] = {1: _DDL_V1, 2: _DDL_V2, 3: _DDL_V3, 4: _DDL_V4}
 
 TABLES = (
     "run",
