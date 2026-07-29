@@ -64,7 +64,7 @@ Ordering is load-bearing. Do not start an item whose dependencies are unticked.
 
 ## Phase 2 — Run preamble
 
-- [ ] **7. SURVEY**
+- [x] **7. SURVEY**
   Mechanical inventory and provenance classification (`SPEC.md` §1). No model
   call.
   *verify:* `python -m pytest tests/test_survey.py -q` — fixture tree of
