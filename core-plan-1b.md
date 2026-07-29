@@ -44,7 +44,7 @@ boundary, not two `Backend`s:
   Extract the EXECUTE boundary from `loop.run_step` into an `Executor` protocol:
   given an item, a worktree and a payload, return a `StepResult`. Wrap the
   existing 1a path as `LoopExecutor` with no behaviour change.
-  *verify:* `python -m pytest tests/test_executor_protocol.py -q` — asserts the
+  *verify:* `scripts/py.sh -m pytest tests/test_executor_protocol.py -q` — asserts the
   1a end-to-end closed run is byte-identical through `LoopExecutor`.
   *deps:* none
 
@@ -63,7 +63,7 @@ boundary, not two `Backend`s:
     §8 envelope applies to the subprocess exactly as to the harness
   - map a non-zero exit and a timeout onto the item state machine, not onto a
     crash
-  *verify:* `python -m pytest tests/test_delegate_executor.py -q` — asserts
+  *verify:* `scripts/py.sh -m pytest tests/test_delegate_executor.py -q` — asserts
   usage is populated from the JSON, that the env carries no API key or auth
   sock, and that a timeout parks the item rather than raising.
   *deps:* 1b-1
@@ -83,7 +83,7 @@ boundary, not two `Backend`s:
   the item's declared scope and emits `scope.exceeded` for anything outside it.
   **Advisory, not blocking** — per `[Hermes]`' phantom-reference precedent
   (§3), a weak signal is recorded, not enforced.
-  *verify:* `python -m pytest tests/test_scope_diff.py -q` — an item that
+  *verify:* `scripts/py.sh -m pytest tests/test_scope_diff.py -q` — an item that
   edits an out-of-scope file produces the event and still commits; an in-scope
   item produces none.
   *deps:* 1b-2
@@ -93,7 +93,7 @@ boundary, not two `Backend`s:
   OpenRouter route is configured and `loop` when one is. Recorded in `run` and
   in `run.started`, because a run's numbers are not comparable across
   executors.
-  *verify:* `python -m pytest tests/test_executor_select.py -q`
+  *verify:* `scripts/py.sh -m pytest tests/test_executor_select.py -q`
   *deps:* 1b-2
 
 ## Phase 1 — Findings from the controlled benchmark
@@ -104,11 +104,11 @@ boundary, not two `Backend`s:
   images had no Python and two then declared correctness from static reading.
   This repo demonstrated it: `python` is not on PATH here, only
   `.venv/bin/python`.
-  *verify:* `python -m pytest tests/test_toolchain.py -q` — a `verify` naming
+  *verify:* `scripts/py.sh -m pytest tests/test_toolchain.py -q` — a `verify` naming
   an absent binary parks the item at exit 2 and never ticks.
   *deps:* none
 
-- [ ] **1b-7. Normalise 1a's `verify` commands**
+- [x] **1b-7. Normalise 1a's `verify` commands**
   `core-plan.md` says `python -m pytest`; only `.venv/bin/python` exists. Every
   `verify` in both plans resolves its interpreter explicitly.
   *verify:* `scripts/verify_commands_runnable.sh` — every `verify` string in
@@ -119,7 +119,7 @@ boundary, not two `Backend`s:
   A retry re-enters with completed work intact; anything committed, written or
   verified stays. `[NullClaw]` restarted on transport failure and turned a
   correct edit into an empty patch.
-  *verify:* `python -m pytest tests/test_retry_resume.py -q` — an item that
+  *verify:* `scripts/py.sh -m pytest tests/test_retry_resume.py -q` — an item that
   fails after a committed edit retries without losing it.
   *deps:* 1b-1
 
@@ -127,12 +127,12 @@ boundary, not two `Backend`s:
   Zero extractable actions from a non-empty response is an error, never a
   completed step. `[Aider]` exited clean with empty patches on the same model
   that resolves 10/20 elsewhere.
-  *verify:* `python -m pytest tests/test_empty_extraction.py -q`
+  *verify:* `scripts/py.sh -m pytest tests/test_empty_extraction.py -q`
   *deps:* 1b-1
 
 - [ ] **1b-10. `systemd-inhibit` around long runs** (§7)
   A suspended host froze an overnight eval run — alive, not progressing.
-  *verify:* `python -m pytest tests/test_inhibit.py -q` — asserts the wrapper
+  *verify:* `scripts/py.sh -m pytest tests/test_inhibit.py -q` — asserts the wrapper
   is applied when available and its absence is warned, not fatal.
   *deps:* none
 
@@ -141,13 +141,13 @@ boundary, not two `Backend`s:
 - [ ] **1b-11. Claim expiry and stale-claim reclaim** (§3)
   Heartbeats on `running`, reclaim on restart, worktree reset to the last item
   commit before retry, dead attempt recorded as `failed`.
-  *verify:* `python -m pytest tests/test_claim_expiry.py -q`
+  *verify:* `scripts/py.sh -m pytest tests/test_claim_expiry.py -q`
   *deps:* none
 
 - [ ] **1b-12. Autonomy presets** (§1)
   `full` / `supervised` / `review-gated` / `dry` over the existing flags.
   `auto-push` off in every preset.
-  *verify:* `python -m pytest tests/test_presets.py -q` — asserts no preset
+  *verify:* `scripts/py.sh -m pytest tests/test_presets.py -q` — asserts no preset
   enables `auto-push` and that `dry` executes nothing.
   *deps:* none
 
@@ -156,14 +156,14 @@ boundary, not two `Backend`s:
   Every 5 items and at run end: one cheap call over the artifacts and the
   commits since the last audit. Reports *ran, found nothing* rather than
   staying silent.
-  *verify:* `python -m pytest tests/test_doc_audit.py -q`
+  *verify:* `scripts/py.sh -m pytest tests/test_doc_audit.py -q`
   *deps:* none
 
 - [ ] **1b-14. Response ladder rungs 2–4** (§4)
   Context overflow → condense and retry once; auth failure → rotate, else
   block; repeated hard failure → fall back and **record it**. `LoopExecutor`
   only — the delegate handles its own transport.
-  *verify:* `python -m pytest tests/test_response_ladder.py -q`
+  *verify:* `scripts/py.sh -m pytest tests/test_response_ladder.py -q`
   *deps:* 1b-8
 
 - [ ] **1b-15. Price table from the transport, not hardcoded**
@@ -172,7 +172,7 @@ boundary, not two `Backend`s:
   §12 called out in the eval rig's hardcoded `$3/$15`. Take usage from the
   response, cost from the backend, and record `cost_usd` as NULL when the
   backend does not report one rather than inventing it.
-  *verify:* `python -m pytest tests/test_pricing.py -q` — an unknown model
+  *verify:* `scripts/py.sh -m pytest tests/test_pricing.py -q` — an unknown model
   yields NULL cost and an event, never a silent zero.
   *deps:* none
 
