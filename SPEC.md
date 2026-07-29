@@ -507,6 +507,16 @@ $16.83 for no output.
 syntax errors trigger a requery, max 3, then autosubmit. It distinguishes *the
 model produced garbage* from *the task failed* — fractal conflated these.
 
+**A parser that extracts nothing fails loudly.** `[Aider]` on its default
+`whole` edit-format met a model that answers as a tool-caller, extracted
+nothing, applied no edit, and exited cleanly with an **empty patch** in ~10s —
+the same model that resolves 10/20 through `[mini-SWE-agent]`. Nothing crashed;
+the harness and the model simply disagreed on modality and the result was
+silence. So: zero extractable actions from a non-empty response is an **error**,
+never a completed step. Log the raw response, requery once naming the expected
+form, then block with the mismatch recorded. Prefer the model's native modality
+over imposing one.
+
 ### Ticking an item: the verification receipt
 
 P1 is the most valuable thing fractal had and the only principle in §2 with no
@@ -547,6 +557,21 @@ The cost of this is real — an extra command run per item, plus the negative
 control — and it is the right thing to spend on. Fractal's failures were never
 the model lying; they were verifications that quietly proved less than they
 appeared to.
+
+**A green receipt is hygiene, not an oracle.** Measured on SWE-bench, where the
+acceptance test is hidden from the agent: running the *existing* suite catches
+regressions but cannot confirm the requirement was met. The same holds wherever
+the loop authors its own tests (§1) — passing proves nothing broke, not that the
+goal was reached. Receipts stop a false claim; they do not manufacture a true
+one. Where an external oracle exists, prefer it; where it does not, `progress`
+reports *verified*, never *correct*.
+
+**Push exploration past the first plausible fix.** `[OpenClaw]`'s one miss was a
+half-fix: it patched the write path, reasoned the read path was fine without
+running it, and stopped. An item is not done at the first edit that could work —
+trace every site the change touches. This is the same static-reasoning habit as
+the toolchain finding (§8), and it is what a negative control catches: a fix
+covering half the paths fails a control exercising the other half.
 
 **Not blocking is also a choice**, from `[Hermes]`, which gates completion on
 phantom card ids but only *records* suspected phantom references found in
@@ -624,6 +649,14 @@ The response ladder, cheapest first:
 | context overflow | condense (preserving §4's pinned set), retry once |
 | auth failure | rotate credential; if none left, `blocked` with the reason |
 | repeated hard failure on one model | fall back to another, and **record it** — a cheaper model silently finishing the run explains a lot of otherwise confusing output |
+
+**A retry resumes; it never restarts.** `[NullClaw]` completed a correct edit on
+django-10914, its curl-subprocess SSE transport died, and its retry restarted
+the whole task rather than resuming — converting a solved bug into an empty
+patch. Retry re-enters the conversation with completed work intact. Anything
+already committed, written or verified stays; only the failed call is repeated.
+A retry that discards finished work is worse than no retry, because it spends
+again to reach a state it already had.
 
 **Transport failures must not consume item attempts.** §3 allows two attempts
 per item; if a rate limit burns one, an item can exhaust its budget without the
@@ -814,6 +847,13 @@ exits at once, so nothing depends on an SSH connection.
   while finding no binary on its PATH, because user units do not get
   `~/.local/bin`. It looked healthy and did nothing.
 
+**Inhibit host suspend for the duration.** An overnight eval run froze because
+the host suspended — a real-time timer stops with the machine, and the run
+neither failed nor progressed. Wrap long runs in `systemd-inhibit` (or the
+platform equivalent) and treat a suspend-capable host as a configuration the
+harness warns about at startup. A frozen run is the worst failure shape
+available: it looks alive and is not.
+
 Surviving a reboot is a stronger requirement and is not claimed here. Per-item
 commits plus claim expiry (§3) make a restarted run resume correctly; what is
 missing is something to restart it, and that is a supervisor's job, not the
@@ -906,6 +946,16 @@ serves unreachable objects by SHA.
   `/dev/null` inside the container and keeps the mount allowlist outside the
   project root, tamper-proof. That is the right instinct: not "the agent won't
   read it" but "the agent cannot".
+- **The sandbox must contain the target project's toolchain.** Measured
+  2026-07-29 across six harnesses on SWE-bench Lite: the python-based images
+  (`[Hermes]`, `[Nanobot]`) ran the repo's tests; the ubuntu/node images
+  (`[Goose]`, `[OpenClaw]`, `[Pi]`, `[NullClaw]`) hit `python: command not
+  found`. Two of them then **declared correctness from static reading** —
+  *"The environment doesn't have Python installed — that's fine. The changes
+  are correct."* A `verify` that cannot execute makes receipts unearnable and
+  turns §3 into theatre. Preflight probes the toolchain each `verify` needs and
+  a missing one is **exit 2, blocked, not a pass**. This repo's own Phase 1a run
+  demonstrated the failure: `python` is not on PATH, only `.venv/bin/python`.
 - **Sandbox by default.** Recurring red flag across the reviews — `[Aider]`,
   `[Pi]`, `[Hermes]` and `[OpenClaw]` all execute unsandboxed by default.
   `[Codex CLI]` and `[Gemini CLI]` use platform-native primitives (bubblewrap,

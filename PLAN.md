@@ -168,6 +168,15 @@ reclaim on restart, worktree reset to the last item commit before retry. Needed
 the first time a run is killed mid-item, which will happen — but a crash on a
 one-afternoon run costs an afternoon, not a week.
 
+**From the controlled benchmark** (`agent-reviews/data/evals/harness-findings.md`,
+2026-07-29, N=4 so behaviour not ranking): sandbox ships the target toolchain and
+preflights it per `verify` (§8); retries resume rather than restart (§4); a
+parser extracting nothing from a non-empty response errors instead of returning
+an empty result (§3); `systemd-inhibit` around long runs (§7); exploration
+pushes past the first plausible fix (§3). The first two are the ones with
+measured cost behind them — two harnesses declared correctness they could not
+test, and one converted a solved bug into an empty patch by restarting on retry.
+
 **Autonomy presets** (§1). The flags exist in 1a as internal switches; this is
 naming the bundles and exposing them. `full` is the default and is what 1a runs.
 
