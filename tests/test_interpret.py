@@ -221,6 +221,15 @@ def test_never_overwrites_an_unstamped_file(tmp_path):
     assert (tmp_path / "ASSUMPTIONS.md").read_text() == human
 
 
+def test_refused_assumptions_write_leaves_no_partial_spec(tmp_path):
+    # ASSUMPTIONS.md is human ⇒ the whole write is refused; a failed run must
+    # not leave a half-delivered SPEC.md behind.
+    (tmp_path / "ASSUMPTIONS.md").write_text("Hand-written assumptions. No stamp.\n")
+    with pytest.raises(RefusingHumanOverwrite):
+        run_interpret(tmp_path, spec_args())
+    assert not (tmp_path / "SPEC.md").exists()
+
+
 def test_regenerates_a_stamped_prior_run_spec(tmp_path):
     old_spec = render_stamp("r_old", "2026-01-01T00:00:00Z") + "\n## Goal\n\nold\n"
     (tmp_path / "SPEC.md").write_text(old_spec)

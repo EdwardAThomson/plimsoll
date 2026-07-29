@@ -333,12 +333,16 @@ def _render_assumptions_body(assumptions: tuple[Assumption, ...]) -> str:
     return "# Assumptions\n\n" + "\n".join(blocks)
 
 
-def _write_stamped(path: Path, stamp: str, body: str) -> None:
-    """Write a harness file, refusing to overwrite anything unstamped (§2)."""
+def _refuse_if_human(path: Path) -> None:
+    """§2 fail-safe: an existing file without a valid stamp is read-only."""
     if path.exists() and parse_stamp(path.read_text(encoding="utf-8")) is None:
         raise RefusingHumanOverwrite(
             f"{path} exists without a valid provenance stamp — human-authored, read-only"
         )
+
+
+def _write_stamped(path: Path, stamp: str, body: str) -> None:
+    _refuse_if_human(path)
     path.write_text(stamp + "\n" + body, encoding="utf-8")
 
 
@@ -403,11 +407,15 @@ def interpret(
     assumptions = spec.assumptions + gap_assumptions
 
     stamp = render_stamp(run_id, generated_at, regenerable=True)
-    spec_path: Path | None = None
-    if decision != "adopt":
-        spec_path = root / "SPEC.md"
-        _write_stamped(spec_path, stamp, _render_spec_body(spec))
+    spec_path: Path | None = None if decision == "adopt" else root / "SPEC.md"
     assumptions_path = root / "ASSUMPTIONS.md"
+    # Check every target before writing any: a refused ASSUMPTIONS.md must not
+    # leave a half-delivered SPEC.md behind.
+    for target in (spec_path, assumptions_path):
+        if target is not None:
+            _refuse_if_human(target)
+    if spec_path is not None:
+        _write_stamped(spec_path, stamp, _render_spec_body(spec))
     _write_stamped(assumptions_path, stamp, _render_assumptions_body(assumptions))
 
     return InterpretResult(
