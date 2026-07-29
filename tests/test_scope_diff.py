@@ -264,3 +264,20 @@ def test_unscoped_item_emits_nothing(conn, repo, tmp_path):
     assert state == "done"
     assert "commit.made" in [e["type"] for e in events]
     assert "scope.exceeded" not in [e["type"] for e in events]
+
+
+def test_non_ascii_path_reported_unescaped(conn, repo, tmp_path):
+    # core.quotepath octal-escapes non-ASCII names in porcelain diff output;
+    # the -z capture must yield the raw path, both for matching (an in-scope
+    # non-ASCII file must not leak into the event) and for reporting.
+    _mk_item(conn, ("src/",))
+    state, events = _run(
+        conn,
+        tmp_path,
+        repo,
+        {"src/mod.py": "verify target\n", "src/módulo.py": "in scope\n", "nótes.txt": "out\n"},
+    )
+
+    assert state == "done"
+    (event,) = [e for e in events if e["type"] == "scope.exceeded"]
+    assert event["data"]["files"] == ["nótes.txt"]

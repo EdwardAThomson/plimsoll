@@ -814,9 +814,10 @@ def run_item(
     # The item's whole footprint (1b-4): the worktree was reset to the last
     # commit at attempt start, so the staged name-list at this moment is
     # exactly what this item touched. Captured here — COMMIT has no tools and
-    # cannot change the tree.
+    # cannot change the tree. -z: raw NUL-separated names, so core.quotepath
+    # never octal-escapes a non-ASCII path into a spurious mismatch.
     staged_paths = tuple(
-        _git(root, "diff", "--cached", "--name-only").splitlines()
+        p for p in _git(root, "diff", "--cached", "--name-only", "-z").split("\0") if p
     )
     commit_payload = assemble_payload(
         "COMMIT",

@@ -4,7 +4,7 @@ desc: Machine git config gotchas that break test fixtures, and how build-harness
 tags: [environment, git, testing]
 sources: []
 created: 2026-07-29T03:10:00Z
-updated: 2026-07-29T11:55:00Z
+updated: 2026-07-29T12:15:00Z
 ---
 
 # git_environment
@@ -41,6 +41,13 @@ the environment instead: `GIT_CONFIG_COUNT=2` with
 `GIT_CONFIG_KEY_1=core.hooksPath`/`VALUE_1=/dev/null`. `GIT_CONFIG_*` env
 vars outrank repo and user config for the child and everything it spawns —
 see `build_harness.safety.delegate_env`.
+
+A subtler porcelain gotcha: with git's default `core.quotepath=true`, any
+`git diff --name-only` / `status --porcelain` style output octal-escapes and
+double-quotes non-ASCII paths (`nótes.txt` → `"n\303\263tes.txt"`). Code that
+compares such output against real path strings must pass `-z` (raw
+NUL-separated names, never quoted) and split on `\0` — the scope-diff capture
+in `build_harness.loop.run_item` does exactly this.
 
 Related: the harness state dir `.harness/` self-ignores via a `.gitignore`
 containing `*` (written by `build_harness.db.ensure_state_dir`), so
