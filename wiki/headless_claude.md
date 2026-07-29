@@ -40,3 +40,35 @@ harness inspects the tree itself).
 - **Edge**: a report with `is_error: true` but exit code 0 and a `result`
   string parses as a success at the transport layer — downstream verification
   must be the arbiter.
+
+## Proving a delegated run end to end
+
+Patterns established by build-harness's full closed-run e2e on the delegate
+(`scripts/e2e_closed_delegate.sh` — real `claude -p` owns each step's tool
+loop, the harness keeps commits, verify, and the walls):
+
+- **Auth preflight before an expensive delegated run**: one trivial
+  `claude -p --output-format json` completion in an empty temp dir under the
+  key-stripped delegate env, with a generous timeout (~240 s — a first
+  invocation can be slow). Exit 0 → proceed. Nonzero with an auth marker in
+  stderr/stdout ("/login", "not authenticated", …) → preconditions unmet
+  (exit 2, discharging command printed). Nonzero *without* auth markers →
+  hard fail, not unmet precondition: a claude that cannot answer at all is
+  broken, and treating it as "not logged in" hides real breakage.
+- **Assertions when a real model owns the step interior**: byte-pinning
+  artifact content (the faux-backend e2e style) is impossible. Assert
+  existence and non-emptiness, plus everything the harness itself controls —
+  commit count/subjects/signatures, DB item states, event stream fields,
+  progress — plus the delegate-specific claim: nonzero parsed token usage
+  recorded per item (the thing CLI text backends could never carry).
+- **Checklist statements aimed at a real model are load-bearing**: name the
+  exact file to create and fence the rest off explicitly ("do not run git
+  commands — the harness commits for you"). Scripted faux backends never
+  read statement text; a live delegate acts on it, and an unfenced statement
+  produces stray commits or files that break harness-side assertions.
+- **Hermetic CI double**: inject a fake `claude` via an env-var binary
+  override — an executable that reads the step prompt on stdin, actually
+  writes the files the prompt names, and prints a canned
+  `--output-format json` report with nonzero usage. The full scenario then
+  runs in-process without the real CLI, keeping the assertion battery
+  exercised where the binary is absent.
