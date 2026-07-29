@@ -39,7 +39,7 @@ Ordering is load-bearing. Do not start an item whose dependencies are unticked.
   `state='running'` without a claim is rejected.
   *deps:* 1
 
-- [ ] **4. Event stream**
+- [x] **4. Event stream**
   Writer for `.harness/events.jsonl` and the `event` table, common envelope,
   monotonic gap-free `seq`, append-only. All 18 types from `SCHEMA.md` §3.
   *verify:* `python -m pytest tests/test_events.py -q` — asserts file lines

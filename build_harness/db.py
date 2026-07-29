@@ -1,12 +1,12 @@
 """SQLite data model: SCHEMA.md §1 at ``.harness/state.db``.
 
-Eight tables — run, item, item_dep, verify_cmd, attempt, receipt, finding,
-assumption. The ``event`` table belongs to the event stream (SCHEMA.md §3) and
-is not created here.
+Schema v1 is the eight §1 tables — run, item, item_dep, verify_cmd, attempt,
+receipt, finding, assumption. Schema v2 adds the ``event`` table for the event
+stream (SCHEMA.md §3); its writer and reader live in ``build_harness.events``.
 
 Migration is tracked with ``PRAGMA user_version``: ``open_db`` applies each DDL
 step from the stored version up to ``SCHEMA_VERSION``, so a fresh database is
-just the 0→1 migration and reopening an up-to-date one applies nothing.
+just the 0→1→2 migrations and reopening an up-to-date one applies nothing.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 HARNESS_DIR = ".harness"
 DB_FILENAME = "state.db"
@@ -144,7 +144,52 @@ CREATE INDEX idx_finding_run_id ON finding(run_id);
 CREATE INDEX idx_assumption_run_id ON assumption(run_id);
 """
 
-_MIGRATIONS: dict[int, str] = {1: _DDL_V1}
+# SCHEMA.md §3 event-type registry. The §3 table has 18 rows; three rows name
+# a pair of types (claimed/reclaimed, started/ended, raised/cleared), so the
+# registry holds 21 distinct strings. The event table's CHECK is generated
+# from this tuple so the database and the writer cannot drift apart.
+EVENT_TYPES: tuple[str, ...] = (
+    "run.started",
+    "run.ended",
+    "interpret.completed",
+    "plan.frozen",
+    "item.state_changed",
+    "item.claimed",
+    "item.reclaimed",
+    "attempt.started",
+    "attempt.ended",
+    "verify.ran",
+    "receipt.written",
+    "commit.made",
+    "blocked.raised",
+    "blocked.cleared",
+    "finding.recorded",
+    "assumption.recorded",
+    "stall.detected",
+    "ceiling.alert",
+    "transport.retry",
+    "audit.ran",
+    "watcher.heartbeat",
+)
+
+_EVENT_TYPE_SQL = ", ".join(f"'{t}'" for t in EVENT_TYPES)
+
+# SCHEMA.md §3 defines the envelope, not DDL; the table shape mirrors the
+# envelope fields. PRIMARY KEY (run_id, seq) is the §3 invariant that seq is
+# unique and monotonic per run.
+_DDL_V2 = f"""
+CREATE TABLE event (
+  run_id  TEXT NOT NULL REFERENCES run(id),
+  seq     INTEGER NOT NULL,               -- monotonic per run, gap-free
+  ts      TEXT NOT NULL,                  -- ISO8601 UTC, millisecond precision
+  type    TEXT NOT NULL CHECK (type IN ({_EVENT_TYPE_SQL})),
+  item_id TEXT,
+  data    TEXT NOT NULL DEFAULT '{{}}',   -- JSON object
+  PRIMARY KEY (run_id, seq)
+);
+"""
+
+_MIGRATIONS: dict[int, str] = {1: _DDL_V1, 2: _DDL_V2}
 
 TABLES = (
     "run",
