@@ -188,6 +188,7 @@ EVENT_TYPES: tuple[str, ...] = (
     "watcher.heartbeat",
     "loop.heartbeat",
     "scope.exceeded",
+    "pricing.unknown_model",
 )
 
 _EVENT_TYPE_SQL = ", ".join(f"'{t}'" for t in EVENT_TYPES)

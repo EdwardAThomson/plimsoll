@@ -15,7 +15,9 @@ converted to Anthropic content blocks: assistant `tool_calls` become
 `finish_reason` maps to the seam's two values ("tool_calls" | "stop"); every
 non-tool stop reason, including max_tokens, collapses to "stop" per the seam
 contract. `cost_usd` is computed from a per-MTok price table because the API
-reports tokens, not dollars.
+reports tokens, not dollars — and a model absent from that table yields
+``cost_usd=None`` with the ``unpriced_model`` marker set, never a silent zero
+(core-plan 1b-15; the §12 hardcoded-price anti-pattern).
 
 Imports of `llm_backends`/`anthropic` are lazy so this module (and the test
 suite) imports cleanly on a machine without the SDK or an API key.
@@ -107,8 +109,17 @@ def _to_anthropic_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any
     return out
 
 
-def _cost_usd(model: str, prompt_tokens: int, completion_tokens: int) -> float:
-    in_price, out_price = PRICES_PER_MTOK.get(model, (0.0, 0.0))
+def _cost_usd(model: str, prompt_tokens: int, completion_tokens: int) -> float | None:
+    """Per-MTok cost, or ``None`` for a model the table does not know.
+
+    The table covering three models and defaulting the rest to $0 was the
+    silent-zero anti-pattern 1b-15 exists to remove: a run on an unlisted
+    model must surface as unmetered (NULL + event), never as free.
+    """
+    prices = PRICES_PER_MTOK.get(model)
+    if prices is None:
+        return None
+    in_price, out_price = prices
     return prompt_tokens * in_price / 1_000_000 + completion_tokens * out_price / 1_000_000
 
 
@@ -122,11 +133,15 @@ def _response_from(raw: Any, model: str) -> Response:
         elif block.type == "tool_use":
             tool_calls.append(ToolCall(id=block.id, name=block.name, arguments=dict(block.input)))
     finish_reason = "tool_calls" if raw.stop_reason == "tool_use" else "stop"
+    cost = _cost_usd(model, raw.usage.input_tokens, raw.usage.output_tokens)
     usage = Usage(
         prompt_tokens=raw.usage.input_tokens,
         completion_tokens=raw.usage.output_tokens,
-        cost_usd=_cost_usd(model, raw.usage.input_tokens, raw.usage.output_tokens),
+        cost_usd=cost,
         model=model,
+        # This backend meters, so a missed lookup is a price-table gap the
+        # loop must announce (pricing.unknown_model), not ordinary unmetered.
+        unpriced_model=cost is None,
     )
     return Response(
         text="".join(text_parts),

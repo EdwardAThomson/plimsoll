@@ -124,12 +124,14 @@ def main() -> int:
             return 1
 
         usage = result.usages[0]
-        # cost_usd may legitimately be 0 on a subscription — report, never assert.
+        # cost_usd may legitimately be 0 on a subscription, or None when the
+        # delegate reported no figure at all — report, never assert.
+        cost = "unmetered" if usage.cost_usd is None else f"{usage.cost_usd:.6f}"
         print(
             f"smoke_delegate: PASS - sentinel landed via {usage.model}; "
             f"usage prompt={usage.prompt_tokens} "
             f"completion={usage.completion_tokens} "
-            f"cost_usd={usage.cost_usd:.6f} tool_turns={result.tool_calls}"
+            f"cost_usd={cost} tool_turns={result.tool_calls}"
         )
         return 0
 

@@ -235,10 +235,14 @@ class DelegateExecutor:
             )
         )
         model = next(iter(report.get("modelUsage") or ()), "claude-delegate")
+        # A report with no total_cost_usd is unmetered (subscription): the
+        # attempt's cost stays NULL per SCHEMA.md, never a fabricated $0. An
+        # explicit 0.0 from the delegate is a reported figure and is kept.
+        raw_cost = report.get("total_cost_usd")
         return Usage(
             prompt_tokens=prompt,
             completion_tokens=int(raw.get("output_tokens") or 0),
-            cost_usd=float(report.get("total_cost_usd") or 0.0),
+            cost_usd=float(raw_cost) if raw_cost is not None else None,
             model=model,
         )
 

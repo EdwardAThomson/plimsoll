@@ -309,6 +309,7 @@ from "I stopped receiving" is the failure P6 names.
 | `stall.detected` | window, items_since_result, tried | §3's stall signal |
 | `ceiling.alert` | unit, value, multiple | at each multiple, not once |
 | `transport.retry` | condition, action, model_before, model_after | rate limit, overflow, failover |
+| `pricing.unknown_model` | model, prompt_tokens, completion_tokens | metering backend, model absent from its price table; cost stays NULL |
 | `audit.ran` | findings_count, window | DOC AUDIT, **including when it found nothing** |
 | `watcher.heartbeat` | pid | watcher liveness; its absence is an alert |
 

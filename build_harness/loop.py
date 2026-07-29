@@ -742,6 +742,21 @@ def run_verify(
 # --- the per-item loop ------------------------------------------------------
 
 
+def _attempt_cost(usages: list[Usage]) -> float | None:
+    """Attempt-level ``cost_usd``: sum of the metered usages, or ``None``.
+
+    ``None`` when *no* usage carries a cost — the CLI/subscription path,
+    where the attempt row stays NULL per SCHEMA.md. When priced and unpriced
+    usages mix (a rung-4 fallback crossing models), the sum of the known
+    costs is a floor on real spend, and a floor must still reach the cost
+    cap — so partial knowledge sums rather than degrading to NULL (1b-15).
+    """
+    metered = [u.cost_usd for u in usages if u.cost_usd is not None]
+    if not metered:
+        return None
+    return sum(metered)
+
+
 def _tick(
     conn: sqlite3.Connection,
     path: str | Path,
@@ -749,7 +764,7 @@ def _tick(
     attempt_id: str,
     *,
     now: int,
-    cost_usd: float,
+    cost_usd: float | None,
     input_tokens: int,
     output_tokens: int,
     transport_retries: int = 0,
@@ -951,8 +966,36 @@ def run_item(
         if beat:
             queue.heartbeat(conn, item_id, claim_id=cid, now=beat_now())
         results.append(result)
-        spent += sum(u.cost_usd for u in result.usages)
+        # None is unmetered: it cannot count toward a dollar cap (consistent
+        # with bounds.py's IS NOT NULL sums), so the cap sees the metered
+        # floor of real spend, never an invented figure.
+        spent += sum(u.cost_usd for u in result.usages if u.cost_usd is not None)
         transport += result.transport_retries
+        # 1b-15: a metering backend that missed its price table announces the
+        # gap in the event stream — once per distinct model per step — so an
+        # unmetered attempt on a metered backend is visible, never a silent
+        # zero. The purely unmetered path (CLI/delegate) emits nothing.
+        unpriced: dict[str, tuple[int, int]] = {}
+        for u in result.usages:
+            if u.unpriced_model:
+                prompt, completion = unpriced.get(u.model, (0, 0))
+                unpriced[u.model] = (
+                    prompt + u.prompt_tokens,
+                    completion + u.completion_tokens,
+                )
+        for unpriced_model, (prompt, completion) in unpriced.items():
+            append_event(
+                conn,
+                path,
+                run_id,
+                "pricing.unknown_model",
+                item_id=item_id,
+                data={
+                    "model": unpriced_model,
+                    "prompt_tokens": prompt,
+                    "completion_tokens": completion,
+                },
+            )
         for _ in range(result.transport_retries):
             append_event(
                 conn,
@@ -1014,7 +1057,7 @@ def run_item(
             item_id,
             now=now,
             reason="pause requested",
-            cost_usd=sum(u.cost_usd for u in usages),
+            cost_usd=_attempt_cost(usages),
             input_tokens=sum(u.prompt_tokens for u in usages),
             output_tokens=sum(u.completion_tokens for u in usages),
             transport_retries=transport,
@@ -1034,7 +1077,7 @@ def run_item(
             item_id,
             now=now,
             reason=f"{TRANSPORT_EXHAUSTED}: {exc}",
-            cost_usd=sum(u.cost_usd for u in usages),
+            cost_usd=_attempt_cost(usages),
             input_tokens=sum(u.prompt_tokens for u in usages),
             output_tokens=sum(u.completion_tokens for u in usages),
             transport_retries=transport,
@@ -1230,7 +1273,7 @@ def run_item(
         item_id,
         attempt,
         now=now,
-        cost_usd=sum(u.cost_usd for u in usages),
+        cost_usd=_attempt_cost(usages),
         input_tokens=sum(u.prompt_tokens for u in usages),
         output_tokens=sum(u.completion_tokens for u in usages),
         transport_retries=transport,

@@ -166,7 +166,7 @@ boundary, not two `Backend`s:
   *verify:* `scripts/py.sh -m pytest tests/test_response_ladder.py -q`
   *deps:* 1b-8
 
-- [ ] **1b-15. Price table from the transport, not hardcoded**
+- [x] **1b-15. Price table from the transport, not hardcoded**
   `live_backend.PRICES_PER_MTOK` covers three models and omits the current
   generation, so a run on one silently reports zero cost — the anti-pattern
   §12 called out in the eval rig's hardcoded `$3/$15`. Take usage from the

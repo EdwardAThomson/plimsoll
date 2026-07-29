@@ -62,8 +62,15 @@ class ToolCall:
 class Usage:
     prompt_tokens: int
     completion_tokens: int
-    cost_usd: float
+    # None means the backend did not report a cost — an unmetered CLI path, or
+    # a metering backend whose price table misses this model. Never invent a
+    # number here: NULL is honest, 0.0 is a lie (SPEC.md §12, core-plan 1b-15).
+    cost_usd: float | None
     model: str
+    # Set only by a *metering* backend whose price lookup missed — the signal
+    # that distinguishes "this backend never meters" (cost_usd None, normal)
+    # from "this backend meters but does not know this model" (None + event).
+    unpriced_model: bool = False
 
 
 @dataclass(frozen=True)
@@ -97,6 +104,9 @@ def _normalize(raw: Any) -> Response:
             completion_tokens=usage.completion_tokens,
             cost_usd=usage.cost_usd,
             model=usage.model,
+            # Backends predating the marker (any Usage-shaped reply) default
+            # to False: absence of the field means "not a metering miss".
+            unpriced_model=getattr(usage, "unpriced_model", False),
         ),
     )
 
