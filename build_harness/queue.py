@@ -31,6 +31,7 @@ failure counter clears; core-plan #12 layers the receipt gate around it.
 from __future__ import annotations
 
 import hashlib
+import re
 import sqlite3
 from pathlib import Path
 
@@ -627,6 +628,47 @@ def record_success(
     )
 
 
+
+def _verify_looks_suspect(
+    conn: sqlite3.Connection, item_id: str, error: str
+) -> str | None:
+    """Is the *verify* the likelier culprit, rather than the work?
+
+    Two signals, both cheap and both advisory. Identical failure text across
+    every attempt means the work changed and the outcome did not — a moving
+    target would produce moving errors. A verify carrying a hand-written
+    expected value is the shape that has already cost a run.
+    """
+    errors = [
+        row[0]
+        for row in conn.execute(
+            "SELECT error FROM attempt WHERE item_id = ? AND outcome = 'failed'"
+            " ORDER BY seq",
+            (item_id,),
+        )
+        if row[0]
+    ]
+    if len(errors) < 2 or len(set(errors)) != 1:
+        return None
+    commands = [
+        row[0]
+        for row in conn.execute(
+            "SELECT command FROM verify_cmd WHERE item_id = ?", (item_id,)
+        )
+    ]
+    # A literal comparison against a multi-digit number is the tell: len()
+    # and splitlines() derive their expectation, `== 33` asserts a guess.
+    if any(re.search(r"==\s*\(?\s*\d{2,}", command) for command in commands):
+        return (
+            "every attempt failed identically and the verify compares against a"
+            " hand-written numeric constant — check the expected value before"
+            " the implementation"
+        )
+    return (
+        "every attempt failed identically; the verify may be asserting"
+        " something the item was never asked to satisfy"
+    )
+
 def record_failure(
     conn: sqlite3.Connection,
     path: str | Path,
@@ -667,6 +709,23 @@ def record_failure(
     limit = effective_max_retries(item["max_retries"], default_max_retries)
     if failures >= limit:
         block_reason = f"retry limit reached ({failures}/{limit}): {error}"
+        # An item that failed every attempt the *same* way is as likely to
+        # have a wrong verify as wrong work: the checklist is frozen, so a
+        # verify carrying a bad expected value blocks correct code forever
+        # and nothing downstream can correct it. One run was already lost to
+        # a hand-computed character count off by four. This does not unblock
+        # anything — the operator still decides — it says which of the two is
+        # worth looking at first.
+        suspect = _verify_looks_suspect(conn, item_id, error)
+        if suspect:
+            append_event(
+                conn,
+                path,
+                item["run_id"],
+                "verify.suspect",
+                item_id=item_id,
+                data={"reason": suspect, "error": error[:400]},
+            )
         _set_state(
             conn,
             path,

@@ -71,7 +71,8 @@ def _commit_preamble(root: Path, run_id: str) -> None:
     """Spec, assumptions and checklist land as the run's first commit.
 
     So a misread prompt is visible in the first minute rather than at the end
-    (SPEC.md §1). Nothing is pushed — the loop has no remote-write path.
+    (SPEC.md §1). Local only: the harness ships no remote-write path at all
+    (SPEC.md §8), and test_safety scans this file to keep it that way.
     """
     _git(root, "add", "-A")
     if not _git(root, "status", "--porcelain").strip():

@@ -312,6 +312,7 @@ from "I stopped receiving" is the failure P6 names.
 | `pricing.unknown_model` | model, prompt_tokens, completion_tokens | metering backend, model absent from its price table; cost stays NULL |
 | `audit.ran` | findings_count, window | DOC AUDIT, **including when it found nothing** |
 | `watcher.heartbeat` | pid | watcher liveness; its absence is an alert |
+| `verify.suspect` | reason, error | every attempt failed identically — the *verify* may be the culprit, not the work |
 
 Three rules, each from a bug in the source notes:
 

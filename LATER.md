@@ -100,3 +100,27 @@ now covers it by asking `claude -p` for the arguments as a lone JSON object and
 synthesizing the `ToolCall`. That is structured output over a text channel; it
 is safe only because both call sites already validate every field. If a
 stronger channel is ever needed, that is where to look.
+
+
+## A frozen verify that is wrong has no correction path
+
+Found 2026-07-29 on the first real `harness run`. PLAN authored a verify
+asserting a hand-computed character count of `(4, 6, 33)`; the true count is
+29. The delegate built the item correctly, the verify failed twice, and the
+item blocked at the retry limit. The code was right and the test was wrong.
+
+It failed in the safe direction — receipts refused to tick — but the checklist
+is **frozen**, so nothing downstream can correct a verify that is itself wrong.
+One bad constant permanently blocks correct work.
+
+Two mitigations shipped: PLAN is now told not to bake in mentally-computed
+constants (derive expected values at runtime; prefer round-trip and invariant
+assertions), and `verify.suspect` fires when every attempt failed identically,
+saying which of the two is worth looking at first. Neither *fixes* a wrong
+verify — the operator still has to.
+
+What is still open: whether a frozen checklist should admit a narrow, audited
+amendment for this one case. It cuts against §1's freeze, which exists so
+"22 of 24 complete" keeps meaning something. A verify correction is not scope
+drift, but the loop cannot be trusted to tell the difference about its own
+failing test — which is the argument for leaving it with the operator.

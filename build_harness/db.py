@@ -27,7 +27,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 HARNESS_DIR = ".harness"
 DB_FILENAME = "state.db"
@@ -189,6 +189,7 @@ EVENT_TYPES: tuple[str, ...] = (
     "loop.heartbeat",
     "scope.exceeded",
     "pricing.unknown_model",
+    "verify.suspect",
 )
 
 _EVENT_TYPE_SQL = ", ".join(f"'{t}'" for t in EVENT_TYPES)
@@ -399,6 +400,8 @@ DROP TABLE event;
 ALTER TABLE event_new RENAME TO event;
 """
 
+_DDL_V9 = _DDL_V8  # same rebuild: the CHECK is interpolated from EVENT_TYPES
+
 _MIGRATIONS: dict[int, str] = {
     1: _DDL_V1,
     2: _DDL_V2,
@@ -408,6 +411,7 @@ _MIGRATIONS: dict[int, str] = {
     6: _DDL_V6,
     7: _DDL_V7,
     8: _DDL_V8,
+    9: _DDL_V9,
 }
 
 TABLES = (
