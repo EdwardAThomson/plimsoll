@@ -42,3 +42,9 @@ was noticed under and where it should land instead of the 1a diff.
   `credential.helper`, filters). Full closure means pinning
   `GIT_CONFIG_*`/`-c` overrides for those keys, or running the receipts-side
   `git add` inside the sandbox too. Not owed by any Phase 1a verify clause.
+
+- **`DelegateExecutor` pins no `--model`.** The delegate runs on whatever the
+  operator's CLI default is — the 1b-3 smoke landed on
+  `claude-haiku-4-5-20251001`. No 1b item owns model selection for the
+  delegate; if step quality on the delegate path matters, add a `model` field
+  that maps to `claude -p --model`.

@@ -68,7 +68,7 @@ boundary, not two `Backend`s:
   sock, and that a timeout parks the item rather than raising.
   *deps:* 1b-1
 
-- [ ] **1b-3. Delegate smoke — replaces 1a item 6**
+- [x] **1b-3. Delegate smoke — replaces 1a item 6**
   One real `claude -p` invocation that edits a file in a scratch worktree.
   Asserts the edit landed, exit 0, and usage parsed. **This discharges what 1a
   item 6 could not**: it needs no API key and costs nothing beyond the

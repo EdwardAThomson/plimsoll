@@ -134,7 +134,19 @@ class DelegateExecutor:
             # Every attempt begins at PREPARE: resume only within an attempt,
             # never across attempts or items.
             self.sessions.pop(item_id, None)
-        argv = [self.claude_bin, "-p", "--output-format", "json"]
+        # A headless -p run has no user to grant tool permissions, and the
+        # delegate owns the tool loop wholesale (§16) — so the permission
+        # gate is conceded along with it. The walls that remain are the
+        # worktree, delegate_env, and the harness-side verify. Without this
+        # the delegate cannot edit a single file (found by smoke_delegate).
+        argv = [
+            self.claude_bin,
+            "-p",
+            "--output-format",
+            "json",
+            "--permission-mode",
+            "bypassPermissions",
+        ]
         session = self.sessions.get(item_id)
         if session is not None:
             argv += ["--resume", session]
