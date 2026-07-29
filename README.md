@@ -4,9 +4,10 @@ An autonomous build loop: takes **one prompt**, writes its own spec and
 checklist, and builds it unattended — committing per item, stopping cleanly when
 it genuinely cannot continue.
 
-Phase 1a is built and merged — 20 of 21 checklist items, 274 tests, verified
-independently rather than taken from the checklist. Item 6 is deliberately
-unticked and recorded in `BLOCKED.md`. Phase 1b is specified, not started.
+Phases 1a and 1b are built and merged — 443 tests, verified independently
+rather than taken from the checklist. It has completed its first real run:
+one prompt in, a working CLI out, unattended, `goal_verified` on 7 of 7 items
+(`notes/first-real-run.md`).
 
 ## What's here
 
@@ -18,6 +19,7 @@ unticked and recorded in `BLOCKED.md`. Phase 1b is specified, not started.
 | `core-plan.md` | the ordered Phase 1a checklist — built, 20 of 21 |
 | `core-plan-1b.md` | Phase 1b: the delegate executor, benchmark findings, deferred hardening |
 | `notes/fractal-assessment.md` | the primary input: 28 iterations, $272.75, one real project |
+| `notes/first-real-run.md` | the first two real runs, what killed one and what fixed it |
 
 ## Why it exists
 
