@@ -49,7 +49,7 @@ Ordering is load-bearing. Do not start an item whose dependencies are unticked.
 
 ## Phase 1 — Transport
 
-- [ ] **5. Turn / Response / Usage seam**
+- [x] **5. Turn / Response / Usage seam**
   `SPEC.md` §12 over `llm-backends`: multi-turn messages, tool schemas,
   `tool_calls`, `finish_reason`, usage. Lives here, not upstream.
   *verify:* `python -m pytest tests/test_turn.py -q` against the faux backend —
