@@ -123,7 +123,7 @@ boundary, not two `Backend`s:
   fails after a committed edit retries without losing it.
   *deps:* 1b-1
 
-- [ ] **1b-9. Empty-extraction is an error** (§3)
+- [x] **1b-9. Empty-extraction is an error** (§3)
   Zero extractable actions from a non-empty response is an error, never a
   completed step. `[Aider]` exited clean with empty patches on the same model
   that resolves 10/20 elsewhere.

@@ -92,6 +92,21 @@ class NotReady(LoopError):
     """``run_item`` was handed an item that is not ``ready``."""
 
 
+class EmptyExtraction(LoopError):
+    """Zero extractable actions, twice in one step (SPEC.md §3, 1b-9).
+
+    ``[Aider]`` met a model answering in the wrong modality, extracted
+    nothing, and exited clean with an empty patch. Here that is an error:
+    ``run_step`` requeries once naming the expected form, and a second empty
+    reply raises this — carrying the truncated raw response, so the recorded
+    failure logs what the model actually said, not just that it said nothing.
+    """
+
+    def __init__(self, raw: str) -> None:
+        super().__init__(f"empty extraction after requery: {raw}")
+        self.raw = raw
+
+
 @dataclass(frozen=True)
 class BlockedEntry:
     """One open blocked item, pinned so the loop cannot re-attempt a park."""
@@ -219,7 +234,7 @@ def _dispatch_tool(root: Path, allowed: frozenset[str], call: ToolCall) -> str:
 class StepResult:
     text: str
     tool_calls: int  # calls charged to the cap — garbage counts too (#14)
-    requeries: int  # garbage calls fed back as errors, capped at max_requeries
+    requeries: int  # garbage calls and empty replies fed back as errors
     transport_retries: int  # backoffs survived — never item attempts (§4)
     usages: tuple[Usage, ...]
 
@@ -250,6 +265,19 @@ def _refuse_calls(turn: Turn, calls: tuple[ToolCall, ...], message: str) -> None
         turn.add_tool_result(call.id, message)
 
 
+def _extracts_nothing(response: Any) -> bool:
+    """SPEC.md §3 (1b-9): a reply the loop can do nothing with.
+
+    Two faces of the same failure: a ``tool_calls`` finish carrying no calls
+    would re-send with nothing appended — a silent burn loop — and a blank
+    terminal reply would present as a completed step, which is Aider's empty
+    patch wearing this loop's modality.
+    """
+    if response.finish_reason == "tool_calls":
+        return not response.tool_calls
+    return not (response.text or "").strip() and not response.tool_calls
+
+
 def run_step(
     payload: StepPayload,
     backend: Backend,
@@ -272,6 +300,15 @@ def run_step(
     final note without tools, and that reply's text is returned regardless of
     its finish_reason. A step ends with an answer, never a crash, because
     "the model produced garbage" must not present as "the task failed".
+
+    One exception to that rule (SPEC.md §3, 1b-9): a reply with zero
+    extractable actions — a ``tool_calls`` finish with no calls, or a blank
+    terminal reply — is requeried once naming the expected form (a one-shot
+    flag gates this, though the requery still counts toward ``requeries``);
+    a second empty raises ``EmptyExtraction`` carrying the truncated raw
+    response, for the caller to record. Silence must never present as a
+    completed step. Autosubmit's final reply is exempt: it is terminal by
+    design — a budget-exhausted last word, not an extraction.
     """
     tools = STEP_TOOLS[payload.step]
     allowed = frozenset(tool["name"] for tool in tools)
@@ -304,7 +341,20 @@ def run_step(
         return finish(send())
 
     response = send()
+    empty_requeried = False
     while True:
+        if _extracts_nothing(response):
+            if empty_requeried:
+                raise EmptyExtraction(repr(response)[:500])
+            empty_requeried = True
+            requeries += 1
+            turn.add_user(
+                "error: your reply contained no extractable action — no tool"
+                " calls and no text. Reply either with well-formed tool calls"
+                " or with a non-empty plain-text note for the next step."
+            )
+            response = send()
+            continue
         if response.finish_reason != "tool_calls":
             return finish(response)
         calls = response.tool_calls
@@ -657,6 +707,12 @@ def run_item(
     abandoned with the ``transport exhausted`` reason, the claim released, and
     ``'transport_exhausted'`` returned — never a crash with the claim held,
     and never an item attempt consumed by weather.
+
+    A step that stays empty past its in-step requery (SPEC.md §3, 1b-9)
+    surfaces as ``EmptyExtraction`` and is recorded as an ordinary failure —
+    ``empty extraction: <raw response>`` in the attempt's error field — riding
+    the same breaker as a failed verify: retry from the last commit, then
+    ``blocked`` with the mismatch on record.
     """
     root = Path(root)
     if executor is None:
@@ -804,6 +860,23 @@ def run_item(
         )
         return "transport_exhausted"
 
+    def record_empty(exc: EmptyExtraction, *, from_running: bool) -> str:
+        """SPEC.md §3 (1b-9): the step's second modality miss in a row. The
+        requery already happened inside the step; recording rides the §3
+        breaker — retry from the last commit, then ``blocked`` — with the raw
+        response logged in the attempt's error field."""
+        if from_running:
+            queue.start_verifying(conn, path, item_id, reason="empty extraction")
+        return queue.record_failure(
+            conn,
+            path,
+            item_id,
+            attempt,
+            now=now,
+            error=f"empty extraction: {exc.raw}",
+            transport_retries=transport,
+        )
+
     if pause_requested():
         return pause_item()
     pinned = _pinned(conn, run_id, item_id)
@@ -813,6 +886,8 @@ def run_item(
         )
     except TransientBackendError as exc:
         return release_exhausted(exc)
+    except EmptyExtraction as exc:
+        return record_empty(exc, from_running=True)
     step_done(prepare)
     if spent > cost_cap:
         return abort_over_cap(from_running=True)
@@ -824,6 +899,8 @@ def run_item(
         )
     except TransientBackendError as exc:
         return release_exhausted(exc)
+    except EmptyExtraction as exc:
+        return record_empty(exc, from_running=True)
     step_done(execute)
     if spent > cost_cap:
         return abort_over_cap(from_running=True)
@@ -912,6 +989,10 @@ def run_item(
         # Still in 'verifying' — release accepts that too (the COMMIT step
         # runs there), and the passed verify's receipt survives the abandon.
         return release_exhausted(exc)
+    except EmptyExtraction as exc:
+        # Also still in 'verifying': the tick was never granted, so a mute
+        # COMMIT step is an ordinary recorded failure, not a retraction.
+        return record_empty(exc, from_running=False)
     step_done(commit_step)
     if spent > cost_cap:
         # Still in 'verifying' — the tick was never granted, so the abort is
