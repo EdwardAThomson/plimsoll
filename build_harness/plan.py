@@ -51,6 +51,7 @@ from build_harness.interpret import (
     RefusingHumanOverwrite,
     render_stamp,
 )
+from build_harness.presets import AutonomyRefused, Preset
 from build_harness.survey import parse_stamp
 from build_harness.turn import Backend, Turn, Usage
 
@@ -687,6 +688,7 @@ def grow_frontier(
     root: Path,
     generated_at: str,
     created_at: int,
+    preset: Preset | None = None,
 ) -> GrowthResult:
     """Add items to an open run's frontier; the ledger is read first.
 
@@ -694,6 +696,9 @@ def grow_frontier(
     entries may be existing item **ids** (strings) as well as zero-based
     indices of *earlier* entries in ``raw_items``. Refusals, in order:
 
+    - the active preset withholds ``auto_grow`` (``AutonomyRefused``, SPEC.md
+      §1 — "open runs cannot extend the frontier unaided"). ``preset=None``
+      means no gate: every pre-preset caller keeps its exact behaviour;
     - the run is closed (``ClosedRunGrowth`` — the db trigger is the backstop,
       this is the doctrine);
     - a statement verbatim-matches a ruled-out claim (``RuledOutStatement`` —
@@ -711,6 +716,11 @@ def grow_frontier(
     what was consulted, so the caller can show it was fed forward.
     """
     root = Path(root)
+    if preset is not None and not preset.auto_grow:
+        raise AutonomyRefused(
+            "the active preset withholds auto_grow; the frontier does not"
+            " move without the operator"
+        )
     row = conn.execute("SELECT mode FROM run WHERE id = ?", (run_id,)).fetchone()
     if row is None:
         raise PlanError(f"no run {run_id!r}")

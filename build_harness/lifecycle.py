@@ -41,7 +41,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from build_harness import bounds, loop, queue, stall
+from build_harness import bounds, loop, presets, queue, stall
 from build_harness.db import HARNESS_DIR, ensure_state_dir
 from build_harness.events import append_event
 from build_harness.turn import Backend
@@ -261,9 +261,9 @@ def run_loop(
     wait for the item.
 
     Returns one of ``'goal_verified'`` / ``'stopped'`` / ``'paused'`` /
-    ``'blocked'`` / ``'budget_exhausted'`` / ``'transport_exhausted'``. Only
-    the first two end the run row; the rest leave it open for a resume or an
-    operator decision. Transport exhaustion (§4, 1b-8) exits like a pause —
+    ``'blocked'`` / ``'budget_exhausted'`` / ``'transport_exhausted'`` /
+    ``'dry'``. Only the first two end the run row; the rest leave it open for
+    a resume or an operator decision. Transport exhaustion (§4, 1b-8) exits like a pause —
     the backend outlived every backoff, so a tight re-claim here would spin
     against a dead backend; resuming when the weather clears is the
     supervisor's call (§7), and the abandoned attempt's worktree survives
@@ -282,6 +282,17 @@ def run_loop(
     compares the last ``stall_window`` attempts against what they yielded and
     emits ``stall.detected`` when they were dry — detection, never a stop
     (SPEC.md §3). The closed-run path is untouched.
+
+    Autonomy (SPEC.md §1, 1b-12): ``run.preset`` is resolved here — the
+    schema carries no CHECK, so ``presets.UnknownPreset`` at start IS the
+    enforcement, before any state is touched. A ``dry`` run (``auto_exec``
+    off) emits ``run.started`` and a heartbeat — the run is real and
+    observable — then returns ``'dry'`` with nothing claimed and the run row
+    open. With ``auto_continue`` off (supervised, review-gated), the driver
+    completes at most one item per call: at the next boundary with work still
+    remaining it returns ``'paused'``, and each fresh ``run_loop`` call is
+    the operator's go-ahead for one more item. When nothing remains, the
+    normal ``goal_verified`` path wins — a finished run never pauses.
     """
     root = Path(root)
     control_root = root if control_root is None else Path(control_root)
@@ -289,9 +300,15 @@ def run_loop(
     if run_row[0] is not None:
         raise RunAlreadyEnded(f"run {run_id!r} already ended; use a new run")
     mode = run_row[1]
+    preset = presets.resolve(run_row[2])
     _emit_run_started_once(conn, path, run_id)
     _beat(conn, path, run_id)
+    if not preset.auto_exec:
+        # Dry: never reclaims, promotes, or claims — a dry run has never
+        # held a claim, so the startup sweep has nothing to sweep.
+        return "dry"
     queue.reclaim_stale(conn, path, run_id, now=now, ttl_s=ttl_s)
+    items_this_call = 0
 
     def poll_control() -> str | None:
         # Every control poll beats: polling IS the loop's proof of life.
@@ -324,6 +341,11 @@ def run_loop(
             # Nothing ready and not everything done: blocked items hold the
             # queue. The run stays open — BLOCKED.md names what is owed.
             return "blocked"
+        if not preset.auto_continue and items_this_call:
+            # One item per go-ahead: work remains, but the boundary belongs
+            # to the operator. Checked after the row fetch so a finished run
+            # takes goal_verified above, never a pause.
+            return "paused"
         try:
             state = loop.run_item(
                 conn,
@@ -347,6 +369,7 @@ def run_loop(
             return "paused"
         if state == "transport_exhausted":
             return "transport_exhausted"
+        items_this_call += 1
         if mode == "open":
             stall.check_stall(conn, path, run_id, window=stall_window)
 

@@ -144,7 +144,7 @@ boundary, not two `Backend`s:
   *verify:* `scripts/py.sh -m pytest tests/test_claim_expiry.py -q`
   *deps:* none
 
-- [ ] **1b-12. Autonomy presets** (§1)
+- [x] **1b-12. Autonomy presets** (§1)
   `full` / `supervised` / `review-gated` / `dry` over the existing flags.
   `auto-push` off in every preset.
   *verify:* `scripts/py.sh -m pytest tests/test_presets.py -q` — asserts no preset
