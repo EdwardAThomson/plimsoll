@@ -10,7 +10,7 @@ configuration the harness warns about, not one it refuses).
 
 The shape is a **holder process**, not an argv-prefix wrap of the loop
 child. ``systemd-inhibit CMD`` between ``start``'s spawn and the loop would
-make ``run.pid`` record the wrapper and push the inherited lock fd through
+make ``run.pid`` record the wrapper and carry the inherited lock fd through
 an extra exec — both load-bearing detachment mechanisms (see
 ``detached.py``). Instead the loop child itself spawns
 
