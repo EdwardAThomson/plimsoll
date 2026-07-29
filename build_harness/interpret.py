@@ -1,0 +1,424 @@
+"""INTERPRET — prompt → SPEC.md + ASSUMPTIONS.md (core-plan #8, SCHEMA.md §2).
+
+One model turn against the seam (`turn.Turn`), one tool: the model must call
+``emit_spec`` with structured arguments; the harness validates them and
+renders the files. Every contract rule — the six ordered sections, a runnable
+command on every ``## Acceptance`` entry, the provenance stamp SURVEY's
+``parse_stamp`` accepts — is enforced here in code, not delegated to model
+goodwill. A reply with no ``emit_spec`` call, or one whose arguments do not
+validate, is a typed error, never a silent fallback.
+
+Decisions scoped to this item:
+
+- ``classify_decision`` is mechanical, derived from the SURVEY inventory
+  (SPEC.md §1): a human-authored ``SPEC*`` document ⇒ **adopt** (build
+  against it, never write it); other usable documents but no human spec ⇒
+  **extend**; an empty inventory ⇒ **create**. The model states *mode*;
+  the adopt/extend/create decision is derivable and therefore deterministic.
+- An acceptance criterion the model cannot give a command becomes an
+  ``assumption`` row (acknowledged gap) — it is never written to
+  ``## Acceptance`` (§2). Zero commanded criteria is a hard error: a spec
+  whose acceptance cannot fail is not a spec.
+- ``Assumption`` mirrors the SCHEMA.md §1 ``assumption`` table columns
+  (ambiguity, choice, rejected, reversal_cost); ASSUMPTIONS.md is rendered
+  whole from those values. DB insertion is loop wiring (items 9+) — this
+  item's contract demands the files only.
+- The irreconcilable prompt-vs-document conflict stop (SPEC.md §1) is run
+  control, owned by the loop; INTERPRET records reconcilable conflicts as
+  assumptions.
+- Writes fail safe: an existing target file without a valid stamp is
+  human-authored and is never overwritten, even on the extend/create paths.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path, PurePath
+from typing import Any
+
+from build_harness.survey import SurveyEntry, parse_stamp
+from build_harness.turn import Backend, Turn, Usage
+
+GENERATED_BY = "build-harness/0.1"
+
+# SCHEMA.md §2: stamp, then these sections, in this order.
+SPEC_SECTIONS = ("Goal", "Mode", "Acceptance", "Scope", "Out of scope", "Environment")
+
+REVERSAL_COSTS = ("cheap", "moderate", "expensive")
+
+EMIT_SPEC_TOOL: dict[str, Any] = {
+    "name": "emit_spec",
+    "description": (
+        "Emit the derived run spec. Every acceptance criterion should carry a "
+        "runnable command; a criterion that genuinely cannot be commanded is "
+        "recorded as an acknowledged gap, not an acceptance entry. Ambiguities "
+        "are decided, not asked: record each decision with the rejected "
+        "alternative as an assumption."
+    ),
+    "input_schema": {
+        "type": "object",
+        "required": [
+            "goal",
+            "mode",
+            "mode_reason",
+            "acceptance",
+            "scope",
+            "out_of_scope",
+            "environment",
+        ],
+        "properties": {
+            "goal": {
+                "type": "string",
+                "description": "One paragraph. On an open run, the frozen goal, verbatim.",
+            },
+            "mode": {"type": "string", "enum": ["closed", "open"]},
+            "mode_reason": {"type": "string"},
+            "acceptance": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["criterion"],
+                    "properties": {
+                        "criterion": {"type": "string"},
+                        "command": {
+                            "type": "string",
+                            "description": "Runnable check; omit only if none can exist.",
+                        },
+                    },
+                },
+            },
+            "scope": {"type": "array", "items": {"type": "string"}},
+            "out_of_scope": {"type": "array", "items": {"type": "string"}},
+            "environment": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["fact", "probe"],
+                    "properties": {
+                        "fact": {"type": "string"},
+                        "probe": {
+                            "type": "string",
+                            "description": "Command that re-derives the fact.",
+                        },
+                    },
+                },
+            },
+            "assumptions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["ambiguity", "choice", "rejected", "reversal_cost"],
+                    "properties": {
+                        "ambiguity": {"type": "string"},
+                        "choice": {"type": "string"},
+                        "rejected": {"type": "string"},
+                        "reversal_cost": {"type": "string", "enum": list(REVERSAL_COSTS)},
+                    },
+                },
+            },
+        },
+    },
+}
+
+
+class InterpretError(Exception):
+    """Base for INTERPRET failures — always typed, never a silent fallback."""
+
+
+class MissingToolCall(InterpretError):
+    """The backend reply carried no ``emit_spec`` tool call."""
+
+
+class MalformedSpecCall(InterpretError):
+    """``emit_spec`` arguments do not satisfy the §2 contract."""
+
+
+class NoFalsifiableAcceptance(InterpretError):
+    """No acceptance criterion carries a command — the spec cannot fail."""
+
+
+class RefusingHumanOverwrite(InterpretError):
+    """Target file exists without a valid stamp ⇒ human-authored ⇒ read-only."""
+
+
+@dataclass(frozen=True)
+class Assumption:
+    """One decided ambiguity — column-for-column the §1 ``assumption`` row."""
+
+    ambiguity: str
+    choice: str
+    rejected: str
+    reversal_cost: str  # "cheap" | "moderate" | "expensive"
+
+
+@dataclass(frozen=True)
+class AcceptanceEntry:
+    criterion: str
+    command: str
+
+
+@dataclass(frozen=True)
+class InterpretResult:
+    mode: str  # "closed" | "open"
+    mode_reason: str
+    decision: str  # "adopt" | "extend" | "create"
+    goal: str
+    spec_path: Path | None  # None on adopt: the human spec stands, unwritten
+    assumptions_path: Path
+    acceptance: tuple[AcceptanceEntry, ...]
+    assumptions: tuple[Assumption, ...]
+    gaps: tuple[str, ...]  # criteria diverted to assumptions for lacking a command
+    usage: Usage
+
+
+def classify_decision(inventory: list[SurveyEntry]) -> str:
+    """Mechanical adopt/extend/create from the SURVEY inventory (SPEC.md §1).
+
+    A human-authored ``SPEC*`` document is sufficient documentation ⇒ adopt
+    (read-only; derive only the checklist). Anything else in the inventory —
+    including a *generated* prior-run spec, which is regenerable — is partial
+    ⇒ extend. An empty inventory ⇒ create.
+    """
+    for entry in inventory:
+        if entry.provenance == "human" and PurePath(entry.path).name.startswith("SPEC"):
+            return "adopt"
+    return "extend" if inventory else "create"
+
+
+def render_stamp(run_id: str, generated_at: str, regenerable: bool = True) -> str:
+    """The SCHEMA.md §2 provenance stamp; must round-trip ``survey.parse_stamp``.
+
+    ``generated_at`` is passed in, never clocked here — determinism is what
+    makes the faux-backend tests byte-stable.
+    """
+    return (
+        "---\n"
+        "harness:\n"
+        f"  generated_by: {GENERATED_BY}\n"
+        f"  run_id: {run_id}\n"
+        f"  generated_at: {generated_at}\n"
+        f"  regenerable: {'true' if regenerable else 'false'}\n"
+        "---\n"
+    )
+
+
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise MalformedSpecCall(message)
+
+
+def _str_field(obj: dict[str, Any], key: str, where: str) -> str:
+    value = obj.get(key)
+    _require(isinstance(value, str) and value.strip() != "", f"{where}: missing or empty '{key}'")
+    return value.strip()
+
+
+def _str_list(args: dict[str, Any], key: str) -> tuple[str, ...]:
+    value = args.get(key)
+    _require(isinstance(value, list), f"'{key}' must be a list")
+    return tuple(_str_field({"v": item}, "v", f"'{key}' entry") for item in value)
+
+
+@dataclass(frozen=True)
+class _SpecArgs:
+    goal: str
+    mode: str
+    mode_reason: str
+    acceptance: tuple[AcceptanceEntry, ...]
+    gaps: tuple[str, ...]
+    scope: tuple[str, ...]
+    out_of_scope: tuple[str, ...]
+    environment: tuple[tuple[str, str], ...]
+    assumptions: tuple[Assumption, ...]
+
+
+def _validate_args(args: dict[str, Any]) -> _SpecArgs:
+    goal = _str_field(args, "goal", "emit_spec")
+    mode = _str_field(args, "mode", "emit_spec")
+    _require(mode in ("closed", "open"), f"mode must be 'closed' or 'open', got {mode!r}")
+    mode_reason = _str_field(args, "mode_reason", "emit_spec")
+
+    raw_acceptance = args.get("acceptance")
+    _require(isinstance(raw_acceptance, list), "'acceptance' must be a list")
+    commanded: list[AcceptanceEntry] = []
+    gaps: list[str] = []
+    for item in raw_acceptance:
+        _require(isinstance(item, dict), "'acceptance' entries must be objects")
+        criterion = _str_field(item, "criterion", "acceptance entry")
+        command = item.get("command")
+        if isinstance(command, str) and command.strip():
+            commanded.append(AcceptanceEntry(criterion=criterion, command=command.strip()))
+        else:
+            gaps.append(criterion)
+    if not commanded:
+        raise NoFalsifiableAcceptance(
+            "no acceptance criterion carries a runnable command; "
+            "a spec whose acceptance cannot fail is not a spec"
+        )
+
+    environment = []
+    raw_env = args.get("environment")
+    _require(isinstance(raw_env, list), "'environment' must be a list")
+    for item in raw_env:
+        _require(isinstance(item, dict), "'environment' entries must be objects")
+        environment.append(
+            (
+                _str_field(item, "fact", "environment entry"),
+                _str_field(item, "probe", "environment entry"),
+            )
+        )
+
+    assumptions = []
+    for item in args.get("assumptions") or []:
+        _require(isinstance(item, dict), "'assumptions' entries must be objects")
+        cost = _str_field(item, "reversal_cost", "assumption")
+        _require(
+            cost in REVERSAL_COSTS,
+            f"reversal_cost must be one of {REVERSAL_COSTS}, got {cost!r}",
+        )
+        assumptions.append(
+            Assumption(
+                ambiguity=_str_field(item, "ambiguity", "assumption"),
+                choice=_str_field(item, "choice", "assumption"),
+                rejected=_str_field(item, "rejected", "assumption"),
+                reversal_cost=cost,
+            )
+        )
+
+    return _SpecArgs(
+        goal=goal,
+        mode=mode,
+        mode_reason=mode_reason,
+        acceptance=tuple(commanded),
+        gaps=tuple(gaps),
+        scope=_str_list(args, "scope"),
+        out_of_scope=_str_list(args, "out_of_scope"),
+        assumptions=tuple(assumptions),
+        environment=tuple(environment),
+    )
+
+
+def _bullets(items: tuple[str, ...]) -> str:
+    return "\n".join(f"- {item}" for item in items) if items else "- (none)"
+
+
+def _render_spec_body(spec: _SpecArgs) -> str:
+    acceptance = "\n".join(f"- {e.criterion} — `{e.command}`" for e in spec.acceptance)
+    environment = (
+        "\n".join(f"- {fact} — probe: `{probe}`" for fact, probe in spec.environment)
+        if spec.environment
+        else "- (none)"
+    )
+    return (
+        f"## Goal\n\n{spec.goal}\n\n"
+        f"## Mode\n\n{spec.mode} — {spec.mode_reason}\n\n"
+        f"## Acceptance\n\n{acceptance}\n\n"
+        f"## Scope\n\n{_bullets(spec.scope)}\n\n"
+        f"## Out of scope\n\n{_bullets(spec.out_of_scope)}\n\n"
+        f"## Environment\n\n{environment}\n"
+    )
+
+
+def _render_assumptions_body(assumptions: tuple[Assumption, ...]) -> str:
+    if not assumptions:
+        return "# Assumptions\n\nNo ambiguities required a decision.\n"
+    blocks = []
+    for a in assumptions:
+        blocks.append(
+            f"### {a.ambiguity}\n\n"
+            f"- choice: {a.choice}\n"
+            f"- rejected: {a.rejected}\n"
+            f"- reversal_cost: {a.reversal_cost}\n"
+        )
+    return "# Assumptions\n\n" + "\n".join(blocks)
+
+
+def _write_stamped(path: Path, stamp: str, body: str) -> None:
+    """Write a harness file, refusing to overwrite anything unstamped (§2)."""
+    if path.exists() and parse_stamp(path.read_text(encoding="utf-8")) is None:
+        raise RefusingHumanOverwrite(
+            f"{path} exists without a valid provenance stamp — human-authored, read-only"
+        )
+    path.write_text(stamp + "\n" + body, encoding="utf-8")
+
+
+def _render_prompt(prompt: str, inventory: list[SurveyEntry], decision: str) -> str:
+    if inventory:
+        lines = "\n".join(f"- {e.path} [{e.provenance}]" for e in inventory)
+        inventory_block = f"Documents already present (SURVEY inventory):\n{lines}"
+    else:
+        inventory_block = "The target directory has no existing documentation."
+    return (
+        "You are the INTERPRET step of an autonomous build harness. Derive a "
+        "run spec from the operator prompt below, then call emit_spec exactly "
+        "once with the result. Classify the run: closed if the end state can "
+        "be written down in advance, open if it cannot. Decide every "
+        "ambiguity yourself — never ask — and record each decision with the "
+        "rejected alternative as an assumption.\n\n"
+        f"{inventory_block}\n\n"
+        f"Documentation decision (mechanical, already made): {decision}.\n\n"
+        f"Operator prompt:\n{prompt}"
+    )
+
+
+def interpret(
+    prompt: str,
+    inventory: list[SurveyEntry],
+    backend: Backend,
+    *,
+    run_id: str,
+    root: Path,
+    generated_at: str,
+    model: str = "faux-1",
+) -> InterpretResult:
+    """Drive one turn, validate the ``emit_spec`` call, write the §2 files.
+
+    On adopt, SPEC.md is the human's and is not written; ASSUMPTIONS.md is
+    harness-owned output and is written (stamped) on every path.
+    """
+    root = Path(root)
+    decision = classify_decision(inventory)
+
+    turn = Turn(backend=backend, model=model, tools=[EMIT_SPEC_TOOL])
+    turn.add_user(_render_prompt(prompt, inventory, decision))
+    response = turn.send()
+
+    call = next((c for c in response.tool_calls if c.name == "emit_spec"), None)
+    if call is None:
+        raise MissingToolCall(
+            "backend reply carried no emit_spec tool call "
+            f"(finish_reason={response.finish_reason!r})"
+        )
+    spec = _validate_args(call.arguments)
+
+    gap_assumptions = tuple(
+        Assumption(
+            ambiguity=f"acceptance criterion lacks a runnable command: {criterion}",
+            choice="record as an acknowledged gap, not an ## Acceptance entry",
+            rejected="writing an acceptance entry that cannot fail",
+            reversal_cost="cheap",
+        )
+        for criterion in spec.gaps
+    )
+    assumptions = spec.assumptions + gap_assumptions
+
+    stamp = render_stamp(run_id, generated_at, regenerable=True)
+    spec_path: Path | None = None
+    if decision != "adopt":
+        spec_path = root / "SPEC.md"
+        _write_stamped(spec_path, stamp, _render_spec_body(spec))
+    assumptions_path = root / "ASSUMPTIONS.md"
+    _write_stamped(assumptions_path, stamp, _render_assumptions_body(assumptions))
+
+    return InterpretResult(
+        mode=spec.mode,
+        mode_reason=spec.mode_reason,
+        decision=decision,
+        goal=spec.goal,
+        spec_path=spec_path,
+        assumptions_path=assumptions_path,
+        acceptance=spec.acceptance,
+        assumptions=assumptions,
+        gaps=spec.gaps,
+        usage=response.usage,
+    )

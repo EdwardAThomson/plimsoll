@@ -72,7 +72,7 @@ Ordering is load-bearing. Do not start an item whose dependencies are unticked.
   **unparseable stamp is classified human**, never generated.
   *deps:* 3
 
-- [ ] **8. INTERPRET**
+- [x] **8. INTERPRET**
   Prompt → `SPEC.md` + `ASSUMPTIONS.md` per `SCHEMA.md` §2. Classifies
   closed/open and adopt/extend/create. Decides ambiguity rather than stopping.
   *verify:* `python -m pytest tests/test_interpret.py -q` on the faux backend —
