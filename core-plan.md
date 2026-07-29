@@ -100,7 +100,7 @@ Ordering is load-bearing. Do not start an item whose dependencies are unticked.
   blocked even with deps satisfied (#35072).
   *deps:* 4, 9
 
-- [ ] **11. Per-item loop**
+- [x] **11. Per-item loop**
   PREPARE → EXECUTE → COMMIT, **fresh session per step** with an explicit
   context payload (`SPEC.md` §4).
   *verify:* `python -m pytest tests/test_loop.py -q` on the faux backend —

@@ -1,0 +1,522 @@
+"""Per-item loop — PREPARE → EXECUTE → COMMIT, fresh session per step (core-plan #11).
+
+SPEC.md §4's biggest single change: each step gets a **fresh session with an
+explicit context payload**. The step declares what it needs; the harness
+assembles it. Leak-proofing is a property of construction, not discipline —
+``run_step`` builds a new ``Turn`` from nothing but the payload's rendered
+text, so a large read in PREPARE dies with PREPARE's session and cannot be
+re-billed by every later call (fractal measured that tax at 10×).
+
+The payload's pinned set (§4, exempt from any future condenser): the frozen
+goal, the current item with its verify and state, and the open blocked items.
+Step-specific carry is an explicit string — EXECUTE gets PREPARE's returned
+note, never its transcript; COMMIT gets the staged diff stat and verify
+outcome only.
+
+No REVIEW step: PLAN.md §5 ships three steps in 1a, deliberately. The COMMIT
+session summarizes for the commit body; the git commit itself is made
+mechanically by the harness, citing the item id (identity assertions are
+core-plan #13's scope). Receipts, ``tree_sha`` and exit-2 routing are #12's —
+``_tick`` is the single seam it wraps. Tool calls are counted but not capped;
+the bounds are #14's, this module leaves them the counter.
+
+Timestamps are parameters, never clocked here (project convention).
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from build_harness import queue
+from build_harness.events import append_event
+from build_harness.turn import Backend, ToolCall, Turn, Usage
+
+STEPS = ("PREPARE", "EXECUTE", "COMMIT")
+
+
+class LoopError(Exception):
+    """Base for per-item-loop failures — always typed, never a silent fallback."""
+
+
+class UnknownStep(LoopError):
+    """Step name is not one of PREPARE / EXECUTE / COMMIT."""
+
+
+class UnknownTool(LoopError):
+    """The model called a tool the step was not given."""
+
+
+class PathEscapesRoot(LoopError):
+    """A tool path resolved outside the worktree — refused, §8 blast radius."""
+
+
+class NotReady(LoopError):
+    """``run_item`` was handed an item that is not ``ready``."""
+
+
+@dataclass(frozen=True)
+class BlockedEntry:
+    """One open blocked item, pinned so the loop cannot re-attempt a park."""
+
+    item_id: str
+    block_kind: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class PinnedContext:
+    """SPEC.md §4's exempt-from-condensing set — present in every payload."""
+
+    goal: str
+    item_id: str
+    statement: str
+    state: str
+    verify_commands: tuple[str, ...]
+    blocked: tuple[BlockedEntry, ...]
+
+
+@dataclass(frozen=True)
+class StepPayload:
+    """Everything a step's session will ever see, as data.
+
+    ``carry`` is the one step-specific field: repo orientation for PREPARE,
+    PREPARE's returned note for EXECUTE, diff stat + verify outcome for
+    COMMIT. There is no transcript field on purpose.
+    """
+
+    step: str
+    pinned: PinnedContext
+    carry: str
+
+    def render(self) -> str:
+        verify = "\n".join(f"- `{c}`" for c in self.pinned.verify_commands)
+        if self.pinned.blocked:
+            blocked = "\n".join(
+                f"- {b.item_id} [{b.block_kind}]: {b.reason}"
+                for b in self.pinned.blocked
+            )
+        else:
+            blocked = "- (none)"
+        return (
+            f"You are the {self.step} step of an autonomous build harness, "
+            "working one checklist item. Do this step's job, then reply with "
+            "a short plain-text note for the next step.\n\n"
+            "Pinned context:\n"
+            f"## Goal\n{self.pinned.goal}\n\n"
+            f"## Current item\n{self.pinned.item_id} "
+            f"[{self.pinned.state}] — {self.pinned.statement}\n\n"
+            f"## Verify\n{verify}\n\n"
+            f"## Open blocked items (do not re-attempt)\n{blocked}\n\n"
+            f"## {self.step} input\n{self.carry}\n"
+        )
+
+
+def assemble_payload(step: str, pinned: PinnedContext, carry: str = "") -> StepPayload:
+    """The one payload constructor — a step cannot receive what this omits."""
+    if step not in STEPS:
+        raise UnknownStep(f"step must be one of {STEPS}, got {step!r}")
+    return StepPayload(step=step, pinned=pinned, carry=carry)
+
+
+# --- tools ------------------------------------------------------------------
+
+READ_FILE_TOOL: dict[str, Any] = {
+    "name": "read_file",
+    "description": "Read a file, path relative to the worktree root.",
+    "input_schema": {
+        "type": "object",
+        "required": ["path"],
+        "properties": {"path": {"type": "string"}},
+    },
+}
+
+WRITE_FILE_TOOL: dict[str, Any] = {
+    "name": "write_file",
+    "description": "Write a file (creating parents), path relative to the worktree root.",
+    "input_schema": {
+        "type": "object",
+        "required": ["path", "content"],
+        "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+    },
+}
+
+# COMMIT gets no tools at all: the harness makes the git commit mechanically,
+# and a session that can still mutate the worktree after verify passed would
+# invalidate the verify it is reporting on.
+STEP_TOOLS: dict[str, tuple[dict[str, Any], ...]] = {
+    "PREPARE": (READ_FILE_TOOL,),
+    "EXECUTE": (READ_FILE_TOOL, WRITE_FILE_TOOL),
+    "COMMIT": (),
+}
+
+
+def _resolve(root: Path, rel: str) -> Path:
+    root = root.resolve()
+    resolved = (root / rel).resolve()
+    if resolved != root and root not in resolved.parents:
+        raise PathEscapesRoot(f"{rel!r} resolves outside the worktree root")
+    return resolved
+
+
+def _dispatch_tool(root: Path, allowed: frozenset[str], call: ToolCall) -> str:
+    """Execute one tool call; the result string goes back into the session."""
+    if call.name not in allowed:
+        raise UnknownTool(f"tool {call.name!r} is not available to this step")
+    path = _resolve(root, str(call.arguments["path"]))
+    if call.name == "read_file":
+        try:
+            return path.read_text(encoding="utf-8")
+        except OSError as exc:
+            return f"error: {exc}"
+    content = str(call.arguments["content"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return f"wrote {len(content.encode('utf-8'))} bytes to {path.relative_to(root)}"
+
+
+# --- step runner ------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class StepResult:
+    text: str
+    tool_calls: int  # plain counter; core-plan #14 caps it
+    usages: tuple[Usage, ...]
+
+
+def run_step(
+    payload: StepPayload, backend: Backend, root: Path, *, model: str
+) -> StepResult:
+    """One fresh session: payload in, final text out.
+
+    The ``Turn`` is constructed here and never escapes, so nothing a step
+    reads can outlive it. Tool availability comes from the step name alone.
+    """
+    tools = STEP_TOOLS[payload.step]
+    allowed = frozenset(tool["name"] for tool in tools)
+    turn = Turn(backend=backend, model=model, tools=list(tools) or None)
+    turn.add_user(payload.render())
+    tool_calls = 0
+    while True:
+        response = turn.send()
+        if response.finish_reason != "tool_calls":
+            return StepResult(
+                text=response.text,
+                tool_calls=tool_calls,
+                usages=tuple(turn.usages),
+            )
+        for call in response.tool_calls:
+            tool_calls += 1
+            turn.add_tool_result(call.id, _dispatch_tool(Path(root), allowed, call))
+
+
+# --- git mechanics ----------------------------------------------------------
+
+
+def _git(root: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(root), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout
+
+
+def reset_worktree(root: Path) -> None:
+    """Discard a prior attempt's half-work before retrying (SPEC.md §3).
+
+    "The worktree is reset to the last item commit before it is retried, since
+    a half-finished item's tree is not a state the loop reasoned about" — that
+    covers every retry, reclaimed or plainly failed: a failed attempt's debris
+    could even make the retry's verify pass spuriously.
+    """
+    root = Path(root)
+    _git(root, "reset", "--hard")
+    _git(root, "clean", "-fd")
+
+
+@dataclass(frozen=True)
+class CommitInfo:
+    sha: str
+    files: int
+    insertions: int
+    deletions: int
+
+
+def _numstat_totals(numstat: str) -> tuple[int, int, int]:
+    files = insertions = deletions = 0
+    for line in numstat.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 3:
+            continue
+        files += 1
+        added, deleted = parts[0], parts[1]
+        insertions += int(added) if added.isdigit() else 0  # '-' for binary
+        deletions += int(deleted) if deleted.isdigit() else 0
+    return files, insertions, deletions
+
+
+def stage_all(root: Path) -> tuple[int, int, int]:
+    """``git add -A``; return the staged (files, insertions, deletions)."""
+    root = Path(root)
+    _git(root, "add", "-A")
+    return _numstat_totals(_git(root, "diff", "--cached", "--numstat"))
+
+
+def commit_item(root: Path, item_id: str, statement: str, *, body: str = "") -> CommitInfo:
+    """The mechanical commit: subject cites the item id, never model-chosen.
+
+    ``--allow-empty`` keeps the one-item-one-commit invariant even when a
+    verify passed without a diff — resume-from-last-commit (PLAN.md §5 item 7)
+    needs the commit to exist. Identity and signing assertions are #13's.
+    """
+    root = Path(root)
+    _git(root, "add", "-A")
+    message = f"{item_id}: {statement}"
+    if body:
+        message += f"\n\n{body}"
+    _git(root, "commit", "--allow-empty", "-m", message)
+    sha = _git(root, "rev-parse", "HEAD").strip()
+    numstat = _git(root, "diff-tree", "--no-commit-id", "--numstat", "--root", "-r", "HEAD")
+    files, insertions, deletions = _numstat_totals(numstat)
+    return CommitInfo(sha=sha, files=files, insertions=insertions, deletions=deletions)
+
+
+# --- verify -----------------------------------------------------------------
+
+
+def run_verify(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    run_id: str,
+    item_id: str,
+    root: Path,
+    commands: tuple[tuple[str, int], ...],
+) -> tuple[str, int]:
+    """Run the item's verify commands in order; stop at the first non-zero.
+
+    Emits ``verify.ran`` for every execution, pass or fail (SCHEMA.md §3).
+    ``assertion_count`` and ``tree_sha`` stay None — receipts are #12's.
+    Returns (command, exit_code) for the last command run.
+
+    A command that outlives its ``timeout_s`` is a failure (exit 124, the
+    ``timeout(1)`` convention), never an exception: a hung verify on an
+    unattended run must fail the attempt, not crash the loop with the item
+    stranded in ``verifying``.
+    """
+    command, exit_code = "", 0
+    for command, timeout_s in commands:
+        try:
+            proc = subprocess.run(
+                command,
+                shell=True,
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+            exit_code = proc.returncode
+        except subprocess.TimeoutExpired:
+            exit_code = 124
+        append_event(
+            conn,
+            path,
+            run_id,
+            "verify.ran",
+            item_id=item_id,
+            data={
+                "command": command,
+                "exit_code": exit_code,
+                "assertion_count": None,
+                "tree_sha": None,
+            },
+        )
+        if exit_code != 0:
+            break
+    return command, exit_code
+
+
+# --- the per-item loop ------------------------------------------------------
+
+
+def _tick(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    item_id: str,
+    attempt_id: str,
+    *,
+    now: int,
+    cost_usd: float,
+    input_tokens: int,
+    output_tokens: int,
+) -> None:
+    """The single path from verify-passed to done — core-plan #12 gates this."""
+    queue.record_success(
+        conn,
+        path,
+        item_id,
+        attempt_id,
+        now=now,
+        cost_usd=cost_usd,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+    )
+
+
+def _pinned(conn: sqlite3.Connection, run_id: str, item_id: str) -> PinnedContext:
+    goal, statement, state = conn.execute(
+        "SELECT r.goal, i.statement, i.state FROM item i JOIN run r ON r.id = i.run_id"
+        " WHERE i.id = ?",
+        (item_id,),
+    ).fetchone()
+    # rowid order is load_checklist's insertion order; verify_cmd ids are
+    # hashes, so ORDER BY id would scramble the authored sequence.
+    commands = tuple(
+        command
+        for (command,) in conn.execute(
+            "SELECT command FROM verify_cmd WHERE item_id = ? ORDER BY rowid",
+            (item_id,),
+        )
+    )
+    blocked = tuple(
+        BlockedEntry(item_id=iid, block_kind=kind, reason=reason or "")
+        for iid, kind, reason in conn.execute(
+            "SELECT id, block_kind, block_reason FROM item"
+            " WHERE run_id = ? AND state = 'blocked' ORDER BY ordinal",
+            (run_id,),
+        )
+    )
+    return PinnedContext(
+        goal=goal,
+        item_id=item_id,
+        statement=statement,
+        state=state,
+        verify_commands=commands,
+        blocked=blocked,
+    )
+
+
+def _orientation(root: Path) -> str:
+    return "Tracked files in the worktree:\n" + _git(root, "ls-files")
+
+
+def run_item(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    item_id: str,
+    backend: Backend,
+    root: Path,
+    *,
+    now: int,
+    model: str = "faux-1",
+    claim_id: str | None = None,
+) -> str:
+    """Drive one ready item through the three steps; return its final state.
+
+    claim → attempt → (worktree reset when any prior attempt ended — a retry
+    starts from the last commit) → PREPARE → EXECUTE → verifying → verify →
+    tick + mechanical commit, or ``record_failure``. Exit 2 is a plain
+    failure until #12 routes it.
+    """
+    root = Path(root)
+    row = conn.execute(
+        "SELECT run_id, statement, state FROM item WHERE id = ?", (item_id,)
+    ).fetchone()
+    if row is None:
+        raise queue.UnknownItem(f"no item {item_id!r}")
+    run_id, statement, state = row
+    if state != "ready":
+        raise NotReady(f"item {item_id!r} is {state!r}; run_item claims from ready")
+
+    prior = conn.execute(
+        "SELECT outcome FROM attempt WHERE item_id = ? AND ended_at IS NOT NULL"
+        " ORDER BY seq DESC LIMIT 1",
+        (item_id,),
+    ).fetchone()
+
+    queue.claim(conn, path, item_id, claim_id=claim_id or f"loop-{item_id}", now=now)
+    attempt = queue.start_attempt(conn, path, item_id, started_at=now, model=model)
+    if prior is not None:
+        # Any ended attempt makes this a retry — reset, reclaimed or failed.
+        reset_worktree(root)
+
+    pinned = _pinned(conn, run_id, item_id)
+    prepare = run_step(
+        assemble_payload("PREPARE", pinned, carry=_orientation(root)),
+        backend,
+        root,
+        model=model,
+    )
+    execute = run_step(
+        assemble_payload("EXECUTE", pinned, carry=prepare.text),
+        backend,
+        root,
+        model=model,
+    )
+    results = [prepare, execute]
+
+    queue.start_verifying(conn, path, item_id, reason="EXECUTE finished")
+    verify_rows = tuple(
+        (command, timeout_s)
+        for command, timeout_s in conn.execute(
+            "SELECT command, timeout_s FROM verify_cmd WHERE item_id = ?"
+            " ORDER BY rowid",
+            (item_id,),
+        )
+    )
+    command, exit_code = run_verify(conn, path, run_id, item_id, root, verify_rows)
+
+    if exit_code != 0:
+        return queue.record_failure(
+            conn,
+            path,
+            item_id,
+            attempt,
+            now=now,
+            error=f"verify failed ({exit_code}): {command}",
+        )
+
+    files, insertions, deletions = stage_all(root)
+    commit_payload = assemble_payload(
+        "COMMIT",
+        _pinned(conn, run_id, item_id),
+        carry=(
+            f"verify: exit 0 — all {len(verify_rows)} command(s) passed\n"
+            f"staged diff: {files} file(s), +{insertions} -{deletions}"
+        ),
+    )
+    commit_step = run_step(commit_payload, backend, root, model=model)
+    results.append(commit_step)
+
+    usages = [u for r in results for u in r.usages]
+    _tick(
+        conn,
+        path,
+        item_id,
+        attempt,
+        now=now,
+        cost_usd=sum(u.cost_usd for u in usages),
+        input_tokens=sum(u.prompt_tokens for u in usages),
+        output_tokens=sum(u.completion_tokens for u in usages),
+    )
+    info = commit_item(root, item_id, statement, body=commit_step.text)
+    append_event(
+        conn,
+        path,
+        run_id,
+        "commit.made",
+        item_id=item_id,
+        data={
+            "sha": info.sha,
+            "item_id": item_id,
+            "files": info.files,
+            "insertions": info.insertions,
+            "deletions": info.deletions,
+        },
+    )
+    return "done"
