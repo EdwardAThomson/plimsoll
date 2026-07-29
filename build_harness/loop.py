@@ -910,7 +910,13 @@ def run_item(
     cid = claim_id or f"loop-{item_id}"
     beat_now = clock if clock is not None else (lambda: now)
     queue.claim(conn, path, item_id, claim_id=cid, now=now)
-    attempt = queue.start_attempt(conn, path, item_id, started_at=now, model=model)
+    # Live clock, not the frozen ``now``: end_attempt derives wall_ms from
+    # ended_at - started_at, so a frozen pair records every attempt as 0ms.
+    # The wc2 runs took 26 minutes and recorded none of it (§5 makes
+    # wall-clock the ceiling's unit on a subscription backend).
+    attempt = queue.start_attempt(
+        conn, path, item_id, started_at=beat_now(), model=model
+    )
     if prior is not None:
         # Any ended attempt makes this a retry — reset, reclaimed or failed —
         # EXCEPT a transport-exhausted abandon: §4, a retry resumes, never
@@ -1040,7 +1046,7 @@ def run_item(
             path,
             item_id,
             attempt,
-            now=now,
+            now=beat_now(),
             error=error,
             transport_retries=transport,
         )
@@ -1055,7 +1061,7 @@ def run_item(
             conn,
             path,
             item_id,
-            now=now,
+            now=beat_now(),
             reason="pause requested",
             cost_usd=_attempt_cost(usages),
             input_tokens=sum(u.prompt_tokens for u in usages),
@@ -1075,7 +1081,7 @@ def run_item(
             conn,
             path,
             item_id,
-            now=now,
+            now=beat_now(),
             reason=f"{TRANSPORT_EXHAUSTED}: {exc}",
             cost_usd=_attempt_cost(usages),
             input_tokens=sum(u.prompt_tokens for u in usages),
@@ -1096,7 +1102,7 @@ def run_item(
             path,
             item_id,
             attempt,
-            now=now,
+            now=beat_now(),
             error=f"empty extraction: {exc.raw}",
             transport_retries=transport,
         )
@@ -1113,7 +1119,7 @@ def run_item(
             path,
             item_id,
             attempt,
-            now=now,
+            now=beat_now(),
             reason=str(exc),
             transport_retries=transport,
         )
@@ -1175,7 +1181,7 @@ def run_item(
             path,
             item_id,
             attempt,
-            now=now,
+            now=beat_now(),
             error=f"verify failed ({exit_code}): {command}",
             transport_retries=transport,
         )
@@ -1203,7 +1209,7 @@ def run_item(
             path,
             item_id,
             attempt,
-            now=now,
+            now=beat_now(),
             error=f"tick refused ({verdict.status}): {verdict.detail}",
             transport_retries=transport,
         )
@@ -1261,7 +1267,7 @@ def run_item(
             path,
             item_id,
             attempt,
-            now=now,
+            now=beat_now(),
             error=f"doc audit: item id missing from {audit.DEVLOG}",
             transport_retries=transport,
         )
@@ -1272,7 +1278,7 @@ def run_item(
         path,
         item_id,
         attempt,
-        now=now,
+        now=beat_now(),
         cost_usd=_attempt_cost(usages),
         input_tokens=sum(u.prompt_tokens for u in usages),
         output_tokens=sum(u.completion_tokens for u in usages),

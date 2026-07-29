@@ -153,10 +153,16 @@ class TestHeartbeatsOnRunning:
             clock=lambda: next(ticker),
         )
         assert state == "done"
-        assert beat_spy == [
-            (ITEM, f"loop-{ITEM}", NOW + 10),
-            (ITEM, f"loop-{ITEM}", NOW + 20),
-        ]
+        # Two beats, each reading the clock afresh and each later than the
+        # last. Asserting the exact stamps would pin how many times the loop
+        # reads the clock, which is incidental — and pinning an incidental
+        # constant is what cost an item on the first real run
+        # (notes/first-real-run.md).
+        assert [item for (item, _, _) in beat_spy] == [ITEM, ITEM]
+        assert [cid for (_, cid, _) in beat_spy] == [f"loop-{ITEM}"] * 2
+        stamps = [n for (_, _, n) in beat_spy]
+        assert stamps[0] > NOW, "first beat did not read the live clock"
+        assert stamps[1] > stamps[0], "beats did not advance"
 
     def test_beat_refreshes_the_row(self, db):
         """The wired call is the real one: a beat moves ``heartbeat_at`` past
@@ -195,7 +201,10 @@ class TestHeartbeatsOnRunning:
             clock=lambda: next(ticker),
         )
         assert status == "goal_verified"
-        assert [n for (_, _, n) in beat_spy] == [NOW + 1, NOW + 2]
+        stamps = [n for (_, _, n) in beat_spy]
+        assert len(stamps) == 2, stamps
+        assert stamps[0] > NOW, "run_loop did not forward the live clock"
+        assert stamps[1] > stamps[0], "beats did not advance"
 
 
 class TestReclaimOnRestart:

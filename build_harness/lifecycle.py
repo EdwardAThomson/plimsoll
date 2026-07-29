@@ -310,6 +310,15 @@ def run_loop(
     queue.reclaim_stale(conn, path, run_id, now=now, ttl_s=ttl_s)
     items_this_call = 0
 
+    # `now` is frozen for the whole call, which is right for reproducible
+    # sweeps and wrong for anything measuring elapsed time: run 2 of the wc2
+    # runs recorded started_at == ended_at and wall_ms 0 on every attempt
+    # while actually taking 26 minutes. Anything that closes a duration reads
+    # the live clock instead. This is not cosmetic — SPEC.md §5 makes
+    # wall-clock the ceiling's *unit* on a subscription backend, so a zero
+    # here is the one control over an unbounded run measuring nothing.
+    tick = clock if clock is not None else (lambda: now)
+
     def poll_control() -> str | None:
         # Every control poll beats: polling IS the loop's proof of life.
         _beat(conn, path, run_id)
@@ -324,9 +333,9 @@ def run_loop(
             # unaudited commits must not slip out unexamined.
             clear_control(control_root)
             audit.run_audit(
-                conn, path, run_id, root, backend=backend, model=model, now=now
+                conn, path, run_id, root, backend=backend, model=model, now=tick()
             )
-            end_run(conn, path, run_id, end_reason="operator_stopped", now=now)
+            end_run(conn, path, run_id, end_reason="operator_stopped", now=tick())
             return "stopped"
         if verb == "pause":
             clear_control(control_root)
@@ -345,7 +354,7 @@ def run_loop(
                 audit.run_audit(
                     conn, path, run_id, root, backend=backend, model=model, now=now
                 )
-                end_run(conn, path, run_id, end_reason="goal_verified", now=now)
+                end_run(conn, path, run_id, end_reason="goal_verified", now=tick())
                 return "goal_verified"
             # Nothing ready and not everything done: blocked items hold the
             # queue. The run stays open — BLOCKED.md names what is owed.
