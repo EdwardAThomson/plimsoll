@@ -1,0 +1,261 @@
+"""Safety envelope (core-plan #18): the three verify legs and their wiring.
+
+The verify contract: ``SSH_AUTH_SOCK`` is absent from the constructed agent
+environment, the shipped codebase contains no remote-write ("git pu""sh")
+path, and a ``.env`` in the worktree is unreadable from inside the sandbox.
+The sandbox leak test carries its own negative control (SPEC.md §10): the
+same read *without* the sandbox does leak the sentinel, proving the test
+can fail. Sandbox-dependent tests skip on kernels without unprivileged user
+namespaces — the degrade path is tested separately either way.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from build_harness import detached, safety
+from build_harness.loop import _run_shell, commit_item
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SENTINEL = "s3cr3t-canary-1a"
+# Assembled so this file never contains the substring it bans elsewhere.
+FORBIDDEN = "pu" + "sh"
+
+
+# --- agent_env ---------------------------------------------------------------
+
+
+class TestAgentEnv:
+    def test_strips_ssh_auth_sock_and_keeps_the_rest(self):
+        base = {"SSH_AUTH_SOCK": "/tmp/agent.sock", "PATH": "/usr/bin", "HOME": "/h"}
+        env = safety.agent_env(base)
+        assert "SSH_AUTH_SOCK" not in env
+        assert env["PATH"] == "/usr/bin"
+        assert env["HOME"] == "/h"
+
+    def test_does_not_mutate_base(self):
+        base = {"SSH_AUTH_SOCK": "/tmp/agent.sock"}
+        safety.agent_env(base)
+        assert base == {"SSH_AUTH_SOCK": "/tmp/agent.sock"}
+
+    def test_defaults_to_os_environ(self, monkeypatch):
+        monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/agent.sock")
+        env = safety.agent_env()
+        assert "SSH_AUTH_SOCK" not in env
+        assert env["PATH"] == os.environ["PATH"]
+
+
+# --- no remote-write path ----------------------------------------------------
+
+
+class TestNoRemoteWritePath:
+    def test_shipped_code_has_no_remote_write_path(self):
+        """SPEC.md §8: not gated, not allowlisted — absent. Strictest form:
+        the substring appears nowhere in shipped code, comments included."""
+        tracked = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "ls-files", "build_harness", "scripts"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.split()
+        scanned = [
+            rel for rel in tracked if rel.endswith(".py") or rel.endswith(".sh")
+        ]
+        assert scanned, "scan found no shipped files — the assertion asserted nothing"
+        offenders = [
+            rel
+            for rel in scanned
+            if FORBIDDEN in (REPO_ROOT / rel).read_text(encoding="utf-8")
+        ]
+        assert offenders == []
+
+
+# --- sandbox: .env unreadable ------------------------------------------------
+
+
+needs_sandbox = pytest.mark.skipif(
+    not safety.sandbox_available(), reason="kernel lacks unprivileged user namespaces"
+)
+
+
+class TestSandbox:
+    @needs_sandbox
+    def test_env_file_unreadable_inside_sandbox(self, tmp_path):
+        (tmp_path / ".env").write_text(f"API_KEY={SENTINEL}\n", encoding="utf-8")
+        exit_code, output = _run_shell("cat .env", tmp_path, 30)
+        # The command itself succeeds — it read the /dev/null mask, not the
+        # secret. A refusal-by-error would be a weaker (bypassable) property.
+        assert exit_code == 0
+        assert SENTINEL not in output
+
+    def test_negative_control_plain_shell_leaks(self, tmp_path, monkeypatch):
+        """SPEC.md §10: prove the leak test can fail — without the sandbox
+        the same read does surface the sentinel."""
+        (tmp_path / ".env").write_text(f"API_KEY={SENTINEL}\n", encoding="utf-8")
+        monkeypatch.setattr(safety, "sandbox_available", lambda: False)
+        exit_code, output = _run_shell("cat .env", tmp_path, 30)
+        assert exit_code == 0
+        assert SENTINEL in output
+
+    @needs_sandbox
+    def test_run_shell_roundtrip_unchanged_in_sandbox(self, tmp_path):
+        exit_code, output = _run_shell("echo out; echo err >&2; exit 7", tmp_path, 30)
+        assert exit_code == 7
+        assert "out" in output
+        assert "err" in output
+
+    @needs_sandbox
+    def test_missing_env_file_is_not_an_error(self, tmp_path):
+        exit_code, output = _run_shell("echo fine", tmp_path, 30)
+        assert (exit_code, "fine" in output) == (0, True)
+
+    def test_degrades_to_plain_shell_without_userns(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(safety, "sandbox_available", lambda: False)
+        exit_code, output = _run_shell("echo degraded; exit 5", tmp_path, 30)
+        assert exit_code == 5
+        assert "degraded" in output
+
+    def test_run_shell_env_has_no_ssh_auth_sock(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/agent.sock")
+        # printenv exits 1 when the variable is unset in its environment.
+        exit_code, output = _run_shell("printenv SSH_AUTH_SOCK", tmp_path, 30)
+        assert exit_code == 1
+        assert "/tmp/agent.sock" not in output
+
+
+# --- detached child environment ---------------------------------------------
+
+
+class TestDetachedEnv:
+    def test_child_env_has_no_ssh_auth_sock(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/agent.sock")
+        dump = tmp_path / "envdump.json"
+        argv = [
+            sys.executable,
+            "-c",
+            "import json, os, sys;"
+            " json.dump(dict(os.environ), open(sys.argv[1], 'w'))",
+            str(dump),
+        ]
+        pid = detached.start(tmp_path, argv)
+        try:
+            assert _wait_until(dump.exists)
+            env = json.loads(dump.read_text(encoding="utf-8"))
+            assert "SSH_AUTH_SOCK" not in env
+            assert "PATH" in env  # stripped, not emptied
+        finally:
+            _kill(pid)
+
+    def test_explicit_env_is_also_stripped(self, tmp_path):
+        dump = tmp_path / "envdump.json"
+        argv = [
+            sys.executable,
+            "-c",
+            "import json, os, sys;"
+            " json.dump(dict(os.environ), open(sys.argv[1], 'w'))",
+            str(dump),
+        ]
+        env = {**os.environ, "SSH_AUTH_SOCK": "/tmp/agent.sock", "KEEP": "yes"}
+        pid = detached.start(tmp_path, argv, env=env)
+        try:
+            assert _wait_until(dump.exists)
+            child_env = json.loads(dump.read_text(encoding="utf-8"))
+            assert "SSH_AUTH_SOCK" not in child_env
+            assert child_env["KEEP"] == "yes"
+        finally:
+            _kill(pid)
+
+
+# --- harness-side git: hooks are outside the envelope -------------------------
+
+
+class TestCommitHooksDisabled:
+    def test_agent_installed_hook_neither_runs_nor_blocks(self, tmp_path):
+        """``.git/hooks`` is agent-writable, so a hook is agent code that
+        would otherwise run in the harness environment. This one both leaves
+        a marker and exits 1 — the commit must land anyway, markerless."""
+        subprocess.run(["git", "-C", str(tmp_path), "init", "-q"], check=True)
+        (tmp_path / "work.txt").write_text("work\n", encoding="utf-8")
+        marker = tmp_path / "hook-ran"
+        hook = tmp_path / ".git" / "hooks" / "pre-commit"
+        hook.write_text(f"#!/bin/sh\ntouch {marker}\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+        info = commit_item(tmp_path, "item-x", "statement")
+        assert not marker.exists()
+        assert info.sha
+
+
+# --- worktree, never the main checkout ---------------------------------------
+
+
+def _repo_with_worktree(base: Path) -> tuple[Path, Path]:
+    """A main checkout plus one linked worktree, first commit unsigned."""
+    main = base / "main"
+    main.mkdir()
+    git = ["git", "-C", str(main), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run([*git[:3], "init", "-q"], check=True)
+    (main / "seed.txt").write_text("seed\n", encoding="utf-8")
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run(
+        [*git, "commit", "-q", "--no-gpg-sign", "-m", "seed"], check=True
+    )
+    linked = base / "wt"
+    subprocess.run(
+        [*git[:3], "worktree", "add", "-q", str(linked)],
+        check=True,
+        capture_output=True,
+    )
+    return main, linked
+
+
+class TestMainCheckoutGuard:
+    def test_refuses_main_checkout_with_linked_worktrees(self, tmp_path):
+        main, _ = _repo_with_worktree(tmp_path)
+        with pytest.raises(safety.MainCheckoutRefused):
+            safety.assert_not_main_checkout(main)
+
+    def test_allows_the_linked_worktree(self, tmp_path):
+        _, linked = _repo_with_worktree(tmp_path)
+        safety.assert_not_main_checkout(linked)  # must not raise
+
+    def test_allows_repo_without_worktrees(self, tmp_path):
+        subprocess.run(["git", "-C", str(tmp_path), "init", "-q"], check=True)
+        safety.assert_not_main_checkout(tmp_path)
+
+    def test_allows_a_plain_directory(self, tmp_path):
+        safety.assert_not_main_checkout(tmp_path)
+
+    def test_detached_start_refuses_main_checkout(self, tmp_path):
+        main, _ = _repo_with_worktree(tmp_path)
+        sleeper = [sys.executable, "-c", "import time; time.sleep(120)"]
+        with pytest.raises(safety.MainCheckoutRefused):
+            detached.start(main, sleeper)
+
+
+# --- helpers (the detached test conventions) ---------------------------------
+
+
+def _kill(pid: int) -> None:
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGKILL)
+    with contextlib.suppress(ChildProcessError):
+        os.waitpid(pid, 0)
+
+
+def _wait_until(predicate, *, timeout_s: float = 30.0, interval_s: float = 0.05):
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        result = predicate()
+        if result:
+            return result
+        time.sleep(interval_s)
+    return None

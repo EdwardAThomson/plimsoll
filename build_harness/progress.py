@@ -22,6 +22,7 @@ import sys
 import time
 from datetime import UTC, datetime
 
+from build_harness import safety
 from build_harness.db import db_path, open_db
 
 # Attempt costs are NULL on subscription backends (SCHEMA.md §1); a NULL cost
@@ -105,6 +106,7 @@ def _last_commit_lines(git_root: str | None) -> list[str]:
             capture_output=True,
             text=True,
             timeout=10,
+            env=safety.agent_env(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return []

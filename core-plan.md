@@ -184,7 +184,7 @@ Ordering is load-bearing. Do not start an item whose dependencies are unticked.
   rather than going quiet.
   *deps:* 4, 15
 
-- [ ] **18. Safety envelope**
+- [x] **18. Safety envelope**
   Worktree not main checkout, harness commit identity, `commit.gpgsign false`,
   no `SSH_AUTH_SOCK` in the agent environment, no remote-write path, container.
   *verify:* `python -m pytest tests/test_safety.py -q` — asserts

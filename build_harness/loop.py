@@ -55,7 +55,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from build_harness import bounds, queue, receipts
+from build_harness import bounds, queue, receipts, safety
 from build_harness.events import append_event
 from build_harness.turn import Backend, ToolCall, TransientBackendError, Turn, Usage
 
@@ -330,7 +330,10 @@ def run_step(
 # SPEC.md §9: agent commits are made as ``build-harness <noreply>`` and never
 # signed — a signature would misattribute agent output to the keyholder. The
 # env overrides beat any repo/global user.* config; --no-gpg-sign beats any
-# commit.gpgsign=true the operator has set.
+# commit.gpgsign=true the operator has set. Hooks are disabled outright:
+# ``.git/hooks`` is agent-writable, so a hook would be agent code running in
+# the harness environment — outside the safety envelope — and a broken one
+# would crash the mechanical commit besides.
 HARNESS_AUTHOR_NAME = "build-harness"
 HARNESS_AUTHOR_EMAIL = "noreply"
 _COMMIT_ENV = {
@@ -343,11 +346,11 @@ _COMMIT_ENV = {
 
 def _git(root: Path, *args: str, env: dict[str, str] | None = None) -> str:
     proc = subprocess.run(
-        ["git", "-C", str(root), *args],
+        ["git", "-C", str(root), "-c", "core.hooksPath=/dev/null", *args],
         capture_output=True,
         text=True,
         check=True,
-        env={**os.environ, **env} if env else None,
+        env=safety.agent_env({**os.environ, **(env or {})}),
     )
     return proc.stdout
 
@@ -431,15 +434,27 @@ def _run_shell(command: str, root: Path, timeout_s: int) -> tuple[int, str]:
     The ``timeout(1)`` convention, never an exception: a hung verify on an
     unattended run must fail the attempt, not crash the loop with the item
     stranded in ``verifying``.
+
+    Safety envelope (core-plan #18): when the kernel allows it the command
+    runs inside the userns sandbox with ``.env`` masked; otherwise it
+    degrades to a plain shell — a hardened kernel must not brick the loop.
+    Either way the environment is ``agent_env()``, so ``SSH_AUTH_SOCK``
+    never reaches an agent-side command.
     """
+    argv: str | list[str]
+    if safety.sandbox_available():
+        argv, use_shell = safety.sandboxed_argv(command, root), False
+    else:
+        argv, use_shell = command, True
     try:
         proc = subprocess.run(
-            command,
-            shell=True,
+            argv,
+            shell=use_shell,
             cwd=root,
             capture_output=True,
             text=True,
             timeout=timeout_s,
+            env=safety.agent_env(),
         )
         return proc.returncode, _text(proc.stdout) + _text(proc.stderr)
     except subprocess.TimeoutExpired as exc:

@@ -41,7 +41,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from build_harness import lifecycle
+from build_harness import lifecycle, safety
 from build_harness.db import HARNESS_DIR, ensure_state_dir, open_db
 from build_harness.events import events_path, read_events
 from build_harness.faux_backend import FauxResponse, text_response, tool_call_response
@@ -123,8 +123,15 @@ def start(
     returns. ``argv`` defaults to the real ``-m build_harness.detached``
     entry built from ``run_id`` (required in that case); tests may pass a
     stub argv to exercise the detachment mechanics in isolation.
+
+    Safety envelope (core-plan #18): refuses a main checkout that has
+    linked worktrees, and the child's environment always goes through
+    ``agent_env`` — ``SSH_AUTH_SOCK`` is stripped whether ``env`` was
+    passed explicitly or inherited.
     """
     root = Path(root)
+    safety.assert_not_main_checkout(root)
+    env = safety.agent_env(env)
     ensure_state_dir(root / HARNESS_DIR)
     if argv is None:
         if run_id is None:

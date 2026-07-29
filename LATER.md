@@ -32,3 +32,13 @@ was noticed under and where it should land instead of the 1a diff.
   escapes (429s past its internal retries, 5xx) should be wrapped so
   `run_step`'s backoff sees it. Blocked on the same missing API key as item 6
   — do it when the smoke test can actually run.
+
+- **Config-driven git execution vectors on agent-writable repos.** Item 18
+  closed the hook vector on the mechanical commit (`core.hooksPath=/dev/null`
+  in `loop._git`) and strips `SSH_AUTH_SOCK` from every harness-side git
+  subprocess, but repo config under `.git/config` is agent-writable and git
+  can be told to execute commands from it (`core.fsmonitor` fires on
+  `git add`, which `receipts.worktree_sha` runs; `core.sshCommand`,
+  `credential.helper`, filters). Full closure means pinning
+  `GIT_CONFIG_*`/`-c` overrides for those keys, or running the receipts-side
+  `git add` inside the sandbox too. Not owed by any Phase 1a verify clause.

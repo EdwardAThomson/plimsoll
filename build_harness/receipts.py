@@ -31,6 +31,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from build_harness import safety
 from build_harness.events import append_event
 
 __all__ = [
@@ -52,7 +53,7 @@ def worktree_sha(root: str | Path) -> str:
     """
     root = Path(root)
     with tempfile.TemporaryDirectory(prefix="bh-tree-") as tmp:
-        env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
+        env = safety.agent_env(dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index")))
         subprocess.run(
             ["git", "-C", str(root), "add", "-A"],
             env=env,

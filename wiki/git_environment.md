@@ -24,6 +24,16 @@ with an operator key misattributes authorship, so agent commits are never
 signed). `tests/test_commit.py` asserts this against a deliberately hostile
 fixture (operator identity set, `commit.gpgsign=true`, bogus signingkey).
 
+Since the safety envelope (core-plan #18), `commit_item` is also immune to
+repo hooks: every `loop._git` invocation passes `-c core.hooksPath=/dev/null`,
+because `.git/hooks` is agent-writable — a hook would be agent code running
+in the harness environment, and a broken one would crash the mechanical
+commit. All harness-side git subprocesses (`loop._git`,
+`receipts.worktree_sha`, `progress`) additionally take their environment
+from `build_harness.safety.agent_env`, so `SSH_AUTH_SOCK` never reaches git
+or anything git spawns. Deeper config-driven vectors (`core.fsmonitor` on
+`git add`, etc.) are recorded in `LATER.md`, not closed.
+
 Related: the harness state dir `.harness/` self-ignores via a `.gitignore`
 containing `*` (written by `build_harness.db.ensure_state_dir`), so
 `git add -A` inside a run's worktree never sweeps harness state into an item
