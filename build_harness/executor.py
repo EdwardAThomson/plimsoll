@@ -8,13 +8,13 @@ sits one level above the transport: an ``Executor`` is handed an item, a
 worktree and a step payload and returns the finished ``StepResult``, however
 the tool loop inside was owned.
 
-Two implementations are planned by ``core-plan-1b.md``:
+Two implementations:
 
-- ``LoopExecutor`` (here): the harness owns the loop via ``Turn`` over a
+- ``LoopExecutor``: the harness owns the loop via ``Turn`` over a
   ``Backend`` — the 1a path, wrapped verbatim. ``Turn``, ``Backend``,
   ``FauxBackend`` and ``LiveBackend`` are unchanged and remain the reference
   implementation; ``loop.run_step`` does not move.
-- ``DelegateExecutor`` (1b-2): ``claude -p`` owns the loop on a subscription.
+- ``DelegateExecutor``: ``claude -p`` owns the loop on a subscription.
 
 Everything above this seam — receipts, the item queue, sticky blocks, the
 failure counter, per-item commits, the event stream, lifecycle — is
@@ -23,17 +23,19 @@ executor-agnostic and never learns which one ran.
 
 from __future__ import annotations
 
+import json
+import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
-from build_harness import bounds, loop
+from build_harness import bounds, loop, safety
 from build_harness.loop import StepPayload, StepResult
-from build_harness.turn import Backend
+from build_harness.turn import Backend, Usage
 
-__all__ = ["Executor", "LoopExecutor"]
+__all__ = ["DelegateExecutor", "Executor", "LoopExecutor"]
 
 
 @runtime_checkable
@@ -85,4 +87,119 @@ class LoopExecutor:
             max_requeries=self.max_requeries,
             max_transport_retries=self.max_transport_retries,
             sleep=self.sleep,
+        )
+
+
+# A delegate step is a whole agent session, not one API turn — it plans,
+# edits and runs tools before answering. An hour is the "something is wedged"
+# line, not a latency expectation.
+DELEGATE_STEP_TIMEOUT_S = 3600.0
+
+
+@dataclass(frozen=True)
+class DelegateExecutor:
+    """``claude -p`` behind the seam: the delegate owns the tool loop (§16).
+
+    One ``run_step`` is one ``claude -p`` invocation in the worktree — prompt
+    on stdin, ``--output-format json`` parsed *here*, never through
+    ``llm_backends.claude_cli_interface``, whose ``_parse_json_result``
+    returns a bare string and drops the ``usage`` and ``total_cost_usd`` this
+    class exists to keep (SPEC.md §16: usage must be parsed, not inherited).
+
+    Session scoping — why the seam carries ``item_id``: the steps of one
+    attempt share one delegate session (the first step's ``session_id`` is
+    captured; later steps of the same item pass ``--resume``), and PREPARE
+    always starts fresh, so a new item — or a retry, whose worktree was just
+    reset to the last commit — never resumes a stale session. Per-*step*
+    freshness is conceded (§16); per-item freshness survives.
+
+    Failure is an answer, never a crash: a non-zero exit, a timeout, a
+    missing binary or unparseable JSON returns a ``StepResult`` that records
+    the failure and carries no usage. The harness-side verify — which runs
+    outside the delegate regardless (§16 P1) — then fails, and
+    ``queue.record_failure`` moves the item through the state machine,
+    parked by the breaker if it repeats.
+    """
+
+    claude_bin: str = "claude"
+    timeout: float = DELEGATE_STEP_TIMEOUT_S
+    # item_id -> the delegate session to resume; mutated in place (a frozen
+    # dataclass pins the binding, not the dict's contents).
+    sessions: dict[str, str] = field(default_factory=dict)
+
+    def run_step(
+        self, item_id: str, worktree: Path, payload: StepPayload
+    ) -> StepResult:
+        if payload.step == "PREPARE":
+            # Every attempt begins at PREPARE: resume only within an attempt,
+            # never across attempts or items.
+            self.sessions.pop(item_id, None)
+        argv = [self.claude_bin, "-p", "--output-format", "json"]
+        session = self.sessions.get(item_id)
+        if session is not None:
+            argv += ["--resume", session]
+        try:
+            proc = subprocess.run(
+                argv,
+                cwd=worktree,
+                input=payload.render(),
+                env=safety.delegate_env(),
+                capture_output=True,
+                text=True,
+                timeout=self.timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return self._failure(f"timed out after {self.timeout:g}s")
+        except OSError as exc:
+            return self._failure(f"could not start {self.claude_bin!r}: {exc}")
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()
+            return self._failure(f"exited {proc.returncode}: {detail[:1000]}")
+        try:
+            report = json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            return self._failure(f"output was not JSON ({exc}): {proc.stdout[:1000]!r}")
+        text = report.get("result") if isinstance(report, dict) else None
+        if not isinstance(text, str):
+            return self._failure(f"JSON carries no 'result': {proc.stdout[:1000]!r}")
+        session_id = report.get("session_id")
+        if isinstance(session_id, str) and session_id:
+            self.sessions[item_id] = session_id
+        return StepResult(
+            text=text,
+            # num_turns is the closest available analogue to the harness's
+            # tool-call count; the real per-step bounds are conceded (§16).
+            tool_calls=int(report.get("num_turns") or 0),
+            requeries=0,
+            transport_retries=0,
+            usages=(self._usage(report),),
+        )
+
+    @staticmethod
+    def _usage(report: dict[str, Any]) -> Usage:
+        raw = report.get("usage") or {}
+        prompt = sum(
+            int(raw.get(key) or 0)
+            for key in (
+                "input_tokens",
+                "cache_creation_input_tokens",
+                "cache_read_input_tokens",
+            )
+        )
+        model = next(iter(report.get("modelUsage") or ()), "claude-delegate")
+        return Usage(
+            prompt_tokens=prompt,
+            completion_tokens=int(raw.get("output_tokens") or 0),
+            cost_usd=float(report.get("total_cost_usd") or 0.0),
+            model=model,
+        )
+
+    @staticmethod
+    def _failure(reason: str) -> StepResult:
+        return StepResult(
+            text=f"delegate step failed: {reason}",
+            tool_calls=0,
+            requeries=0,
+            transport_retries=0,
+            usages=(),
         )

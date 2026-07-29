@@ -48,7 +48,7 @@ boundary, not two `Backend`s:
   1a end-to-end closed run is byte-identical through `LoopExecutor`.
   *deps:* none
 
-- [ ] **1b-2. `DelegateExecutor`**
+- [x] **1b-2. `DelegateExecutor`**
   Shell to `claude -p` in the worktree. **Parse `--output-format json`
   directly** — do not route through `llm_backends.claude_cli_interface`, whose
   `_parse_json_result` returns a bare string and drops the usage and

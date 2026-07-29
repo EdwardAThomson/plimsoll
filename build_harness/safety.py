@@ -6,7 +6,9 @@ SPEC.md §8–§9 in one module, three legs:
   agent-side process. It removes ``SSH_AUTH_SOCK`` because the credential
   must not be *reachable* from where the agent runs, not merely unused
   (SPEC.md §9: anything the loop ran could otherwise authenticate as its
-  operator to every host trusting that key).
+  operator to every host trusting that key). ``delegate_env`` layers the
+  delegate subprocess's extra walls on top (SPEC.md §16 / core-plan 1b-2);
+  both live here so env construction keeps exactly one enforcement point.
 - ``sandboxed_argv`` wraps an agent shell command in an unprivileged user
   namespace where the worktree's ``.env`` is shadow-bound to ``/dev/null``
   before the command starts — "not 'the agent won't read it' but 'the
@@ -45,6 +47,38 @@ def agent_env(base: dict[str, str] | None = None) -> dict[str, str]:
     env = dict(os.environ if base is None else base)
     for key in ENV_BLOCKLIST:
         env.pop(key, None)
+    return env
+
+
+# Removed from the delegate subprocess env, on top of ENV_BLOCKLIST: the
+# delegate must authenticate against the subscription, never a metered key
+# that happens to be present (core-plan 1b-2; llm-backends calls this
+# assumption A4). Delegate-specific on purpose — verify commands and the
+# harness's own git keep plain ``agent_env``, where a key is harmless.
+DELEGATE_KEY_BLOCKLIST = ("ANTHROPIC_API_KEY", "CLAUDE_API_KEY")
+
+# The §8 git envelope for a subprocess that runs git *itself*: the harness
+# pins gpg-signing off and hooks dead per git call via argv, but the
+# delegate's git calls are its own, so the pin rides the environment
+# (GIT_CONFIG_* wins over repo and user config for the child and everything
+# it spawns).
+_DELEGATE_GIT_ENV = {
+    "GIT_CONFIG_COUNT": "2",
+    "GIT_CONFIG_KEY_0": "commit.gpgsign",
+    "GIT_CONFIG_VALUE_0": "false",
+    "GIT_CONFIG_KEY_1": "core.hooksPath",
+    "GIT_CONFIG_VALUE_1": "/dev/null",
+}
+
+
+def delegate_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """``agent_env`` plus the delegate's walls: no metered API key reachable,
+    and the §8 git envelope carried in the environment because the delegate
+    invokes git itself (SPEC.md §16)."""
+    env = agent_env(base)
+    for key in DELEGATE_KEY_BLOCKLIST:
+        env.pop(key, None)
+    env.update(_DELEGATE_GIT_ENV)
     return env
 
 
