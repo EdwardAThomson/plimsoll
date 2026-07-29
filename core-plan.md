@@ -80,7 +80,7 @@ Ordering is load-bearing. Do not start an item whose dependencies are unticked.
   `## Acceptance` entry carries a command.
   *deps:* 5, 7
 
-- [ ] **9. PLAN and freeze**
+- [x] **9. PLAN and freeze**
   Emit `checklist.yaml`, run all five fatal validations, load into
   `item`/`verify_cmd`/`item_dep`, set `frozen=1`.
   *verify:* `python -m pytest tests/test_plan_freeze.py -q` — one case per

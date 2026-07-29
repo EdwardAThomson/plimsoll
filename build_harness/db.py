@@ -3,10 +3,13 @@
 Schema v1 is the eight §1 tables — run, item, item_dep, verify_cmd, attempt,
 receipt, finding, assumption. Schema v2 adds the ``event`` table for the event
 stream (SCHEMA.md §3); its writer and reader live in ``build_harness.events``.
+Schema v3 adds the freeze triggers: the §1 invariant that on a closed run,
+once ``frozen=1``, no item row may be inserted or deleted and no
+``statement``/``ordinal``/verify may change, enforced by the storage layer.
 
 Migration is tracked with ``PRAGMA user_version``: ``open_db`` applies each DDL
 step from the stored version up to ``SCHEMA_VERSION``, so a fresh database is
-just the 0→1→2 migrations and reopening an up-to-date one applies nothing.
+just the 0→1→2→3 migrations and reopening an up-to-date one applies nothing.
 """
 
 from __future__ import annotations
@@ -14,7 +17,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 HARNESS_DIR = ".harness"
 DB_FILENAME = "state.db"
@@ -189,7 +192,81 @@ CREATE TABLE event (
 );
 """
 
-_MIGRATIONS: dict[int, str] = {1: _DDL_V1, 2: _DDL_V2}
+# SCHEMA.md §1 freeze invariant, verbatim: "on a **closed** run, `frozen=1`
+# after PLAN and no row may be inserted, deleted, or have
+# `statement`/`ordinal`/`verify` changed thereafter. On an **open** run the
+# goal is frozen and rows may be added." Enforced here as triggers (precedent:
+# the running⇒claim invariant is a table CHECK) so the database itself rejects
+# the write — the model cannot un-freeze by being persuasive. Setting frozen
+# 0→1 and state-machine updates (state, claim, heartbeat, failures) stay
+# allowed: the triggers name only the guarded columns and operations.
+_DDL_V3 = """
+CREATE TRIGGER trg_item_frozen_no_update
+BEFORE UPDATE OF statement, ordinal ON item
+WHEN OLD.frozen = 1
+BEGIN
+  SELECT RAISE(ABORT, 'checklist frozen: statement/ordinal are immutable');
+END;
+
+CREATE TRIGGER trg_item_frozen_no_delete
+BEFORE DELETE ON item
+WHEN OLD.frozen = 1
+BEGIN
+  SELECT RAISE(ABORT, 'checklist frozen: items cannot be deleted');
+END;
+
+CREATE TRIGGER trg_item_frozen_no_insert_closed
+BEFORE INSERT ON item
+WHEN (SELECT mode FROM run WHERE id = NEW.run_id) = 'closed'
+ AND EXISTS (SELECT 1 FROM item WHERE run_id = NEW.run_id AND frozen = 1)
+BEGIN
+  SELECT RAISE(ABORT, 'checklist frozen: closed runs take no new items');
+END;
+
+CREATE TRIGGER trg_verify_cmd_frozen_no_insert
+BEFORE INSERT ON verify_cmd
+WHEN EXISTS (SELECT 1 FROM item WHERE id = NEW.item_id AND frozen = 1)
+BEGIN
+  SELECT RAISE(ABORT, 'checklist frozen: verify is immutable');
+END;
+
+CREATE TRIGGER trg_verify_cmd_frozen_no_update
+BEFORE UPDATE ON verify_cmd
+WHEN EXISTS (SELECT 1 FROM item WHERE id = OLD.item_id AND frozen = 1)
+BEGIN
+  SELECT RAISE(ABORT, 'checklist frozen: verify is immutable');
+END;
+
+CREATE TRIGGER trg_verify_cmd_frozen_no_delete
+BEFORE DELETE ON verify_cmd
+WHEN EXISTS (SELECT 1 FROM item WHERE id = OLD.item_id AND frozen = 1)
+BEGIN
+  SELECT RAISE(ABORT, 'checklist frozen: verify is immutable');
+END;
+
+CREATE TRIGGER trg_item_dep_frozen_no_insert
+BEFORE INSERT ON item_dep
+WHEN EXISTS (SELECT 1 FROM item WHERE id = NEW.item_id AND frozen = 1)
+BEGIN
+  SELECT RAISE(ABORT, 'checklist frozen: dependencies are immutable');
+END;
+
+CREATE TRIGGER trg_item_dep_frozen_no_update
+BEFORE UPDATE ON item_dep
+WHEN EXISTS (SELECT 1 FROM item WHERE id = OLD.item_id AND frozen = 1)
+BEGIN
+  SELECT RAISE(ABORT, 'checklist frozen: dependencies are immutable');
+END;
+
+CREATE TRIGGER trg_item_dep_frozen_no_delete
+BEFORE DELETE ON item_dep
+WHEN EXISTS (SELECT 1 FROM item WHERE id = OLD.item_id AND frozen = 1)
+BEGIN
+  SELECT RAISE(ABORT, 'checklist frozen: dependencies are immutable');
+END;
+"""
+
+_MIGRATIONS: dict[int, str] = {1: _DDL_V1, 2: _DDL_V2, 3: _DDL_V3}
 
 TABLES = (
     "run",
