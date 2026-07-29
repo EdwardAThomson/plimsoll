@@ -4,7 +4,7 @@ desc: Machine git config gotchas that break test fixtures, and how build-harness
 tags: [environment, git, testing]
 sources: []
 created: 2026-07-29T03:10:00Z
-updated: 2026-07-29T03:10:00Z
+updated: 2026-07-29T11:55:00Z
 ---
 
 # git_environment
@@ -33,6 +33,14 @@ commit. All harness-side git subprocesses (`loop._git`,
 from `build_harness.safety.agent_env`, so `SSH_AUTH_SOCK` never reaches git
 or anything git spawns. Deeper config-driven vectors (`core.fsmonitor` on
 `git add`, etc.) are recorded in `LATER.md`, not closed.
+
+When the git-running process is a *subprocess the harness cannot argv-wrap*
+(e.g. a delegated agent CLI that invokes git itself), the same envelope rides
+the environment instead: `GIT_CONFIG_COUNT=2` with
+`GIT_CONFIG_KEY_0=commit.gpgsign`/`VALUE_0=false` and
+`GIT_CONFIG_KEY_1=core.hooksPath`/`VALUE_1=/dev/null`. `GIT_CONFIG_*` env
+vars outrank repo and user config for the child and everything it spawns —
+see `build_harness.safety.delegate_env`.
 
 Related: the harness state dir `.harness/` self-ignores via a `.gitignore`
 containing `*` (written by `build_harness.db.ensure_state_dir`), so
