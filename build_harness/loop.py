@@ -55,7 +55,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from build_harness import bounds, queue, receipts, safety
+from build_harness import bounds, queue, receipts, safety, scope
 from build_harness.events import append_event
 from build_harness.turn import Backend, ToolCall, TransientBackendError, Turn, Usage
 
@@ -811,6 +811,13 @@ def run_item(
         )
 
     files, insertions, deletions = stage_all(root)
+    # The item's whole footprint (1b-4): the worktree was reset to the last
+    # commit at attempt start, so the staged name-list at this moment is
+    # exactly what this item touched. Captured here — COMMIT has no tools and
+    # cannot change the tree.
+    staged_paths = tuple(
+        _git(root, "diff", "--cached", "--name-only").splitlines()
+    )
     commit_payload = assemble_payload(
         "COMMIT",
         _pinned(conn, run_id, item_id),
@@ -854,4 +861,23 @@ def run_item(
             "deletions": info.deletions,
         },
     )
+    # Post-item scope diff (1b-4): advisory by construction — emitted after
+    # commit.made, so the commit already stands whatever falls outside. An
+    # unscoped item (no patterns declared) emits nothing.
+    patterns = scope.item_patterns(conn, item_id)
+    if patterns:
+        outside = scope.out_of_scope(staged_paths, patterns)
+        if outside:
+            append_event(
+                conn,
+                path,
+                run_id,
+                "scope.exceeded",
+                item_id=item_id,
+                data={
+                    "item_id": item_id,
+                    "patterns": list(patterns),
+                    "files": list(outside),
+                },
+            )
     return "done"

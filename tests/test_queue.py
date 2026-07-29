@@ -20,7 +20,7 @@ import sqlite3
 import pytest
 
 from build_harness import queue
-from build_harness.db import _MIGRATIONS, db_path, open_db
+from build_harness.db import _MIGRATIONS, SCHEMA_VERSION, db_path, open_db
 from build_harness.events import events_path, read_events
 from build_harness.queue import (
     AttemptAlreadyEnded,
@@ -517,7 +517,7 @@ class TestMigration:
         conn.close()
 
         conn = open_db(tmp_path)
-        assert conn.execute("PRAGMA user_version").fetchone() == (5,)
+        assert conn.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
         triggers = {
             name
             for (name,) in conn.execute(
@@ -526,7 +526,8 @@ class TestMigration:
             )
         }
         assert triggers == {"trg_attempt_no_delete", "trg_attempt_no_update_ended"}
-        # the v5 rebuild widened the event-type CHECK (core-plan #16b).
+        # the v5/v6 rebuilds widened the event-type CHECK (core-plan #16b,
+        # core-plan-1b 1b-4).
         with conn:
             conn.execute(
                 "INSERT INTO run (id, prompt, mode, goal, disposition, backend,"
@@ -536,6 +537,10 @@ class TestMigration:
             conn.execute(
                 "INSERT INTO event (run_id, seq, ts, type) VALUES"
                 " ('r_mig000000000', 0, '2026-07-29T00:00:00.000Z', 'loop.heartbeat')"
+            )
+            conn.execute(
+                "INSERT INTO event (run_id, seq, ts, type) VALUES"
+                " ('r_mig000000000', 1, '2026-07-29T00:00:00.000Z', 'scope.exceeded')"
             )
         conn.close()
 

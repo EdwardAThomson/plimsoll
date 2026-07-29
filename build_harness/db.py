@@ -10,6 +10,10 @@ Schema v4 makes the §1 "append-only" comment on ``attempt`` a storage rule:
 no row is ever deleted, and a row is writable only while open — an open
 attempt may be completed once, then it is immutable. Schema v5 rebuilds the
 event table so its type CHECK admits ``loop.heartbeat`` (core-plan #16b).
+Schema v6 adds ``item_scope`` — optional per-item glob patterns for the
+post-item scope diff (core-plan-1b 1b-4), a side table mirroring ``item_dep``
+and frozen the same way — and rebuilds the event table so its CHECK admits
+``scope.exceeded``.
 
 Migration is tracked with ``PRAGMA user_version``: ``open_db`` applies each DDL
 step from the stored version up to ``SCHEMA_VERSION``, so a fresh database is
@@ -21,7 +25,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 HARNESS_DIR = ".harness"
 DB_FILENAME = "state.db"
@@ -181,6 +185,7 @@ EVENT_TYPES: tuple[str, ...] = (
     "audit.ran",
     "watcher.heartbeat",
     "loop.heartbeat",
+    "scope.exceeded",
 )
 
 _EVENT_TYPE_SQL = ", ".join(f"'{t}'" for t in EVENT_TYPES)
@@ -314,12 +319,62 @@ DROP TABLE event;
 ALTER TABLE event_new RENAME TO event;
 """
 
+# Schema v6 (core-plan-1b 1b-4): per-item declared scope as optional glob
+# patterns, a side table mirroring ``item_dep`` — never a column on the frozen
+# ``item`` table — with the same freeze triggers, so scope is immutable with
+# the rest of the checklist. The event table is rebuilt against the current
+# registry (v5's pattern) so the CHECK admits ``scope.exceeded``; on a fresh
+# database the v2 copy already has it and the rebuild is a no-op.
+_DDL_V6 = f"""
+CREATE TABLE item_scope (
+  item_id TEXT NOT NULL REFERENCES item(id),
+  pattern TEXT NOT NULL,
+  PRIMARY KEY (item_id, pattern)
+);
+CREATE INDEX idx_item_scope_item_id ON item_scope(item_id);
+
+CREATE TRIGGER trg_item_scope_frozen_no_insert
+BEFORE INSERT ON item_scope
+WHEN EXISTS (SELECT 1 FROM item WHERE id = NEW.item_id AND frozen = 1)
+BEGIN
+  SELECT RAISE(ABORT, 'checklist frozen: scope is immutable');
+END;
+
+CREATE TRIGGER trg_item_scope_frozen_no_update
+BEFORE UPDATE ON item_scope
+WHEN EXISTS (SELECT 1 FROM item WHERE id = OLD.item_id AND frozen = 1)
+BEGIN
+  SELECT RAISE(ABORT, 'checklist frozen: scope is immutable');
+END;
+
+CREATE TRIGGER trg_item_scope_frozen_no_delete
+BEFORE DELETE ON item_scope
+WHEN EXISTS (SELECT 1 FROM item WHERE id = OLD.item_id AND frozen = 1)
+BEGIN
+  SELECT RAISE(ABORT, 'checklist frozen: scope is immutable');
+END;
+
+CREATE TABLE event_new (
+  run_id  TEXT NOT NULL REFERENCES run(id),
+  seq     INTEGER NOT NULL,               -- monotonic per run, gap-free
+  ts      TEXT NOT NULL,                  -- ISO8601 UTC, millisecond precision
+  type    TEXT NOT NULL CHECK (type IN ({_EVENT_TYPE_SQL})),
+  item_id TEXT,
+  data    TEXT NOT NULL DEFAULT '{{}}',   -- JSON object
+  PRIMARY KEY (run_id, seq)
+);
+INSERT INTO event_new SELECT run_id, seq, ts, type, item_id, data FROM event;
+DROP TABLE event;
+ALTER TABLE event_new RENAME TO event;
+"""
+
 _MIGRATIONS: dict[int, str] = {
     1: _DDL_V1,
     2: _DDL_V2,
     3: _DDL_V3,
     4: _DDL_V4,
     5: _DDL_V5,
+    6: _DDL_V6,
 }
 
 TABLES = (

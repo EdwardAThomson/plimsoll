@@ -77,7 +77,7 @@ boundary, not two `Backend`s:
   absent or unauthenticated; that is preconditions-unmet, not failure.
   *deps:* 1b-2
 
-- [ ] **1b-4. Post-item scope diff**
+- [x] **1b-4. Post-item scope diff**
   With Claude owning the loop, per-step tool bounds are gone and it can touch
   anything in the tree. After each item the harness diffs the worktree against
   the item's declared scope and emits `scope.exceeded` for anything outside it.

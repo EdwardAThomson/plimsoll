@@ -97,6 +97,15 @@ EMIT_CHECKLIST_TOOL: dict[str, Any] = {
                                 "Zero-based indices of earlier items this one depends on."
                             ),
                         },
+                        "scope": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "Optional glob patterns naming the files this "
+                                "item may touch (a trailing '/' grants a "
+                                "directory). Omit to leave the item unscoped."
+                            ),
+                        },
                         "verify": {
                             "type": "array",
                             "items": {
@@ -206,6 +215,8 @@ class ChecklistItem:
     bears_on: str
     deps: tuple[str, ...]
     verify: tuple[VerifySpec, ...]
+    # Optional declared file scope (1b-4): glob patterns, empty = unscoped.
+    scope: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -348,6 +359,23 @@ def _parse_verifies(raw: dict[str, Any], where: str) -> tuple[VerifySpec, ...]:
     return tuple(verifies)
 
 
+def _parse_scope(raw: dict[str, Any], where: str) -> tuple[str, ...]:
+    """Validate one raw item's optional ``scope`` list — shared by plan and growth."""
+    raw_scope = raw.get("scope") or []
+    _require(isinstance(raw_scope, list), f"{where}: scope must be a list")
+    patterns: list[str] = []
+    for s_index, pattern in enumerate(raw_scope):
+        _require(
+            isinstance(pattern, str) and pattern.strip() != "",
+            f"{where}.scope[{s_index}] must be a non-empty string",
+        )
+        patterns.append(pattern.strip())
+    _require(
+        len(patterns) == len(set(patterns)), f"{where}: scope repeats a pattern"
+    )
+    return tuple(patterns)
+
+
 def _build_checklist(args: dict[str, Any], mode: str, run_id: str) -> Checklist:
     """Validate ``emit_checklist`` arguments and assign mechanical ids/ordinals.
 
@@ -401,6 +429,7 @@ def _build_checklist(args: dict[str, Any], mode: str, run_id: str) -> Checklist:
                 bears_on=bears_on.strip(),
                 deps=tuple(dep_ids),
                 verify=tuple(verifies),
+                scope=_parse_scope(raw, where),
             )
         )
 
@@ -424,8 +453,11 @@ def render_checklist_yaml(checklist: Checklist) -> str:
             f"    owner: {item.owner}",
             f"    bears_on: {_q(item.bears_on)}",
             f"    deps: {deps}",
-            "    verify:",
         ]
+        if item.scope:
+            scope = "[" + ", ".join(_q(s) for s in item.scope) + "]"
+            lines.append(f"    scope: {scope}")
+        lines.append("    verify:")
         for v in item.verify:
             lines.append(f"      - command: {_q(v.command)}")
             if v.negative_control is not None:
@@ -477,12 +509,18 @@ def load_checklist(
                     created_at,
                 ),
             )
-        # verify_cmd/item_dep after all items: deps reference sibling rows.
+        # verify_cmd/item_dep/item_scope after all items: deps reference
+        # sibling rows.
         for item in checklist.items:
             for dep in item.deps:
                 conn.execute(
                     "INSERT INTO item_dep (item_id, depends_on) VALUES (?, ?)",
                     (item.id, dep),
+                )
+            for pattern in item.scope:
+                conn.execute(
+                    "INSERT INTO item_scope (item_id, pattern) VALUES (?, ?)",
+                    (item.id, pattern),
                 )
             for v_index, v in enumerate(item.verify):
                 conn.execute(
@@ -605,6 +643,13 @@ def _existing_checklist(conn: sqlite3.Connection, run_id: str, mode: str) -> Che
                 (iid,),
             )
         )
+        scope = tuple(
+            pattern
+            for (pattern,) in conn.execute(
+                "SELECT pattern FROM item_scope WHERE item_id = ? ORDER BY rowid",
+                (iid,),
+            )
+        )
         items.append(
             ChecklistItem(
                 id=iid,
@@ -615,6 +660,7 @@ def _existing_checklist(conn: sqlite3.Connection, run_id: str, mode: str) -> Che
                 bears_on=bears_on or "",
                 deps=deps,
                 verify=verify,
+                scope=scope,
             )
         )
     return Checklist(mode=mode, items=tuple(items))
@@ -730,6 +776,7 @@ def grow_frontier(
                 bears_on=bears_on.strip(),
                 deps=tuple(dep_ids),
                 verify=_parse_verifies(raw, where),
+                scope=_parse_scope(raw, where),
             )
         )
 
@@ -753,13 +800,19 @@ def grow_frontier(
                     created_at,
                 ),
             )
-        # deps/verify while the new rows are still frozen=0 — the v3 triggers
-        # forbid attaching either to a frozen item; freeze closes the gap.
+        # deps/verify/scope while the new rows are still frozen=0 — the
+        # v3/v6 triggers forbid attaching any to a frozen item; freeze closes
+        # the gap.
         for item in new_items:
             for dep in item.deps:
                 conn.execute(
                     "INSERT INTO item_dep (item_id, depends_on) VALUES (?, ?)",
                     (item.id, dep),
+                )
+            for pattern in item.scope:
+                conn.execute(
+                    "INSERT INTO item_scope (item_id, pattern) VALUES (?, ?)",
+                    (item.id, pattern),
                 )
             for v_index, v in enumerate(item.verify):
                 conn.execute(

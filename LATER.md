@@ -48,3 +48,12 @@ was noticed under and where it should land instead of the 1a diff.
   `claude-haiku-4-5-20251001`. No 1b item owns model selection for the
   delegate; if step quality on the delegate path matters, add a `model` field
   that maps to `claude -p --model`.
+
+- **SCHEMA.md §3 registry lacks `scope.exceeded`.** Core-plan-1b 1b-4 emits
+  one advisory `scope.exceeded` event per item whose staged footprint falls
+  outside its declared `item_scope` glob patterns (schema v6); the type is
+  added to `EVENT_TYPES` in code (`db.py`) per §3 rule 1, same precedent as
+  `loop.heartbeat` above. The §3 table amendment (`scope.exceeded` | item |
+  item_id, patterns, files; advisory, never blocking) and a §1 note for the
+  `item_scope` side table are the operator's to make — SCHEMA.md is the
+  contract, "do not rewrite".
