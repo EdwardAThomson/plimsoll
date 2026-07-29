@@ -4,7 +4,7 @@ desc: Shared knowledge for the build-harness project — environment facts and c
 tags: []
 sources: []
 created: 2026-07-29T00:53:55Z
-updated: 2026-07-29T13:49:58Z
+updated: 2026-07-29T15:12:21Z
 ---
 
 # build_harness
@@ -16,6 +16,8 @@ updated: 2026-07-29T13:49:58Z
 [[headless_claude|headless_claude]]: Driving claude -p headless on this machine — permission mode, auth, model default, shim path.
 
 [[interpreter_resolution|interpreter_resolution]]: python is not on this machine's PATH — scripts/py.sh is the canonical resolver, and runnability checks must pin a bare PATH or they are vacuous.
+
+[[llm_backends_error_surface|llm_backends_error_surface]]: llm-backends has no typed error taxonomy — provider exceptions escape raw, so error classification is the caller's job, and the client already retries internally.
 
 [[no_remote_write_convention|no_remote_write_convention]]: Shipped code must not contain the git remote-write verb, even in comments — tests/test_safety.py scans for the raw substring.
 
