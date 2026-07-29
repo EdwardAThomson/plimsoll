@@ -27,7 +27,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 HARNESS_DIR = ".harness"
 DB_FILENAME = "state.db"
@@ -380,6 +380,25 @@ ALTER TABLE run ADD COLUMN executor TEXT NOT NULL DEFAULT 'loop'
   CHECK (executor IN ('loop', 'delegate'));
 """
 
+# Schema v8 (core-plan-1b 1b-15): the registry admits ``pricing.unknown_model``,
+# and the type CHECK is baked into the event table — so an existing database
+# needs the rebuild (v5's pattern) or its first price-gap event dies on the
+# CHECK. On a fresh database the v2 copy already has it and this is a no-op.
+_DDL_V8 = f"""
+CREATE TABLE event_new (
+  run_id  TEXT NOT NULL REFERENCES run(id),
+  seq     INTEGER NOT NULL,               -- monotonic per run, gap-free
+  ts      TEXT NOT NULL,                  -- ISO8601 UTC, millisecond precision
+  type    TEXT NOT NULL CHECK (type IN ({_EVENT_TYPE_SQL})),
+  item_id TEXT,
+  data    TEXT NOT NULL DEFAULT '{{}}',   -- JSON object
+  PRIMARY KEY (run_id, seq)
+);
+INSERT INTO event_new SELECT run_id, seq, ts, type, item_id, data FROM event;
+DROP TABLE event;
+ALTER TABLE event_new RENAME TO event;
+"""
+
 _MIGRATIONS: dict[int, str] = {
     1: _DDL_V1,
     2: _DDL_V2,
@@ -388,6 +407,7 @@ _MIGRATIONS: dict[int, str] = {
     5: _DDL_V5,
     6: _DDL_V6,
     7: _DDL_V7,
+    8: _DDL_V8,
 }
 
 TABLES = (

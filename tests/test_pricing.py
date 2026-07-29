@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import pytest
 
 from build_harness import loop
-from build_harness.db import open_db
+from build_harness.db import _MIGRATIONS, EVENT_TYPES, SCHEMA_VERSION, db_path, open_db
 from build_harness.events import events_path, read_events
 from build_harness.executor import DelegateExecutor
 from build_harness.faux_backend import FauxBackend, text_response, tool_call_response
@@ -231,3 +231,66 @@ def test_delegate_reported_zero_cost_is_kept():
     # An explicit figure from the delegate — even $0 — is reported, not absent.
     usage = DelegateExecutor._usage({"usage": {}, "total_cost_usd": 0.0})
     assert usage.cost_usd == 0.0
+
+
+# --- schema v8: the event-table CHECK admits the new type ----------------------
+
+
+def test_v7_db_rebuilt_to_admit_pricing_event(tmp_path):
+    # A database created by pre-1b-15 code carries an event-table CHECK that
+    # predates pricing.unknown_model; without the v8 rebuild its first
+    # price-gap event dies on that CHECK. _MIGRATIONS[2] embeds the *current*
+    # registry, so replaying migrations cannot reproduce the old table —
+    # narrow the CHECK by hand to simulate it faithfully.
+    path = db_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    conn = sqlite3.connect(path)
+    for version in range(1, 8):
+        conn.executescript(_MIGRATIONS[version])
+    old_types = ", ".join(f"'{t}'" for t in EVENT_TYPES if t != "pricing.unknown_model")
+    conn.executescript(
+        f"""
+        DROP TABLE event;
+        CREATE TABLE event (
+          run_id  TEXT NOT NULL REFERENCES run(id),
+          seq     INTEGER NOT NULL,
+          ts      TEXT NOT NULL,
+          type    TEXT NOT NULL CHECK (type IN ({old_types})),
+          item_id TEXT,
+          data    TEXT NOT NULL DEFAULT '{{}}',
+          PRIMARY KEY (run_id, seq)
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO run (id, prompt, mode, goal, disposition, backend, model,"
+        " started_at) VALUES (?, 'p', 'closed', 'g', 'create', 'faux', 'faux-1', 0)",
+        (RUN_ID,),
+    )
+    conn.execute(
+        "INSERT INTO event (run_id, seq, ts, type) VALUES"
+        " (?, 0, '2026-07-29T00:00:00.000Z', 'loop.heartbeat')",
+        (RUN_ID,),
+    )
+    with pytest.raises(sqlite3.IntegrityError):  # the old CHECK really rejects it
+        conn.execute(
+            "INSERT INTO event (run_id, seq, ts, type) VALUES"
+            " (?, 1, '2026-07-29T00:00:00.000Z', 'pricing.unknown_model')",
+            (RUN_ID,),
+        )
+    conn.execute("PRAGMA user_version = 7")
+    conn.commit()
+    conn.close()
+
+    conn = open_db(tmp_path)
+    assert conn.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
+    # the pre-existing row survived the rebuild; the new type is now admitted.
+    (count,) = conn.execute("SELECT COUNT(*) FROM event").fetchone()
+    assert count == 1
+    with conn:
+        conn.execute(
+            "INSERT INTO event (run_id, seq, ts, type) VALUES"
+            " (?, 1, '2026-07-29T00:00:00.000Z', 'pricing.unknown_model')",
+            (RUN_ID,),
+        )
+    conn.close()
