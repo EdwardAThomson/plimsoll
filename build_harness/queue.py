@@ -43,9 +43,12 @@ DEFAULT_MAX_RETRIES = 2
 
 ATTEMPT_OUTCOMES = ("ok", "failed", "abandoned", "reclaimed")
 
-# The SPEC.md §3 transition diagram, as edges. ('running', 'ready') is the
-# one edge the diagram does not draw: claim expiry ("a reclaimed item returns
-# to ready"), taken only by reclaim_stale.
+# The SPEC.md §3 transition diagram, as edges. Two edges the diagram does not
+# draw: ('running', 'ready') is claim expiry ("a reclaimed item returns to
+# ready"), taken only by reclaim_stale; ('verifying', 'blocked') is §3's
+# on-verify rule 1 — exit 2 "does not tick and does not fail; it routes to
+# BLOCKED.md" — plus the tick-gate anomaly halts (SCHEMA.md §1), none of
+# which may pass through 'failed' because nothing failed.
 _ALLOWED: frozenset[tuple[str, str]] = frozenset(
     {
         ("pending", "ready"),
@@ -55,6 +58,7 @@ _ALLOWED: frozenset[tuple[str, str]] = frozenset(
         ("running", "ready"),  # reclaim only
         ("verifying", "done"),
         ("verifying", "failed"),
+        ("verifying", "blocked"),  # exit 2 and gate anomalies only
         ("failed", "ready"),
         ("failed", "blocked"),
         ("blocked", "ready"),
@@ -616,6 +620,103 @@ def record_failure(
         return "blocked"
     _set_state(conn, path, item, "ready", reason=f"retry {failures}/{limit}")
     return "ready"
+
+
+def _park_sticky_from_verifying(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    item_id: str,
+    attempt_id: str,
+    *,
+    now: int,
+    outcome: str,
+    reason: str,
+    owed: str | None,
+) -> str:
+    """Shared tail of the two verifying→blocked recorders.
+
+    Sticky on purpose: neither routing is a failure the counter should see,
+    and neither is a condition a retry can change — exit 2 waits on something
+    owed, and a gate anomaly means the verify itself is lying (#28712: a
+    deliberate park never auto-clears). The edge is checked BEFORE the
+    attempt is ended, because ``end_attempt`` is irreversible under v4.
+    """
+    item = _require_verifying(conn, item_id)
+    end_attempt(conn, path, attempt_id, ended_at=now, outcome=outcome, error=reason)
+    _set_state(
+        conn,
+        path,
+        item,
+        "blocked",
+        reason=reason,
+        sets={"block_kind": "sticky", "block_reason": reason},
+    )
+    append_event(
+        conn,
+        path,
+        item["run_id"],
+        "blocked.raised",
+        item_id=item_id,
+        data={"block_kind": "sticky", "reason": reason, "owed": owed},
+    )
+    return "blocked"
+
+
+def record_precondition_unmet(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    item_id: str,
+    attempt_id: str,
+    *,
+    now: int,
+    command: str,
+) -> str:
+    """Exit 2: ``verifying`` → ``blocked(sticky)`` — neither pass nor fail.
+
+    SPEC.md §3 on-verify rule 1: "preconditions unmet, nothing asserted" —
+    an absent API key is not a failed criterion, so the failure counter is
+    untouched and the attempt ends ``abandoned``, not ``failed``. What is
+    owed is the command itself: run it to 0 and the item can be unblocked.
+    """
+    reason = f"preconditions unmet (exit 2): {command}"
+    return _park_sticky_from_verifying(
+        conn,
+        path,
+        item_id,
+        attempt_id,
+        now=now,
+        outcome="abandoned",
+        reason=reason,
+        owed=command,
+    )
+
+
+def record_halt(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    item_id: str,
+    attempt_id: str,
+    *,
+    now: int,
+    reason: str,
+) -> str:
+    """Gate anomaly: ``verifying`` → ``blocked(sticky)``, attempt ``failed``.
+
+    For SCHEMA.md §1's two halts — an assertion-count drop or a negative
+    control that passed. The verify reported green over less ground than it
+    appeared to cover; retrying the item re-runs the same lying verify, so
+    the park is sticky and waits for an operator.
+    """
+    return _park_sticky_from_verifying(
+        conn,
+        path,
+        item_id,
+        attempt_id,
+        now=now,
+        outcome="failed",
+        reason=reason,
+        owed=None,
+    )
 
 
 def abandon(

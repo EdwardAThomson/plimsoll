@@ -16,22 +16,31 @@ outcome only.
 No REVIEW step: PLAN.md §5 ships three steps in 1a, deliberately. The COMMIT
 session summarizes for the commit body; the git commit itself is made
 mechanically by the harness, citing the item id (identity assertions are
-core-plan #13's scope). Receipts, ``tree_sha`` and exit-2 routing are #12's —
-``_tick`` is the single seam it wraps. Tool calls are counted but not capped;
-the bounds are #14's, this module leaves them the counter.
+core-plan #13's scope). Tool calls are counted but not capped; the bounds are
+#14's, this module leaves them the counter.
+
+Ticks are receipt-gated (core-plan #12): every verify execution writes a
+receipt (``build_harness.receipts``), and ``_tick`` runs only behind a
+``check_gate`` verdict of ``ok`` — exit 0 with a current ``tree_sha`` and,
+where defined, a failing negative control. Exit 2 routes to
+``blocked(sticky)`` without failing (SPEC.md §3 on-verify rule 1); an
+assertion-count drop or a passing control halts the item sticky, because a
+retry would just re-run the same lying verify.
 
 Timestamps are parameters, never clocked here (project convention).
 """
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from build_harness import queue
+from build_harness import queue, receipts
 from build_harness.events import append_event
 from build_harness.turn import Backend, ToolCall, Turn, Usage
 
@@ -290,39 +299,87 @@ def commit_item(root: Path, item_id: str, statement: str, *, body: str = "") -> 
 # --- verify -----------------------------------------------------------------
 
 
+def _text(chunk: str | bytes | None) -> str:
+    """TimeoutExpired may carry None or bytes even under ``text=True``."""
+    if chunk is None:
+        return ""
+    if isinstance(chunk, bytes):
+        return chunk.decode("utf-8", errors="replace")
+    return chunk
+
+
+def _run_shell(command: str, root: Path, timeout_s: int) -> tuple[int, str]:
+    """One shell command → (exit_code, combined output); a hang is exit 124.
+
+    The ``timeout(1)`` convention, never an exception: a hung verify on an
+    unattended run must fail the attempt, not crash the loop with the item
+    stranded in ``verifying``.
+    """
+    try:
+        proc = subprocess.run(
+            command,
+            shell=True,
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        return proc.returncode, _text(proc.stdout) + _text(proc.stderr)
+    except subprocess.TimeoutExpired as exc:
+        return 124, _text(exc.stdout) + _text(exc.stderr)
+
+
 def run_verify(
     conn: sqlite3.Connection,
     path: str | Path,
     run_id: str,
     item_id: str,
+    attempt_id: str,
     root: Path,
-    commands: tuple[tuple[str, int], ...],
+    *,
+    now: int,
 ) -> tuple[str, int]:
     """Run the item's verify commands in order; stop at the first non-zero.
 
-    Emits ``verify.ran`` for every execution, pass or fail (SCHEMA.md §3).
-    ``assertion_count`` and ``tree_sha`` stay None — receipts are #12's.
+    Every completed execution — pass, fail, or exit 2 — writes a receipt
+    (SCHEMA.md §1: command as executed, exit, duration, output hash, the
+    worktree SHA it ran against, assertion count, control exit) and emits
+    ``verify.ran`` (SCHEMA.md §3). The negative control runs only after an
+    exit 0, the one case where its result gates a tick; its own hang is
+    exit 124, which counts as "proved it can fail".
     Returns (command, exit_code) for the last command run.
-
-    A command that outlives its ``timeout_s`` is a failure (exit 124, the
-    ``timeout(1)`` convention), never an exception: a hung verify on an
-    unattended run must fail the attempt, not crash the loop with the item
-    stranded in ``verifying``.
     """
+    rows = conn.execute(
+        "SELECT id, command, timeout_s, negative_control, assertion_regex"
+        " FROM verify_cmd WHERE item_id = ? ORDER BY rowid",
+        (item_id,),
+    ).fetchall()
     command, exit_code = "", 0
-    for command, timeout_s in commands:
-        try:
-            proc = subprocess.run(
-                command,
-                shell=True,
-                cwd=root,
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-            )
-            exit_code = proc.returncode
-        except subprocess.TimeoutExpired:
-            exit_code = 124
+    for vid, command, timeout_s, control, assertion_regex in rows:
+        started = time.monotonic()
+        exit_code, output = _run_shell(command, root, timeout_s)
+        duration_ms = int((time.monotonic() - started) * 1000)
+        tree_sha = receipts.worktree_sha(root)
+        assertion_count = receipts.parse_assertion_count(output, assertion_regex)
+        control_exit = None
+        if exit_code == 0 and control is not None:
+            control_exit, _ = _run_shell(control, root, timeout_s)
+        receipts.write_receipt(
+            conn,
+            path,
+            run_id,
+            item_id=item_id,
+            verify_cmd_id=vid,
+            attempt_id=attempt_id,
+            command=command,
+            exit_code=exit_code,
+            duration_ms=duration_ms,
+            output_sha256=hashlib.sha256(output.encode("utf-8")).hexdigest(),
+            tree_sha=tree_sha,
+            assertion_count=assertion_count,
+            negative_control_exit=control_exit,
+            ran_at=now,
+        )
         append_event(
             conn,
             path,
@@ -332,8 +389,8 @@ def run_verify(
             data={
                 "command": command,
                 "exit_code": exit_code,
-                "assertion_count": None,
-                "tree_sha": None,
+                "assertion_count": assertion_count,
+                "tree_sha": tree_sha,
             },
         )
         if exit_code != 0:
@@ -355,7 +412,8 @@ def _tick(
     input_tokens: int,
     output_tokens: int,
 ) -> None:
-    """The single path from verify-passed to done — core-plan #12 gates this."""
+    """The single path from verify-passed to done; runs only behind a gate
+    verdict of ``ok`` (core-plan #12)."""
     queue.record_success(
         conn,
         path,
@@ -419,9 +477,10 @@ def run_item(
     """Drive one ready item through the three steps; return its final state.
 
     claim → attempt → (worktree reset when any prior attempt ended — a retry
-    starts from the last commit) → PREPARE → EXECUTE → verifying → verify →
-    tick + mechanical commit, or ``record_failure``. Exit 2 is a plain
-    failure until #12 routes it.
+    starts from the last commit) → PREPARE → EXECUTE → verifying → verify
+    (receipts written) → gate → tick + mechanical commit; or exit 2 →
+    ``record_precondition_unmet``; gate anomaly → ``record_halt``; anything
+    else non-zero (or a stale receipt) → ``record_failure``.
     """
     root = Path(root)
     row = conn.execute(
@@ -461,16 +520,16 @@ def run_item(
     results = [prepare, execute]
 
     queue.start_verifying(conn, path, item_id, reason="EXECUTE finished")
-    verify_rows = tuple(
-        (command, timeout_s)
-        for command, timeout_s in conn.execute(
-            "SELECT command, timeout_s FROM verify_cmd WHERE item_id = ?"
-            " ORDER BY rowid",
-            (item_id,),
-        )
+    command, exit_code = run_verify(
+        conn, path, run_id, item_id, attempt, root, now=now
     )
-    command, exit_code = run_verify(conn, path, run_id, item_id, root, verify_rows)
 
+    if exit_code == 2:
+        # SPEC.md §3 on-verify rule 1: preconditions unmet, nothing asserted —
+        # neither pass nor fail. Parks sticky with the command as what is owed.
+        return queue.record_precondition_unmet(
+            conn, path, item_id, attempt, now=now, command=command
+        )
     if exit_code != 0:
         return queue.record_failure(
             conn,
@@ -481,12 +540,34 @@ def run_item(
             error=f"verify failed ({exit_code}): {command}",
         )
 
+    verdict = receipts.check_gate(
+        conn, item_id, tree_sha=receipts.worktree_sha(root)
+    )
+    if verdict.status in ("drop", "control_passed"):
+        # The verify itself is lying; a retry re-runs the same lie. Halt.
+        return queue.record_halt(
+            conn, path, item_id, attempt, now=now, reason=verdict.detail
+        )
+    if verdict.status != "ok":
+        # 'stale' (tree changed under a passing verify) or a missing/failed
+        # receipt: suspicious on an unattended run, but a retry from the last
+        # commit can legitimately re-earn the tick — a failure, not a halt.
+        return queue.record_failure(
+            conn,
+            path,
+            item_id,
+            attempt,
+            now=now,
+            error=f"tick refused ({verdict.status}): {verdict.detail}",
+        )
+
     files, insertions, deletions = stage_all(root)
     commit_payload = assemble_payload(
         "COMMIT",
         _pinned(conn, run_id, item_id),
         carry=(
-            f"verify: exit 0 — all {len(verify_rows)} command(s) passed\n"
+            f"verify: exit 0 — all {len(pinned.verify_commands)} command(s)"
+            " passed\n"
             f"staged diff: {files} file(s), +{insertions} -{deletions}"
         ),
     )

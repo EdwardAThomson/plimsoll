@@ -108,7 +108,7 @@ Ordering is load-bearing. Do not start an item whose dependencies are unticked.
   not appear in COMMIT's payload.
   *deps:* 10
 
-- [ ] **12. Receipt-gated ticks**
+- [x] **12. Receipt-gated ticks**
   `SCHEMA.md` §1 receipts. Harness runs `verify`; ticks only on exit 0 with a
   current `tree_sha` and, where defined, a failing negative control.
   *verify:* `python -m pytest tests/test_receipts.py -q` — a stale `tree_sha`
