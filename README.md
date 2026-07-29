@@ -11,10 +11,11 @@ it was derived from.
 
 | path | what it is |
 | --- | --- |
-| `SPEC.md` | the design — 15 sections, draft 0.1 |
+| `SPEC.md` | the design — 16 sections, draft 0.1 |
 | `PLAN.md` | the build order, what proves each phase, what would make us stop |
 | `SCHEMA.md` | the three contracts everything reads or writes: data model, INTERPRET output, event stream |
-| `core-plan.md` | the ordered Phase 1a checklist the build loop works through |
+| `core-plan.md` | the ordered Phase 1a checklist — built, 20 of 21 |
+| `core-plan-1b.md` | Phase 1b: the delegate executor, benchmark findings, deferred hardening |
 | `notes/fractal-assessment.md` | the primary input: 28 iterations, $272.75, one real project |
 
 ## Why it exists

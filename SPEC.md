@@ -1282,3 +1282,84 @@ require a negative control**, and **stall detection on open-ended work**.
 
 Narrow is fine. It is the difference between a claim that survives someone
 reading Goose and one that does not.
+
+---
+
+## 16. Two executors: who owns the tool loop
+
+**Decided 2026-07-29.** The harness runs on a subscription, not a metered key.
+That is an economic constraint, not a preference — a harness whose per-run cost
+is prohibitive is worth less than one that is architecturally purer and never
+runs.
+
+### Why the CLI cannot be a `Backend`
+
+§12 put tool calling in the harness over `llm-backends`' transport. That works
+for the six **API** backends. It cannot work for the three **CLI** backends:
+`ClaudeCliInterface.generate` is `str -> str`, with no `tools` parameter and no
+`tool_calls` in the return, and `_parse_json_result` discards the usage that
+`--output-format json` provides.
+
+`Backend.complete(messages, tools) -> Response` asks *"give me the next
+assistant turn, including tool calls I will execute."* A CLI agent does not
+answer that — it executes the tools itself and reports what happened. So the
+seam moves up one level, to the EXECUTE boundary:
+
+| executor | tool loop owner | transport |
+| --- | --- | --- |
+| `LoopExecutor` | the harness, via `Turn` over a `Backend` | metered API |
+| `DelegateExecutor` | `claude -p` | subscription |
+
+This is the split §12 already anticipated when it cited `LLM-Remote-Runner`'s
+`base-api.adapter.ts` / `base-cli.adapter.ts` as the reference shape. `Turn`,
+`Backend`, `FauxBackend` and `LiveBackend` are unchanged and remain the
+`LoopExecutor` path.
+
+### What delegation costs
+
+These are conceded while `DelegateExecutor` is in use. They are not deleted
+from this spec — they describe `LoopExecutor`, and they return with an API key:
+
+| conceded | section |
+| --- | --- |
+| fresh session per **step** — per-*item* freshness survives (`claude -p` without `--resume`) | §4 |
+| the compaction exemption set — Claude's compaction, not ours | §4 |
+| 25 tool calls and 3 requeries per step — Claude enforces its own; item-level bounds survive | §3 |
+| per-step model tiering | §5 |
+| the transport response ladder | §4 |
+
+### What delegation does not cost, and why that is the whole point
+
+Receipts, the item queue, sticky blocks, the failure counter, per-item commits,
+`progress`, the event stream, the watcher, lifecycle, detached operation,
+INTERPRET and PLAN are all harness-side and unaffected.
+
+**P1 is untouched and matters more.** The harness runs every `verify` itself,
+outside the delegate, binding the result to a tree SHA with a negative control.
+The delegate's report of success was never evidence and still is not. With
+Claude owning the loop, that independent check is the *only* thing between a
+confident report and a false tick — which is precisely the failure the
+benchmark found in `[Goose]` and `[OpenClaw]`, agents that could not run tests
+and declared correctness from static reading (§8).
+
+### Two mechanisms delegation requires
+
+**Usage must be parsed, not inherited.** `claude -p --output-format json`
+reports usage and `total_cost_usd` — fractal read cost from this exact surface.
+`llm-backends`' wrapper throws it away, so `DelegateExecutor` parses the JSON
+itself rather than routing through `claude_cli_interface`.
+
+**Scope containment replaces the step bounds.** Losing per-step tool limits
+means the delegate can touch anything in the worktree. After each item the
+harness diffs the tree against the item's declared scope and emits
+`scope.exceeded` for anything outside it — **advisory, not blocking**, per
+`[Hermes]`' phantom-reference precedent (§3).
+
+### What this improves
+
+Phase 2's comparison becomes like-for-like. build-harness and fractal both
+delegate to `claude -p` on the same model, differing only in the discipline
+layer — so the experiment isolates the actual question (does receipts plus
+queue plus observability beat a ten-step loop?) instead of confounding it with
+a change of transport. The subscription constraint produced a better
+experiment than the design that preceded it.
