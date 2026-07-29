@@ -55,7 +55,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from build_harness import bounds, queue, receipts, safety, scope
+from build_harness import bounds, queue, receipts, safety, scope, toolchain
 from build_harness.events import append_event
 from build_harness.turn import Backend, ToolCall, TransientBackendError, Turn, Usage
 
@@ -672,6 +672,34 @@ def run_item(
     if prior is not None:
         # Any ended attempt makes this a retry — reset, reclaimed or failed.
         reset_worktree(root)
+
+    # Toolchain preflight (SPEC.md §8, 1b-6): a verify naming an absent binary
+    # can never pass, so park it exit-2-style now and spend zero executor
+    # steps. After the claim because park mechanics need an open attempt;
+    # before PREPARE because that is the point.
+    verify_commands = [
+        c
+        for (c,) in conn.execute(
+            "SELECT command FROM verify_cmd WHERE item_id = ? ORDER BY rowid",
+            (item_id,),
+        )
+    ]
+    absent = toolchain.missing_binaries(verify_commands, root)
+    if absent:
+        queue.start_verifying(
+            conn,
+            path,
+            item_id,
+            reason=f"toolchain preflight: missing {', '.join(absent)}",
+        )
+        return queue.record_precondition_unmet(
+            conn,
+            path,
+            item_id,
+            attempt,
+            now=now,
+            command=toolchain.discharge_command(absent),
+        )
 
     spent = 0.0
     transport = 0

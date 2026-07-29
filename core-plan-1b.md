@@ -98,7 +98,7 @@ boundary, not two `Backend`s:
 
 ## Phase 1 — Findings from the controlled benchmark
 
-- [ ] **1b-6. Toolchain preflight** (§8)
+- [x] **1b-6. Toolchain preflight** (§8)
   Probe the interpreter and binaries each `verify` needs before the item runs;
   a missing one is **exit 2, blocked** — never a pass. Four of six benchmarked
   images had no Python and two then declared correctness from static reading.
