@@ -55,7 +55,7 @@ _ALLOWED: frozenset[tuple[str, str]] = frozenset(
         ("ready", "running"),
         ("running", "verifying"),
         ("running", "blocked"),
-        ("running", "ready"),  # reclaim only
+        ("running", "ready"),  # claim expiry (reclaim) and pause release only
         ("verifying", "done"),
         ("verifying", "failed"),
         ("verifying", "blocked"),  # exit 2 and gate anomalies only
@@ -408,6 +408,54 @@ def reclaim_stale(
         )
         reclaimed.append(iid)
     return reclaimed
+
+
+def release(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    item_id: str,
+    *,
+    now: int,
+    reason: str,
+    cost_usd: float | None = None,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
+    transport_retries: int = 0,
+) -> None:
+    """``running`` → ``ready`` on request — the ``pause`` verb's queue half.
+
+    SPEC.md §7: pause "abandons the in-flight step, releases the claim" — an
+    interruption must never leave a state no resume path reasoned about, which
+    is why the claim is released rather than the process simply exiting. The
+    open attempt, if any, ends ``outcome='abandoned'`` with whatever usage it
+    accumulated — never silently discarded — and the failure counter is
+    untouched: nothing failed. The worktree reset before the retry is the
+    per-item loop's job, exactly as for a reclaim.
+    """
+    item = _item(conn, item_id)
+    if item["state"] != "running":
+        raise InvalidTransition(
+            f"item {item_id!r} is {item['state']!r}; only running items release"
+        )
+    open_attempt = conn.execute(
+        "SELECT id FROM attempt WHERE item_id = ? AND ended_at IS NULL"
+        " ORDER BY seq DESC LIMIT 1",
+        (item_id,),
+    ).fetchone()
+    if open_attempt is not None:
+        end_attempt(
+            conn,
+            path,
+            open_attempt[0],
+            ended_at=now,
+            outcome="abandoned",
+            error=reason,
+            cost_usd=cost_usd,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            transport_retries=transport_retries,
+        )
+    _set_state(conn, path, item, "ready", reason=reason)
 
 
 def start_attempt(

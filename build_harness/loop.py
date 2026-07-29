@@ -592,9 +592,18 @@ def run_item(
     now: int,
     model: str = "faux-1",
     claim_id: str | None = None,
+    control: Callable[[], str | None] | None = None,
     sleep: Callable[[float], None] = time.sleep,
 ) -> str:
     """Drive one ready item through the three steps; return its final state.
+
+    ``control``, when given, is polled before each step and before the verify
+    (SPEC.md §7): a ``'pause'`` answer abandons the in-flight work — the open
+    attempt ends ``outcome='abandoned'`` with its accumulated usage, the claim
+    is released ``running`` → ``ready``, and ``'paused'`` is returned. A
+    committed item is never lost because pause is not polled after the tick.
+    ``'stop'`` is deliberately NOT honored here — stop finishes the current
+    item; the run driver acts on it at the item boundary.
 
     claim → attempt → (worktree reset when any prior attempt ended — a retry
     starts from the last commit) → PREPARE → EXECUTE → verifying → verify
@@ -637,10 +646,12 @@ def run_item(
 
     spent = 0.0
     transport = 0
+    results: list[StepResult] = []
 
     def step_done(result: StepResult) -> None:
         """Fold one step into the item's running spend and transport record."""
         nonlocal spent, transport
+        results.append(result)
         spent += sum(u.cost_usd for u in result.usages)
         transport += result.transport_retries
         for _ in range(result.transport_retries):
@@ -675,6 +686,27 @@ def run_item(
             transport_retries=transport,
         )
 
+    def pause_requested() -> bool:
+        return control is not None and control() == "pause"
+
+    def pause_item() -> str:
+        """SPEC.md §7 pause: abandon the attempt with its usage, release the claim."""
+        usages = [u for r in results for u in r.usages]
+        queue.release(
+            conn,
+            path,
+            item_id,
+            now=now,
+            reason="pause requested",
+            cost_usd=sum(u.cost_usd for u in usages),
+            input_tokens=sum(u.prompt_tokens for u in usages),
+            output_tokens=sum(u.completion_tokens for u in usages),
+            transport_retries=transport,
+        )
+        return "paused"
+
+    if pause_requested():
+        return pause_item()
     pinned = _pinned(conn, run_id, item_id)
     prepare = run_step(
         assemble_payload("PREPARE", pinned, carry=_orientation(root)),
@@ -686,6 +718,8 @@ def run_item(
     step_done(prepare)
     if spent > cost_cap:
         return abort_over_cap(from_running=True)
+    if pause_requested():
+        return pause_item()
     execute = run_step(
         assemble_payload("EXECUTE", pinned, carry=prepare.text),
         backend,
@@ -696,7 +730,8 @@ def run_item(
     step_done(execute)
     if spent > cost_cap:
         return abort_over_cap(from_running=True)
-    results = [prepare, execute]
+    if pause_requested():
+        return pause_item()
 
     queue.start_verifying(conn, path, item_id, reason="EXECUTE finished")
     command, exit_code = run_verify(
@@ -770,7 +805,6 @@ def run_item(
         # Still in 'verifying' — the tick was never granted, so the abort is
         # an ordinary recorded failure, not a retraction.
         return abort_over_cap(from_running=False)
-    results.append(commit_step)
 
     usages = [u for r in results for u in r.usages]
     _tick(

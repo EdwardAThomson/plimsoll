@@ -1,0 +1,335 @@
+"""Run lifecycle — ``stop`` / ``pause`` / ``resume`` / ``kill`` (core-plan #16).
+
+SPEC.md §7's verb table, and the queue (§3) is what makes it nearly free: the
+durable item state *is* the resume mechanism, so none of this needs a separate
+checkpoint system.
+
+| verb   | effect                                                              |
+| ------ | ------------------------------------------------------------------- |
+| stop   | finish the current item, commit it, exit. The clean one.            |
+| pause  | abandon the in-flight step, release the claim, exit now.            |
+| resume | reclaim from queue state and carry on. No arguments — the queue     |
+|        | knows.                                                              |
+| kill   | immediate. The claim expires and is reclaimed on next start (§3).   |
+
+The cooperative half is a control file, ``.harness/control``, holding one verb
+— file-based so it works unchanged once the loop is detached from any terminal
+(core-plan #16b) and an operator's ``stop`` needs no pipe to the process.
+``kill`` deliberately has no request function: kill IS process death, and its
+harness half is entirely the startup reclamation ``run_loop`` performs
+(``queue.reclaim_stale`` ends the dead attempt ``outcome='reclaimed'`` and
+returns the claim to ``ready``; the per-item loop resets the worktree to the
+last item commit before the retry).
+
+``run.end_reason`` admits exactly ``goal_verified`` and ``operator_stopped``
+(SCHEMA.md §1: "a run that ends any other way is a harness bug"). So pause,
+kill, an exhausted iteration budget, and an all-blocked queue do NOT end the
+run — ``run_loop`` returns with the run row still open, and the operator's
+later ``stop`` (or completion after their intervention) is what closes it. A
+``stop`` honored with no item in flight ends the run immediately; that is also
+how a budget or blocked halt is resolved.
+
+Timestamps are parameters, never clocked here (project convention).
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+from build_harness import bounds, loop, queue
+from build_harness.db import HARNESS_DIR, ensure_state_dir
+from build_harness.events import append_event
+from build_harness.turn import Backend
+
+CONTROL_FILENAME = "control"
+CONTROL_VERBS = ("stop", "pause")
+
+# Claim TTL for startup reclamation. A live loop touches the heartbeat at
+# least once per item claim; five minutes of silence on a single-process 1a
+# harness means the process is dead, not slow — and reclamation only runs at
+# start, where the old process is by definition gone.
+CLAIM_TTL_S = 300
+
+
+class LifecycleError(Exception):
+    """Base for lifecycle failures — always typed, never a silent fallback."""
+
+
+class UnknownRun(LifecycleError):
+    """No run row with the given id."""
+
+
+class RunAlreadyEnded(LifecycleError):
+    """The run has ``ended_at`` set; drive it no further."""
+
+
+class UnknownControlVerb(LifecycleError):
+    """The control file holds something other than a known verb.
+
+    Loud on purpose: a garbled operator request silently ignored would leave
+    the operator believing a stop is pending when nothing is.
+    """
+
+
+# --- control plane ----------------------------------------------------------
+
+
+def control_path(root: str | Path) -> Path:
+    """The control file for the state dir rooted at ``root``."""
+    return Path(root) / HARNESS_DIR / CONTROL_FILENAME
+
+
+def _write_control(root: str | Path, verb: str) -> None:
+    path = control_path(root)
+    ensure_state_dir(path.parent)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(verb + "\n", encoding="utf-8")
+    os.replace(tmp, path)  # atomic: the loop never reads a half-written verb
+
+
+def request_stop(root: str | Path) -> None:
+    """Ask the loop to finish the current item, commit it, and end the run."""
+    _write_control(root, "stop")
+
+
+def request_pause(root: str | Path) -> None:
+    """Ask the loop to abandon in-flight work, release the claim, and exit."""
+    _write_control(root, "pause")
+
+
+def read_control(root: str | Path) -> str | None:
+    """The pending verb, or ``None``; unknown content raises, never ignores."""
+    path = control_path(root)
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return None
+    if not text:
+        return None
+    if text not in CONTROL_VERBS:
+        raise UnknownControlVerb(
+            f"control file {path} holds {text!r}; expected one of {CONTROL_VERBS}"
+        )
+    return text
+
+
+def clear_control(root: str | Path) -> None:
+    """Consume the pending verb — the driver's acknowledgement."""
+    control_path(root).unlink(missing_ok=True)
+
+
+# --- run end ----------------------------------------------------------------
+
+
+def _run_row(conn: sqlite3.Connection, run_id: str) -> tuple:
+    row = conn.execute(
+        "SELECT ended_at, mode, preset, model, backend, ceiling_unit,"
+        " ceiling_value FROM run WHERE id = ?",
+        (run_id,),
+    ).fetchone()
+    if row is None:
+        raise UnknownRun(f"no run {run_id!r}")
+    return row
+
+
+def _item_counts(conn: sqlite3.Connection, run_id: str) -> tuple[int, int]:
+    done, total = conn.execute(
+        "SELECT COALESCE(SUM(state = 'done'), 0), COUNT(*) FROM item"
+        " WHERE run_id = ?",
+        (run_id,),
+    ).fetchone()
+    return done, total
+
+
+def end_run(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    run_id: str,
+    *,
+    end_reason: str,
+    now: int,
+) -> None:
+    """Close the run row and emit ``run.ended`` — the only path to an end.
+
+    ``end_reason`` is constrained by the schema CHECK to the two legal
+    reasons; anything else is a harness bug and the INSERT-side constraint is
+    allowed to say so.
+    """
+    ended_at = _run_row(conn, run_id)[0]
+    if ended_at is not None:
+        raise RunAlreadyEnded(f"run {run_id!r} already ended at {ended_at}")
+    with conn:
+        conn.execute(
+            "UPDATE run SET ended_at = ?, end_reason = ? WHERE id = ?",
+            (now, end_reason, run_id),
+        )
+    done, total = _item_counts(conn, run_id)
+    append_event(
+        conn,
+        path,
+        run_id,
+        "run.ended",
+        data={"end_reason": end_reason, "items_done": done, "items_total": total},
+    )
+
+
+def _emit_run_started_once(
+    conn: sqlite3.Connection, path: str | Path, run_id: str
+) -> None:
+    """``run.started`` exactly once per run — a resume must not duplicate it."""
+    (count,) = conn.execute(
+        "SELECT COUNT(*) FROM event WHERE run_id = ? AND type = 'run.started'",
+        (run_id,),
+    ).fetchone()
+    if count:
+        return
+    _, mode, preset, model, backend, ceiling_unit, ceiling_value = _run_row(
+        conn, run_id
+    )
+    ceiling = (
+        {"unit": ceiling_unit, "value": ceiling_value}
+        if ceiling_unit is not None
+        else None
+    )
+    append_event(
+        conn,
+        path,
+        run_id,
+        "run.started",
+        data={
+            "mode": mode,
+            "preset": preset,
+            "model": model,
+            "backend": backend,
+            "ceiling": ceiling,
+        },
+    )
+
+
+# --- the run driver ---------------------------------------------------------
+
+
+def run_loop(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    run_id: str,
+    backend: Backend,
+    root: Path,
+    *,
+    now: int,
+    model: str = "faux-1",
+    ttl_s: int = CLAIM_TTL_S,
+    control_root: str | Path | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> str:
+    """Drive the run item by item until done, halted, or told otherwise.
+
+    Startup: refuse an already-ended run, emit ``run.started`` if this run's
+    stream lacks one, then ``queue.reclaim_stale`` — which IS the kill verb's
+    recovery: a killed process's claim is reclaimed here on next start, its
+    dead attempt recorded ``outcome='reclaimed'``.
+
+    Then, per item boundary: honor the control file (``stop`` ends the run
+    ``operator_stopped``; ``pause`` exits with the run open), promote ready
+    items, claim the lowest-ordinal ``ready`` item and run it —
+    ``loop.run_item`` polls the same control between steps so a pause does not
+    wait for the item.
+
+    Returns one of ``'goal_verified'`` / ``'stopped'`` / ``'paused'`` /
+    ``'blocked'`` / ``'budget_exhausted'``. Only the first two end the run
+    row; the rest leave it open for a resume or an operator decision.
+
+    ``control_root`` is where ``.harness/control`` lives — defaults to
+    ``root``, the production layout; tests keep state beside the worktree.
+    """
+    root = Path(root)
+    control_root = root if control_root is None else Path(control_root)
+    if _run_row(conn, run_id)[0] is not None:
+        raise RunAlreadyEnded(f"run {run_id!r} already ended; use a new run")
+    _emit_run_started_once(conn, path, run_id)
+    queue.reclaim_stale(conn, path, run_id, now=now, ttl_s=ttl_s)
+
+    while True:
+        verb = read_control(control_root)
+        if verb == "stop":
+            # No item in flight at a boundary, so stop ends the run now —
+            # also how an operator resolves a budget/blocked halt.
+            clear_control(control_root)
+            end_run(conn, path, run_id, end_reason="operator_stopped", now=now)
+            return "stopped"
+        if verb == "pause":
+            clear_control(control_root)
+            return "paused"
+
+        queue.promote_ready(conn, path, run_id)
+        row = conn.execute(
+            "SELECT id FROM item WHERE run_id = ? AND state = 'ready'"
+            " ORDER BY ordinal LIMIT 1",
+            (run_id,),
+        ).fetchone()
+        if row is None:
+            done, total = _item_counts(conn, run_id)
+            if done == total:
+                end_run(conn, path, run_id, end_reason="goal_verified", now=now)
+                return "goal_verified"
+            # Nothing ready and not everything done: blocked items hold the
+            # queue. The run stays open — BLOCKED.md names what is owed.
+            return "blocked"
+        try:
+            state = loop.run_item(
+                conn,
+                path,
+                row[0],
+                backend,
+                root,
+                now=now,
+                model=model,
+                control=lambda: read_control(control_root),
+                sleep=sleep,
+            )
+        except bounds.IterationBudgetExhausted:
+            # A refusal, not an ending: nothing was claimed, and the run row
+            # stays open for the operator's stop (or raised budget).
+            return "budget_exhausted"
+        if state == "paused":
+            clear_control(control_root)
+            return "paused"
+
+
+def resume(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    run_id: str,
+    backend: Backend,
+    root: Path,
+    *,
+    now: int,
+    model: str = "faux-1",
+    ttl_s: int = CLAIM_TTL_S,
+    control_root: str | Path | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> str:
+    """Carry on from queue state. No item or step arguments — the queue knows.
+
+    Deliberately nothing but a named delegation to ``run_loop``: per-item
+    resume needs no checkpoint beyond the queue (SPEC.md §7, §13 Q4), and any
+    stale claim a pause or kill left behind is reclaimed by the driver's own
+    startup. ``run_loop`` refuses an ended run, so resuming a stopped run is
+    a typed error, not a silent restart.
+    """
+    return run_loop(
+        conn,
+        path,
+        run_id,
+        backend,
+        root,
+        now=now,
+        model=model,
+        ttl_s=ttl_s,
+        control_root=control_root,
+        sleep=sleep,
+    )

@@ -143,7 +143,7 @@ Ordering is load-bearing. Do not start an item whose dependencies are unticked.
   percentage.
   *deps:* 4, 10
 
-- [ ] **16. Lifecycle**
+- [x] **16. Lifecycle**
   `stop`, `pause`, `resume`, `kill` (`SPEC.md` §7).
   *verify:* `python -m pytest tests/test_lifecycle.py -q` — `pause` releases
   its claim; `resume` takes no arguments and continues from queue state; a
