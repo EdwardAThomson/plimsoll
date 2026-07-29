@@ -41,10 +41,19 @@ from build_harness.turn import (
 PRICES_PER_MTOK: dict[str, tuple[float, float]] = {
     "claude-haiku-4-5": (1.00, 5.00),
     "claude-sonnet-4-6": (3.00, 15.00),
+    "claude-sonnet-5": (3.00, 15.00),
     "claude-opus-4-6": (5.00, 25.00),
+    "claude-opus-4-7": (5.00, 25.00),
+    "claude-opus-4-8": (5.00, 25.00),
+    "claude-opus-5": (5.00, 25.00),
+    "claude-fable-5": (10.00, 50.00),
 }
 
-DEFAULT_MODEL = "claude-haiku-4-5"
+# A build loop is intelligence-sensitive; the cheap model was a smoke-test
+# default that leaked into the real path. An unpriced model still yields a
+# NULL cost and a pricing.unknown_model event (1b-15) rather than a silent
+# zero, so this table is a convenience, not a source of truth.
+DEFAULT_MODEL = "claude-opus-5"
 
 
 def _map_error(exc: Exception) -> Exception | None:

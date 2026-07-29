@@ -158,6 +158,11 @@ class DelegateExecutor:
     """
 
     claude_bin: str = "claude"
+    # Passed as ``--model``. Without it the delegate silently inherits whatever
+    # the CLI is configured to (haiku on the box this was built on), so a run's
+    # model was neither chosen nor recorded. An alias rather than a pinned id:
+    # the CLI resolves it against whatever the subscription actually grants.
+    model: str = "opus"
     timeout: float = DELEGATE_STEP_TIMEOUT_S
     # item_id -> the delegate session to resume; mutated in place (a frozen
     # dataclass pins the binding, not the dict's contents).
@@ -182,6 +187,8 @@ class DelegateExecutor:
             "json",
             "--permission-mode",
             "bypassPermissions",
+            "--model",
+            self.model,
         ]
         session = self.sessions.get(item_id)
         if session is not None:
@@ -234,7 +241,18 @@ class DelegateExecutor:
                 "cache_read_input_tokens",
             )
         )
-        model = next(iter(report.get("modelUsage") or ()), "claude-delegate")
+        # ``modelUsage`` is keyed by model and often carries more than one:
+        # the delegate bills internal work (titles, small subagents) to a
+        # cheaper model alongside the one doing the task. Taking the first key
+        # reports whichever the CLI happened to insert first — it reported
+        # haiku for an opus run. Attribute the step to the model that produced
+        # the most output.
+        by_model: dict[str, Any] = report.get("modelUsage") or {}
+        model = max(
+            by_model,
+            key=lambda name: int((by_model[name] or {}).get("outputTokens") or 0),
+            default="claude-delegate",
+        )
         # A report with no total_cost_usd is unmetered (subscription): the
         # attempt's cost stays NULL per SCHEMA.md, never a fabricated $0. An
         # explicit 0.0 from the delegate is a reported figure and is kept.
