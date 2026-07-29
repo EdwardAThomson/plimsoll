@@ -55,4 +55,24 @@ Practical consequences when designing a feature that "should emit an event":
   `_EVENT_TYPE_SQL`, copy, drop, rename; the `event` table carries no
   indexes or triggers, so nothing else needs recreating). Record the
   SCHEMA.md §3 doc delta in `LATER.md` for the operator rather than editing
-  the contract. Registry count as of #16b: 22 strings.
+  the contract — unless the mandating item's own verify demands the SCHEMA
+  row, in which case the additive edit is part of the item. Registry count:
+  22 strings as of #16b; 24 after `scope.exceeded` (1b-4) and
+  `pricing.unknown_model` (1b-15).
+- **Testing the rebuild needs a hand-narrowed CHECK.** `_MIGRATIONS[2]`'s
+  event DDL is an f-string over the *current* `_EVENT_TYPE_SQL`, so a test
+  that replays migrations 1..N builds an "old" database that already admits
+  every current type — the rebuild under test becomes a no-op and the test
+  proves nothing. To exercise the migration for real, recreate the event
+  table with the old (narrowed) type list by hand, assert the narrowed CHECK
+  rejects the new type, then reopen and assert admission plus survival of
+  pre-existing rows.
+- **The event's `data` is the durable record; operator files are renderings.**
+  Lifecycle-level appends to project files (e.g. doc-audit findings into
+  `BLOCKED.md`) stay uncommitted until the next item's commit sweeps them —
+  and a retry's worktree reset (`git reset --hard` + `clean -fd`) reverts
+  the file first. Anything whose loss would falsify an already-emitted event
+  must be carried in the event `data` itself (extra fields beyond SCHEMA §3's
+  list are additive and safe — consumers match on fields, rule 3). Same
+  split as `ASSUMPTIONS.md` vs the `assumption` table. Record the field-list
+  delta in `LATER.md` for the operator.

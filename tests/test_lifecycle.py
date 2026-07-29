@@ -116,6 +116,11 @@ def _item_script(n: int) -> list:
     ]
 
 
+def _audit_ok() -> list:
+    """Run-end DOC AUDIT (1b-13): one emit_audit reply, found nothing."""
+    return [tool_call_response([("emit_audit", {"findings": []})])]
+
+
 def _two_item_run(conn):
     _mk_item(
         conn, "i_aaaaaaaaaaaa", ordinal=0, verify=("test -f out1.txt",), freeze=False
@@ -236,7 +241,7 @@ class TestPauseResume:
             conn,
             path,
             RUN_ID,
-            FauxBackend(script=_item_script(1)),
+            FauxBackend(script=_item_script(1) + _audit_ok()),
             repo,
             now=NOW + 60,
             control_root=state,
@@ -276,7 +281,7 @@ class TestKill:
             conn,
             path,
             RUN_ID,
-            FauxBackend(script=_item_script(1)),
+            FauxBackend(script=_item_script(1) + _audit_ok()),
             repo,
             now=NOW,
             control_root=state,
@@ -314,7 +319,7 @@ class TestStop:
         conn, path = db
         _two_item_run(conn)
         backend = TriggerBackend(
-            script=_item_script(1),
+            script=_item_script(1) + _audit_ok(),
             trigger_at=0,  # stop lands while item 1's PREPARE is in flight
             action=lambda: lifecycle.request_stop(state),
         )
@@ -361,7 +366,7 @@ class TestRunOutcomes:
             conn,
             path,
             RUN_ID,
-            FauxBackend(script=_item_script(1) + _item_script(2)),
+            FauxBackend(script=_item_script(1) + _item_script(2) + _audit_ok()),
             repo,
             now=NOW,
             control_root=state,

@@ -86,4 +86,5 @@ def test_non_tool_stop_maps_to_stop():
     response = _response_from(raw, "unknown-model")
     assert response.finish_reason == "stop"
     assert response.tool_calls == ()
-    assert response.usage.cost_usd == 0.0  # unknown model -> no price row
+    # unknown model -> no price row -> None, never a silent zero (1b-15)
+    assert response.usage.cost_usd is None

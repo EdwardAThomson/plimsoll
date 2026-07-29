@@ -39,11 +39,15 @@ import sqlite3
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from build_harness import bounds, loop, queue, stall
+from build_harness import audit, bounds, loop, presets, queue, stall
 from build_harness.db import HARNESS_DIR, ensure_state_dir
 from build_harness.events import append_event
 from build_harness.turn import Backend
+
+if TYPE_CHECKING:
+    from build_harness.executor import Executor
 
 CONTROL_FILENAME = "control"
 CONTROL_VERBS = ("stop", "pause")
@@ -128,7 +132,7 @@ def clear_control(root: str | Path) -> None:
 def _run_row(conn: sqlite3.Connection, run_id: str) -> tuple:
     row = conn.execute(
         "SELECT ended_at, mode, preset, model, backend, ceiling_unit,"
-        " ceiling_value FROM run WHERE id = ?",
+        " ceiling_value, executor FROM run WHERE id = ?",
         (run_id,),
     ).fetchone()
     if row is None:
@@ -187,8 +191,8 @@ def _emit_run_started_once(
     ).fetchone()
     if count:
         return
-    _, mode, preset, model, backend, ceiling_unit, ceiling_value = _run_row(
-        conn, run_id
+    _, mode, preset, model, backend, ceiling_unit, ceiling_value, executor = (
+        _run_row(conn, run_id)
     )
     ceiling = (
         {"unit": ceiling_unit, "value": ceiling_value}
@@ -205,6 +209,9 @@ def _emit_run_started_once(
             "preset": preset,
             "model": model,
             "backend": backend,
+            # 1b-5: a run's numbers are not comparable across executors, so
+            # the stream states which one owned the tool loop.
+            "executor": executor,
             "ceiling": ceiling,
         },
     )
@@ -237,6 +244,8 @@ def run_loop(
     control_root: str | Path | None = None,
     sleep: Callable[[float], None] = time.sleep,
     stall_window: int = stall.DEFAULT_STALL_WINDOW,
+    executor: Executor | None = None,
+    clock: Callable[[], int] | None = None,
 ) -> str:
     """Drive the run item by item until done, halted, or told otherwise.
 
@@ -252,16 +261,38 @@ def run_loop(
     wait for the item.
 
     Returns one of ``'goal_verified'`` / ``'stopped'`` / ``'paused'`` /
-    ``'blocked'`` / ``'budget_exhausted'``. Only the first two end the run
-    row; the rest leave it open for a resume or an operator decision.
+    ``'blocked'`` / ``'budget_exhausted'`` / ``'transport_exhausted'`` /
+    ``'dry'``. Only the first two end the run row; the rest leave it open for
+    a resume or an operator decision. Transport exhaustion (§4, 1b-8) exits like a pause —
+    the backend outlived every backoff, so a tight re-claim here would spin
+    against a dead backend; resuming when the weather clears is the
+    supervisor's call (§7), and the abandoned attempt's worktree survives
+    untouched for it.
 
     ``control_root`` is where ``.harness/control`` lives — defaults to
     ``root``, the production layout; tests keep state beside the worktree.
+
+    ``executor`` (SPEC.md §16) is forwarded to every ``run_item``; ``None``
+    means each item builds the default ``LoopExecutor`` over ``backend`` —
+    the pre-seam behaviour, unchanged. ``clock`` (1b-11) is forwarded too:
+    the per-step heartbeat that keeps a live claim from being reclaimed by
+    the next driver's startup sweep. ``None`` beats with the frozen ``now``.
 
     Open runs only: after every completed item attempt, ``stall.check_stall``
     compares the last ``stall_window`` attempts against what they yielded and
     emits ``stall.detected`` when they were dry — detection, never a stop
     (SPEC.md §3). The closed-run path is untouched.
+
+    Autonomy (SPEC.md §1, 1b-12): ``run.preset`` is resolved here — the
+    schema carries no CHECK, so ``presets.UnknownPreset`` at start IS the
+    enforcement, before any state is touched. A ``dry`` run (``auto_exec``
+    off) emits ``run.started`` and a heartbeat — the run is real and
+    observable — then returns ``'dry'`` with nothing claimed and the run row
+    open. With ``auto_continue`` off (supervised, review-gated), the driver
+    completes at most one item per call: at the next boundary with work still
+    remaining it returns ``'paused'``, and each fresh ``run_loop`` call is
+    the operator's go-ahead for one more item. When nothing remains, the
+    normal ``goal_verified`` path wins — a finished run never pauses.
     """
     root = Path(root)
     control_root = root if control_root is None else Path(control_root)
@@ -269,9 +300,15 @@ def run_loop(
     if run_row[0] is not None:
         raise RunAlreadyEnded(f"run {run_id!r} already ended; use a new run")
     mode = run_row[1]
+    preset = presets.resolve(run_row[2])
     _emit_run_started_once(conn, path, run_id)
     _beat(conn, path, run_id)
+    if not preset.auto_exec:
+        # Dry: never reclaims, promotes, or claims — a dry run has never
+        # held a claim, so the startup sweep has nothing to sweep.
+        return "dry"
     queue.reclaim_stale(conn, path, run_id, now=now, ttl_s=ttl_s)
+    items_this_call = 0
 
     def poll_control() -> str | None:
         # Every control poll beats: polling IS the loop's proof of life.
@@ -282,8 +319,13 @@ def run_loop(
         verb = poll_control()
         if verb == "stop":
             # No item in flight at a boundary, so stop ends the run now —
-            # also how an operator resolves a budget/blocked halt.
+            # also how an operator resolves a budget/blocked halt. Run-end
+            # audit first (SPEC.md §3): a stop is a legal end, and the last
+            # unaudited commits must not slip out unexamined.
             clear_control(control_root)
+            audit.run_audit(
+                conn, path, run_id, root, backend=backend, model=model, now=now
+            )
             end_run(conn, path, run_id, end_reason="operator_stopped", now=now)
             return "stopped"
         if verb == "pause":
@@ -299,11 +341,20 @@ def run_loop(
         if row is None:
             done, total = _item_counts(conn, run_id)
             if done == total:
+                # Run-end audit (SPEC.md §3, 1b-13) before the row closes.
+                audit.run_audit(
+                    conn, path, run_id, root, backend=backend, model=model, now=now
+                )
                 end_run(conn, path, run_id, end_reason="goal_verified", now=now)
                 return "goal_verified"
             # Nothing ready and not everything done: blocked items hold the
             # queue. The run stays open — BLOCKED.md names what is owed.
             return "blocked"
+        if not preset.auto_continue and items_this_call:
+            # One item per go-ahead: work remains, but the boundary belongs
+            # to the operator. Checked after the row fetch so a finished run
+            # takes goal_verified above, never a pause.
+            return "paused"
         try:
             state = loop.run_item(
                 conn,
@@ -315,6 +366,8 @@ def run_loop(
                 model=model,
                 control=poll_control,
                 sleep=sleep,
+                executor=executor,
+                clock=clock,
             )
         except bounds.IterationBudgetExhausted:
             # A refusal, not an ending: nothing was claimed, and the run row
@@ -323,6 +376,16 @@ def run_loop(
         if state == "paused":
             clear_control(control_root)
             return "paused"
+        if state == "transport_exhausted":
+            return "transport_exhausted"
+        items_this_call += 1
+        # DOC AUDIT every N items (SPEC.md §3, 1b-13): the window is derived
+        # from the event stream, so a resumed run picks up its predecessor's
+        # unaudited commits rather than restarting the count.
+        if len(audit.commits_since_audit(conn, run_id)) >= audit.AUDIT_EVERY_ITEMS:
+            audit.run_audit(
+                conn, path, run_id, root, backend=backend, model=model, now=now
+            )
         if mode == "open":
             stall.check_stall(conn, path, run_id, window=stall_window)
 
@@ -339,6 +402,8 @@ def resume(
     ttl_s: int = CLAIM_TTL_S,
     control_root: str | Path | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    executor: Executor | None = None,
+    clock: Callable[[], int] | None = None,
 ) -> str:
     """Carry on from queue state. No item or step arguments — the queue knows.
 
@@ -359,4 +424,6 @@ def resume(
         ttl_s=ttl_s,
         control_root=control_root,
         sleep=sleep,
+        executor=executor,
+        clock=clock,
     )

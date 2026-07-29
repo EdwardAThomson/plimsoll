@@ -40,15 +40,15 @@ boundary, not two `Backend`s:
 `Turn`, `Backend`, `FauxBackend` and `LiveBackend` are untouched — they are the
 `LoopExecutor` path and stay the reference implementation.
 
-- [ ] **1b-1. Executor protocol**
+- [x] **1b-1. Executor protocol**
   Extract the EXECUTE boundary from `loop.run_step` into an `Executor` protocol:
   given an item, a worktree and a payload, return a `StepResult`. Wrap the
   existing 1a path as `LoopExecutor` with no behaviour change.
-  *verify:* `python -m pytest tests/test_executor_protocol.py -q` — asserts the
+  *verify:* `scripts/py.sh -m pytest tests/test_executor_protocol.py -q` — asserts the
   1a end-to-end closed run is byte-identical through `LoopExecutor`.
   *deps:* none
 
-- [ ] **1b-2. `DelegateExecutor`**
+- [x] **1b-2. `DelegateExecutor`**
   Shell to `claude -p` in the worktree. **Parse `--output-format json`
   directly** — do not route through `llm_backends.claude_cli_interface`, whose
   `_parse_json_result` returns a bare string and drops the usage and
@@ -63,12 +63,12 @@ boundary, not two `Backend`s:
     §8 envelope applies to the subprocess exactly as to the harness
   - map a non-zero exit and a timeout onto the item state machine, not onto a
     crash
-  *verify:* `python -m pytest tests/test_delegate_executor.py -q` — asserts
+  *verify:* `scripts/py.sh -m pytest tests/test_delegate_executor.py -q` — asserts
   usage is populated from the JSON, that the env carries no API key or auth
   sock, and that a timeout parks the item rather than raising.
   *deps:* 1b-1
 
-- [ ] **1b-3. Delegate smoke — replaces 1a item 6**
+- [x] **1b-3. Delegate smoke — replaces 1a item 6**
   One real `claude -p` invocation that edits a file in a scratch worktree.
   Asserts the edit landed, exit 0, and usage parsed. **This discharges what 1a
   item 6 could not**: it needs no API key and costs nothing beyond the
@@ -77,108 +77,108 @@ boundary, not two `Backend`s:
   absent or unauthenticated; that is preconditions-unmet, not failure.
   *deps:* 1b-2
 
-- [ ] **1b-4. Post-item scope diff**
+- [x] **1b-4. Post-item scope diff**
   With Claude owning the loop, per-step tool bounds are gone and it can touch
   anything in the tree. After each item the harness diffs the worktree against
   the item's declared scope and emits `scope.exceeded` for anything outside it.
   **Advisory, not blocking** — per `[Hermes]`' phantom-reference precedent
   (§3), a weak signal is recorded, not enforced.
-  *verify:* `python -m pytest tests/test_scope_diff.py -q` — an item that
+  *verify:* `scripts/py.sh -m pytest tests/test_scope_diff.py -q` — an item that
   edits an out-of-scope file produces the event and still commits; an in-scope
   item produces none.
   *deps:* 1b-2
 
-- [ ] **1b-5. Executor selection**
+- [x] **1b-5. Executor selection**
   `--executor delegate|loop`, defaulting to `delegate` when no API key or
   OpenRouter route is configured and `loop` when one is. Recorded in `run` and
   in `run.started`, because a run's numbers are not comparable across
   executors.
-  *verify:* `python -m pytest tests/test_executor_select.py -q`
+  *verify:* `scripts/py.sh -m pytest tests/test_executor_select.py -q`
   *deps:* 1b-2
 
 ## Phase 1 — Findings from the controlled benchmark
 
-- [ ] **1b-6. Toolchain preflight** (§8)
+- [x] **1b-6. Toolchain preflight** (§8)
   Probe the interpreter and binaries each `verify` needs before the item runs;
   a missing one is **exit 2, blocked** — never a pass. Four of six benchmarked
   images had no Python and two then declared correctness from static reading.
   This repo demonstrated it: `python` is not on PATH here, only
   `.venv/bin/python`.
-  *verify:* `python -m pytest tests/test_toolchain.py -q` — a `verify` naming
+  *verify:* `scripts/py.sh -m pytest tests/test_toolchain.py -q` — a `verify` naming
   an absent binary parks the item at exit 2 and never ticks.
   *deps:* none
 
-- [ ] **1b-7. Normalise 1a's `verify` commands**
+- [x] **1b-7. Normalise 1a's `verify` commands**
   `core-plan.md` says `python -m pytest`; only `.venv/bin/python` exists. Every
   `verify` in both plans resolves its interpreter explicitly.
   *verify:* `scripts/verify_commands_runnable.sh` — every `verify` string in
   `core-plan.md` and `core-plan-1b.md` executes from a bare shell.
   *deps:* 1b-6
 
-- [ ] **1b-8. Retries resume, never restart** (§4)
+- [x] **1b-8. Retries resume, never restart** (§4)
   A retry re-enters with completed work intact; anything committed, written or
   verified stays. `[NullClaw]` restarted on transport failure and turned a
   correct edit into an empty patch.
-  *verify:* `python -m pytest tests/test_retry_resume.py -q` — an item that
+  *verify:* `scripts/py.sh -m pytest tests/test_retry_resume.py -q` — an item that
   fails after a committed edit retries without losing it.
   *deps:* 1b-1
 
-- [ ] **1b-9. Empty-extraction is an error** (§3)
+- [x] **1b-9. Empty-extraction is an error** (§3)
   Zero extractable actions from a non-empty response is an error, never a
   completed step. `[Aider]` exited clean with empty patches on the same model
   that resolves 10/20 elsewhere.
-  *verify:* `python -m pytest tests/test_empty_extraction.py -q`
+  *verify:* `scripts/py.sh -m pytest tests/test_empty_extraction.py -q`
   *deps:* 1b-1
 
-- [ ] **1b-10. `systemd-inhibit` around long runs** (§7)
+- [x] **1b-10. `systemd-inhibit` around long runs** (§7)
   A suspended host froze an overnight eval run — alive, not progressing.
-  *verify:* `python -m pytest tests/test_inhibit.py -q` — asserts the wrapper
+  *verify:* `scripts/py.sh -m pytest tests/test_inhibit.py -q` — asserts the wrapper
   is applied when available and its absence is warned, not fatal.
   *deps:* none
 
 ## Phase 2 — Deferred 1a hardening
 
-- [ ] **1b-11. Claim expiry and stale-claim reclaim** (§3)
+- [x] **1b-11. Claim expiry and stale-claim reclaim** (§3)
   Heartbeats on `running`, reclaim on restart, worktree reset to the last item
   commit before retry, dead attempt recorded as `failed`.
-  *verify:* `python -m pytest tests/test_claim_expiry.py -q`
+  *verify:* `scripts/py.sh -m pytest tests/test_claim_expiry.py -q`
   *deps:* none
 
-- [ ] **1b-12. Autonomy presets** (§1)
+- [x] **1b-12. Autonomy presets** (§1)
   `full` / `supervised` / `review-gated` / `dry` over the existing flags.
   `auto-push` off in every preset.
-  *verify:* `python -m pytest tests/test_presets.py -q` — asserts no preset
+  *verify:* `scripts/py.sh -m pytest tests/test_presets.py -q` — asserts no preset
   enables `auto-push` and that `dry` executes nothing.
   *deps:* none
 
-- [ ] **1b-13. DOC AUDIT** (§3)
+- [x] **1b-13. DOC AUDIT** (§3)
   Per item: COMMIT blocks unless the item id appears in `DEVLOG.md` — a `grep`.
   Every 5 items and at run end: one cheap call over the artifacts and the
   commits since the last audit. Reports *ran, found nothing* rather than
   staying silent.
-  *verify:* `python -m pytest tests/test_doc_audit.py -q`
+  *verify:* `scripts/py.sh -m pytest tests/test_doc_audit.py -q`
   *deps:* none
 
-- [ ] **1b-14. Response ladder rungs 2–4** (§4)
+- [x] **1b-14. Response ladder rungs 2–4** (§4)
   Context overflow → condense and retry once; auth failure → rotate, else
   block; repeated hard failure → fall back and **record it**. `LoopExecutor`
   only — the delegate handles its own transport.
-  *verify:* `python -m pytest tests/test_response_ladder.py -q`
+  *verify:* `scripts/py.sh -m pytest tests/test_response_ladder.py -q`
   *deps:* 1b-8
 
-- [ ] **1b-15. Price table from the transport, not hardcoded**
+- [x] **1b-15. Price table from the transport, not hardcoded**
   `live_backend.PRICES_PER_MTOK` covers three models and omits the current
   generation, so a run on one silently reports zero cost — the anti-pattern
   §12 called out in the eval rig's hardcoded `$3/$15`. Take usage from the
   response, cost from the backend, and record `cost_usd` as NULL when the
   backend does not report one rather than inventing it.
-  *verify:* `python -m pytest tests/test_pricing.py -q` — an unknown model
+  *verify:* `scripts/py.sh -m pytest tests/test_pricing.py -q` — an unknown model
   yields NULL cost and an event, never a silent zero.
   *deps:* none
 
 ## Phase 3 — It still works
 
-- [ ] **1b-16. End-to-end closed run on the delegate**
+- [x] **1b-16. End-to-end closed run on the delegate**
   1a item 19's scenario, `--executor delegate`, against a real `claude -p`.
   *verify:* `scripts/e2e_closed_delegate.sh` — exit 2 if `claude` is absent.
   *deps:* 1b-3, 1b-4, 1b-5, 1b-7

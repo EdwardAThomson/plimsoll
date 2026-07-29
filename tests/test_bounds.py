@@ -385,20 +385,23 @@ def test_rate_limit_retries_and_consumes_no_attempt(repo, db):
     assert retries[0]["data"]["condition"] == "rate limit / transient 5xx"
 
 
-def test_persistent_rate_limit_reraises_after_bounded_retries(repo, db):
+def test_persistent_rate_limit_abandons_cleanly_after_bounded_retries(repo, db):
     conn, path = db
     _mk_item(conn)
     backend = FlakyBackend(FauxBackend(script=_happy_script()), failures=None)
     naps: list[float] = []
 
-    with pytest.raises(TransientBackendError):
-        loop.run_item(conn, path, ITEM, backend, repo, now=NOW, sleep=naps.append)
+    state = loop.run_item(conn, path, ITEM, backend, repo, now=NOW, sleep=naps.append)
 
-    # Bounded: MAX_TRANSPORT_RETRIES backoffs, then the error surfaces. The
-    # one started attempt is left open for reclaim — never N phantom rows.
+    # Bounded: MAX_TRANSPORT_RETRIES backoffs, then the attempt is abandoned
+    # with the transport reason and the claim released (1b-8) — never a crash
+    # with the claim held, and never N phantom attempt rows.
+    assert state == "transport_exhausted"
     assert len(naps) == bounds.MAX_TRANSPORT_RETRIES
     assert naps == [min(2.0**n, 30.0) for n in range(bounds.MAX_TRANSPORT_RETRIES)]
     rows = conn.execute(
-        "SELECT ended_at FROM attempt WHERE item_id = ?", (ITEM,)
+        "SELECT outcome, error FROM attempt WHERE item_id = ?", (ITEM,)
     ).fetchall()
-    assert rows == [(None,)]
+    assert len(rows) == 1
+    assert rows[0][0] == "abandoned"
+    assert rows[0][1].startswith(loop.TRANSPORT_EXHAUSTED)

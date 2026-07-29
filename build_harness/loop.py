@@ -21,9 +21,12 @@ and never signed (SPEC.md §9, core-plan #13).
 Bounds (core-plan #14, SPEC.md §3 table + §5) are enforced here at their
 seams: ``run_step`` caps tool calls at 25 and requeries at 3 — on either
 limit it autosubmits (tells the model the budget is gone and returns its
-final text) — and wraps every ``send()`` in bounded backoff for
-``TransientBackendError``, so a rate limit is transport weather, never an
-item attempt (§4 ladder). ``run_item`` refuses to claim past the run's
+final text) — and wraps every ``send()`` in the §4 response ladder
+(``_send_on_ladder``, 1b-14): bounded backoff for ``TransientBackendError``
+(a rate limit is transport weather, never an item attempt), one
+condense-and-retry for ``ContextOverflow``, credential rotation for
+``AuthFailure`` (exhausted → the item parks ``blocked``), and a recorded
+model fallback on repeated hard failure. ``run_item`` refuses to claim past the run's
 ``ceil(1.5 × items)`` iteration budget and checks the item cost cap after
 every step, aborting the item immediately on a trip rather than winding
 down through the remaining, more expensive steps (§5). Garbage tool calls
@@ -53,13 +56,31 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from build_harness import bounds, queue, receipts, safety
+from build_harness import audit, bounds, queue, receipts, safety, scope, toolchain
 from build_harness.events import append_event
-from build_harness.turn import Backend, ToolCall, TransientBackendError, Turn, Usage
+from build_harness.turn import (
+    AuthFailure,
+    Backend,
+    ContextOverflow,
+    ToolCall,
+    TransientBackendError,
+    Turn,
+    Usage,
+)
+
+if TYPE_CHECKING:
+    from build_harness.executor import Executor
 
 STEPS = ("PREPARE", "EXECUTE", "COMMIT")
+
+# SPEC.md §4: past the bounded in-conversation backoff, transport exhaustion
+# abandons the attempt (release semantics — nothing failed) with this reason
+# prefix. The retry reads the prefix back to skip the worktree reset, so work
+# the model already wrote survives; SCHEMA.md pins the attempt outcomes, and
+# 'abandoned' + this prefix is how exhaustion rides them without a migration.
+TRANSPORT_EXHAUSTED = "transport exhausted"
 
 
 class LoopError(Exception):
@@ -80,6 +101,21 @@ class PathEscapesRoot(LoopError):
 
 class NotReady(LoopError):
     """``run_item`` was handed an item that is not ``ready``."""
+
+
+class EmptyExtraction(LoopError):
+    """Zero extractable actions, twice in one step (SPEC.md §3, 1b-9).
+
+    ``[Aider]`` met a model answering in the wrong modality, extracted
+    nothing, and exited clean with an empty patch. Here that is an error:
+    ``run_step`` requeries once naming the expected form, and a second empty
+    reply raises this — carrying the truncated raw response, so the recorded
+    failure logs what the model actually said, not just that it said nothing.
+    """
+
+    def __init__(self, raw: str) -> None:
+        super().__init__(f"empty extraction after requery: {raw}")
+        self.raw = raw
 
 
 @dataclass(frozen=True)
@@ -206,38 +242,176 @@ def _dispatch_tool(root: Path, allowed: frozenset[str], call: ToolCall) -> str:
 
 
 @dataclass(frozen=True)
+class LadderRecord:
+    """One §4 ladder action above rung 1, recorded per SCHEMA.md §3.
+
+    Field names are ``transport.retry``'s own — ``run_item`` emits one event
+    per record verbatim. Rung 1 stays a bare count (``transport_retries``):
+    its backoffs never change what the model sees, while every record here
+    marks a send whose history, credential or model was altered — the
+    "cheaper model silently finishing the run" class the SPEC insists is
+    recorded, not inferred.
+    """
+
+    condition: str
+    action: str
+    model_before: str
+    model_after: str
+
+
+@dataclass(frozen=True)
 class StepResult:
     text: str
     tool_calls: int  # calls charged to the cap — garbage counts too (#14)
-    requeries: int  # garbage calls fed back as errors, capped at max_requeries
+    requeries: int  # garbage calls and empty replies fed back as errors
     transport_retries: int  # backoffs survived — never item attempts (§4)
     usages: tuple[Usage, ...]
+    ladder: tuple[LadderRecord, ...] = ()  # rungs 2–4 taken (1b-14)
 
 
-def _send_with_backoff(
-    turn: Turn, *, max_retries: int, sleep: Callable[[float], None]
-) -> tuple[Any, int]:
-    """``turn.send()`` surviving ``TransientBackendError`` — §4's cheapest rung.
+# The user-role splice that stands in for a condensed span. A marker, not a
+# summary: the condenser that could summarize needs the very call that just
+# overflowed, so keep-recent is the only honest mechanical condense (§4).
+_CONDENSE_MARKER = (
+    "[context condensed after overflow: {dropped} earlier message(s) dropped;"
+    " the step payload above and the most recent messages are intact]"
+)
 
-    Returns ``(response, retries_taken)``. Past ``max_retries`` the error
-    re-raises: a persistently unreachable backend is the caller's problem,
-    but whatever it costs, it is never recorded as an item attempt.
+
+def _condense_messages(
+    messages: list[dict[str, Any]], *, keep_recent: int = bounds.CONDENSE_KEEP_RECENT
+) -> tuple[list[dict[str, Any]], int]:
+    """Keep-recent condense preserving §4's pinned set; returns (new, dropped).
+
+    ``messages[0]`` is the rendered step payload — the pinned set travels
+    inside it, so preserving that one message preserves the exemption. The
+    tail keeps the last ``keep_recent`` messages, extended backwards past any
+    leading ``tool`` results so no kept result orphans its dropped
+    ``tool_calls`` message. Dropping nothing returns the list unchanged with
+    ``dropped == 0`` — the caller must treat that as "condensing cannot help".
+    """
+    cut = len(messages) - keep_recent
+    while cut > 1 and messages[cut]["role"] == "tool":
+        cut -= 1
+    if cut <= 1:
+        return messages, 0
+    dropped = cut - 1
+    marker = {"role": "user", "content": _CONDENSE_MARKER.format(dropped=dropped)}
+    return [messages[0], marker, *messages[cut:]], dropped
+
+
+def _send_on_ladder(
+    turn: Turn,
+    *,
+    max_retries: int,
+    sleep: Callable[[float], None],
+    rotate: Callable[[], Backend | None] | None = None,
+    fallback: Callable[[], tuple[Backend, str] | None] | None = None,
+) -> tuple[Any, int, tuple[LadderRecord, ...]]:
+    """``turn.send()`` surviving SPEC.md §4's response ladder, cheapest rung first.
+
+    Returns ``(response, rung1_retries, ladder_records)``. Per rung:
+
+    - transient / rate limit → bounded backoff (unchanged 1a behaviour); past
+      ``max_retries`` the error re-raises — the caller's problem, but never
+      an item attempt.
+    - context overflow → condense the history once (pinned payload and recent
+      tail kept) and retry; a second overflow, or one that condensing cannot
+      shrink, propagates — deterministic failures must not loop.
+    - auth failure → ``rotate()`` for the next credential's backend and retry;
+      ``None`` (or no rotator) propagates for ``run_item`` to park the item.
+    - any other error is a hard failure: with no ``fallback`` it propagates
+      exactly as before this ladder existed; with one, the same model is
+      retried once — "repeated" — and the second failure swaps in the
+      fallback's (backend, model) and retries, recorded. A hard failure on
+      the fallback itself propagates: the ladder has no further rung.
+
+    Rungs 2–4 retry without sleeping: their conditions are deterministic, so
+    the retry is justified by the changed state (condensed history, new
+    credential, new model), never by waiting.
     """
     retries = 0
+    records: list[LadderRecord] = []
+    condensed = False
+    hard_failures = 0
+    fell_back = False
     while True:
         try:
-            return turn.send(), retries
+            return turn.send(), retries, tuple(records)
         except TransientBackendError:
             if retries >= max_retries:
                 raise
             sleep(min(2.0**retries, 30.0))
             retries += 1
+        except ContextOverflow:
+            if condensed:
+                raise
+            turn.messages, dropped = _condense_messages(turn.messages)
+            if dropped == 0:
+                raise
+            condensed = True
+            records.append(
+                LadderRecord(
+                    condition="context overflow",
+                    action=f"condensed history ({dropped} message(s) dropped),"
+                    " retrying once",
+                    model_before=turn.model,
+                    model_after=turn.model,
+                )
+            )
+        except AuthFailure:
+            replacement = rotate() if rotate is not None else None
+            if replacement is None:
+                raise
+            turn.backend = replacement
+            records.append(
+                LadderRecord(
+                    condition="auth failure",
+                    action="rotated credential, retrying",
+                    model_before=turn.model,
+                    model_after=turn.model,
+                )
+            )
+        except Exception as exc:
+            if fallback is None or fell_back:
+                raise
+            hard_failures += 1
+            if hard_failures < bounds.HARD_FAILURES_BEFORE_FALLBACK:
+                continue  # one same-model retry first — then it is "repeated"
+            swapped = fallback()
+            if swapped is None:
+                raise
+            backend, model = swapped
+            records.append(
+                LadderRecord(
+                    condition="repeated hard failure",
+                    action=f"failover: fell back after {exc!r}",
+                    model_before=turn.model,
+                    model_after=model,
+                )
+            )
+            turn.backend = backend
+            turn.model = model
+            fell_back = True
 
 
 def _refuse_calls(turn: Turn, calls: tuple[ToolCall, ...], message: str) -> None:
     """Give undispatched calls an error result so the history stays well-formed."""
     for call in calls:
         turn.add_tool_result(call.id, message)
+
+
+def _extracts_nothing(response: Any) -> bool:
+    """SPEC.md §3 (1b-9): a reply the loop can do nothing with.
+
+    Two faces of the same failure: a ``tool_calls`` finish carrying no calls
+    would re-send with nothing appended — a silent burn loop — and a blank
+    terminal reply would present as a completed step, which is Aider's empty
+    patch wearing this loop's modality.
+    """
+    if response.finish_reason == "tool_calls":
+        return not response.tool_calls
+    return not (response.text or "").strip() and not response.tool_calls
 
 
 def run_step(
@@ -250,6 +424,8 @@ def run_step(
     max_requeries: int = bounds.MAX_REQUERIES_PER_STEP,
     max_transport_retries: int = bounds.MAX_TRANSPORT_RETRIES,
     sleep: Callable[[float], None] = time.sleep,
+    rotate: Callable[[], Backend | None] | None = None,
+    fallback: Callable[[], tuple[Backend, str] | None] | None = None,
 ) -> StepResult:
     """One fresh session: payload in, final text out, bounds enforced (#14).
 
@@ -262,19 +438,34 @@ def run_step(
     final note without tools, and that reply's text is returned regardless of
     its finish_reason. A step ends with an answer, never a crash, because
     "the model produced garbage" must not present as "the task failed".
+
+    One exception to that rule (SPEC.md §3, 1b-9): a reply with zero
+    extractable actions — a ``tool_calls`` finish with no calls, or a blank
+    terminal reply — is requeried once naming the expected form (a one-shot
+    flag gates this, though the requery still counts toward ``requeries``);
+    a second empty raises ``EmptyExtraction`` carrying the truncated raw
+    response, for the caller to record. Silence must never present as a
+    completed step. Autosubmit's final reply is exempt: it is terminal by
+    design — a budget-exhausted last word, not an extraction.
     """
     tools = STEP_TOOLS[payload.step]
     allowed = frozenset(tool["name"] for tool in tools)
     turn = Turn(backend=backend, model=model, tools=list(tools) or None)
     turn.add_user(payload.render())
     tool_calls = requeries = transport_retries = 0
+    ladder: list[LadderRecord] = []
 
     def send() -> Any:
         nonlocal transport_retries
-        response, retries = _send_with_backoff(
-            turn, max_retries=max_transport_retries, sleep=sleep
+        response, retries, records = _send_on_ladder(
+            turn,
+            max_retries=max_transport_retries,
+            sleep=sleep,
+            rotate=rotate,
+            fallback=fallback,
         )
         transport_retries += retries
+        ladder.extend(records)
         return response
 
     def finish(response: Any) -> StepResult:
@@ -284,6 +475,7 @@ def run_step(
             requeries=requeries,
             transport_retries=transport_retries,
             usages=tuple(turn.usages),
+            ladder=tuple(ladder),
         )
 
     def autosubmit(reason: str) -> StepResult:
@@ -294,7 +486,20 @@ def run_step(
         return finish(send())
 
     response = send()
+    empty_requeried = False
     while True:
+        if _extracts_nothing(response):
+            if empty_requeried:
+                raise EmptyExtraction(repr(response)[:500])
+            empty_requeried = True
+            requeries += 1
+            turn.add_user(
+                "error: your reply contained no extractable action — no tool"
+                " calls and no text. Reply either with well-formed tool calls"
+                " or with a non-empty plain-text note for the next step."
+            )
+            response = send()
+            continue
         if response.finish_reason != "tool_calls":
             return finish(response)
         calls = response.tool_calls
@@ -362,6 +567,10 @@ def reset_worktree(root: Path) -> None:
     a half-finished item's tree is not a state the loop reasoned about" — that
     covers every retry, reclaimed or plainly failed: a failed attempt's debris
     could even make the retry's verify pass spuriously.
+
+    The one exception (§4, 1b-8): a transport-exhausted abandon. There the
+    tree IS a state the loop reasoned about — the model's own written work,
+    interrupted by weather — and ``run_item`` skips this reset to resume it.
     """
     root = Path(root)
     _git(root, "reset", "--hard")
@@ -533,6 +742,21 @@ def run_verify(
 # --- the per-item loop ------------------------------------------------------
 
 
+def _attempt_cost(usages: list[Usage]) -> float | None:
+    """Attempt-level ``cost_usd``: sum of the metered usages, or ``None``.
+
+    ``None`` when *no* usage carries a cost — the CLI/subscription path,
+    where the attempt row stays NULL per SCHEMA.md. When priced and unpriced
+    usages mix (a rung-4 fallback crossing models), the sum of the known
+    costs is a floor on real spend, and a floor must still reach the cost
+    cap — so partial knowledge sums rather than degrading to NULL (1b-15).
+    """
+    metered = [u.cost_usd for u in usages if u.cost_usd is not None]
+    if not metered:
+        return None
+    return sum(metered)
+
+
 def _tick(
     conn: sqlite3.Connection,
     path: str | Path,
@@ -540,7 +764,7 @@ def _tick(
     attempt_id: str,
     *,
     now: int,
-    cost_usd: float,
+    cost_usd: float | None,
     input_tokens: int,
     output_tokens: int,
     transport_retries: int = 0,
@@ -609,8 +833,14 @@ def run_item(
     claim_id: str | None = None,
     control: Callable[[], str | None] | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    executor: Executor | None = None,
+    clock: Callable[[], int] | None = None,
 ) -> str:
     """Drive one ready item through the three steps; return its final state.
+
+    ``executor`` is the SPEC.md §16 seam: every step runs through it. When
+    ``None`` (every 1a caller), a ``LoopExecutor`` over ``backend``/``model``/
+    ``sleep`` is built here, which is exactly the pre-seam behaviour.
 
     ``control``, when given, is polled before each step and before the verify
     (SPEC.md §7): a ``'pause'`` answer abandons the in-flight work — the open
@@ -621,7 +851,8 @@ def run_item(
     item; the run driver acts on it at the item boundary.
 
     claim → attempt → (worktree reset when any prior attempt ended — a retry
-    starts from the last commit) → PREPARE → EXECUTE → verifying → verify
+    starts from the last commit, EXCEPT after a transport-exhausted abandon,
+    which resumes the written tree per §4) → PREPARE → EXECUTE → verifying → verify
     (receipts written) → gate → tick + mechanical commit; or exit 2 →
     ``record_precondition_unmet``; gate anomaly → ``record_halt``; anything
     else non-zero (or a stale receipt) → ``record_failure``.
@@ -632,9 +863,32 @@ def run_item(
     every step, aborting the item immediately on a trip (SPEC.md §5: the cap
     "aborts cheaply", never winding down through the remaining steps). Each
     transport backoff a step survived is emitted as a ``transport.retry``
-    event; the attempt count is untouched by them (§4).
+    event; the attempt count is untouched by them (§4). Past a step's bounded
+    backoff, ``TransientBackendError`` does not escape either: the attempt is
+    abandoned with the ``transport exhausted`` reason, the claim released, and
+    ``'transport_exhausted'`` returned — never a crash with the claim held,
+    and never an item attempt consumed by weather.
+
+    A step that stays empty past its in-step requery (SPEC.md §3, 1b-9)
+    surfaces as ``EmptyExtraction`` and is recorded as an ordinary failure —
+    ``empty extraction: <raw response>`` in the attempt's error field — riding
+    the same breaker as a failed verify: retry from the last commit, then
+    ``blocked`` with the mismatch on record.
+
+    ``clock`` (SPEC.md §3, 1b-11) is read once after each step that ran in
+    the ``running`` state to refresh the claim's heartbeat — step-boundary
+    granularity is the finest the executor seam allows, since a delegate
+    step owns its own interior (§16). ``None`` beats with the frozen
+    ``now``: correct for closed replays, where nothing is concurrent enough
+    to reclaim.
     """
     root = Path(root)
+    if executor is None:
+        # Imported here, not at module top: executor.py wraps this module's
+        # run_step, so a top-level import would be circular.
+        from build_harness.executor import LoopExecutor
+
+        executor = LoopExecutor(backend=backend, model=model, sleep=sleep)
     row = conn.execute(
         "SELECT run_id, statement, state FROM item WHERE id = ?", (item_id,)
     ).fetchone()
@@ -648,27 +902,100 @@ def run_item(
     cost_cap = bounds.item_cost_cap(conn, run_id)
 
     prior = conn.execute(
-        "SELECT outcome FROM attempt WHERE item_id = ? AND ended_at IS NOT NULL"
+        "SELECT outcome, error FROM attempt WHERE item_id = ? AND ended_at IS NOT NULL"
         " ORDER BY seq DESC LIMIT 1",
         (item_id,),
     ).fetchone()
 
-    queue.claim(conn, path, item_id, claim_id=claim_id or f"loop-{item_id}", now=now)
+    cid = claim_id or f"loop-{item_id}"
+    beat_now = clock if clock is not None else (lambda: now)
+    queue.claim(conn, path, item_id, claim_id=cid, now=now)
     attempt = queue.start_attempt(conn, path, item_id, started_at=now, model=model)
     if prior is not None:
-        # Any ended attempt makes this a retry — reset, reclaimed or failed.
-        reset_worktree(root)
+        # Any ended attempt makes this a retry — reset, reclaimed or failed —
+        # EXCEPT a transport-exhausted abandon: §4, a retry resumes, never
+        # restarts. The model's written work is the state being resumed;
+        # wiping it is NullClaw's bug. Pause and every other abandon still
+        # reset — their debris could make the retry's verify pass spuriously.
+        outcome, error = prior
+        if not (outcome == "abandoned" and (error or "").startswith(TRANSPORT_EXHAUSTED)):
+            reset_worktree(root)
+
+    # Toolchain preflight (SPEC.md §8, 1b-6): a verify naming an absent binary
+    # can never pass, so park it exit-2-style now and spend zero executor
+    # steps. After the claim because park mechanics need an open attempt;
+    # before PREPARE because that is the point.
+    verify_commands = [
+        c
+        for (c,) in conn.execute(
+            "SELECT command FROM verify_cmd WHERE item_id = ? ORDER BY rowid",
+            (item_id,),
+        )
+    ]
+    absent = toolchain.missing_binaries(verify_commands, root)
+    if absent:
+        queue.start_verifying(
+            conn,
+            path,
+            item_id,
+            reason=f"toolchain preflight: missing {', '.join(absent)}",
+        )
+        return queue.record_precondition_unmet(
+            conn,
+            path,
+            item_id,
+            attempt,
+            now=now,
+            command=toolchain.discharge_command(absent),
+        )
 
     spent = 0.0
     transport = 0
     results: list[StepResult] = []
 
-    def step_done(result: StepResult) -> None:
-        """Fold one step into the item's running spend and transport record."""
+    def step_done(result: StepResult, *, beat: bool = True) -> None:
+        """Fold one step into the item's running spend and transport record.
+
+        ``beat`` refreshes the claim's heartbeat (1b-11): a surviving step is
+        this worker's proof of life, so ``reclaim_stale`` on a restarted
+        driver never steals a claim that is still being worked. COMMIT sets
+        it False — that step runs in ``verifying``, which the reclaim scan
+        never touches and ``queue.heartbeat`` rejects.
+        """
         nonlocal spent, transport
+        if beat:
+            queue.heartbeat(conn, item_id, claim_id=cid, now=beat_now())
         results.append(result)
-        spent += sum(u.cost_usd for u in result.usages)
+        # None is unmetered: it cannot count toward a dollar cap (consistent
+        # with bounds.py's IS NOT NULL sums), so the cap sees the metered
+        # floor of real spend, never an invented figure.
+        spent += sum(u.cost_usd for u in result.usages if u.cost_usd is not None)
         transport += result.transport_retries
+        # 1b-15: a metering backend that missed its price table announces the
+        # gap in the event stream — once per distinct model per step — so an
+        # unmetered attempt on a metered backend is visible, never a silent
+        # zero. The purely unmetered path (CLI/delegate) emits nothing.
+        unpriced: dict[str, tuple[int, int]] = {}
+        for u in result.usages:
+            if u.unpriced_model:
+                prompt, completion = unpriced.get(u.model, (0, 0))
+                unpriced[u.model] = (
+                    prompt + u.prompt_tokens,
+                    completion + u.completion_tokens,
+                )
+        for unpriced_model, (prompt, completion) in unpriced.items():
+            append_event(
+                conn,
+                path,
+                run_id,
+                "pricing.unknown_model",
+                item_id=item_id,
+                data={
+                    "model": unpriced_model,
+                    "prompt_tokens": prompt,
+                    "completion_tokens": completion,
+                },
+            )
         for _ in range(result.transport_retries):
             append_event(
                 conn,
@@ -681,6 +1008,23 @@ def run_item(
                     "action": "backed off and retried",
                     "model_before": model,
                     "model_after": model,
+                },
+            )
+        # Rungs 2–4 (1b-14): one event per ladder action, the record's own
+        # fields — a fallback that changed the model is visible in the stream,
+        # never inferred from confusing output (§4).
+        for record in result.ladder:
+            append_event(
+                conn,
+                path,
+                run_id,
+                "transport.retry",
+                item_id=item_id,
+                data={
+                    "condition": record.condition,
+                    "action": record.action,
+                    "model_before": record.model_before,
+                    "model_after": record.model_after,
                 },
             )
 
@@ -713,35 +1057,95 @@ def run_item(
             item_id,
             now=now,
             reason="pause requested",
-            cost_usd=sum(u.cost_usd for u in usages),
+            cost_usd=_attempt_cost(usages),
             input_tokens=sum(u.prompt_tokens for u in usages),
             output_tokens=sum(u.completion_tokens for u in usages),
             transport_retries=transport,
         )
         return "paused"
 
+    def release_exhausted(exc: TransientBackendError) -> str:
+        """§4 past the ladder's cheapest rung: the step's bounded backoff is
+        spent and the backend is still down. Nothing failed — abandon the
+        attempt with the completed steps' usage, release the claim, and leave
+        the worktree exactly as the model left it: the transport reason prefix
+        tells the retry to skip the reset and resume from the written state."""
+        usages = [u for r in results for u in r.usages]
+        queue.release(
+            conn,
+            path,
+            item_id,
+            now=now,
+            reason=f"{TRANSPORT_EXHAUSTED}: {exc}",
+            cost_usd=_attempt_cost(usages),
+            input_tokens=sum(u.prompt_tokens for u in usages),
+            output_tokens=sum(u.completion_tokens for u in usages),
+            transport_retries=transport,
+        )
+        return "transport_exhausted"
+
+    def record_empty(exc: EmptyExtraction, *, from_running: bool) -> str:
+        """SPEC.md §3 (1b-9): the step's second modality miss in a row. The
+        requery already happened inside the step; recording rides the §3
+        breaker — retry from the last commit, then ``blocked`` — with the raw
+        response logged in the attempt's error field."""
+        if from_running:
+            queue.start_verifying(conn, path, item_id, reason="empty extraction")
+        return queue.record_failure(
+            conn,
+            path,
+            item_id,
+            attempt,
+            now=now,
+            error=f"empty extraction: {exc.raw}",
+            transport_retries=transport,
+        )
+
+    def park_auth(exc: AuthFailure, *, from_running: bool) -> str:
+        """§4 rung 3, rotations exhausted: the credential is rejected and no
+        replacement exists. "If none left, ``blocked`` with the reason" — a
+        sticky park waiting on a credential, not a failure the counter sees:
+        a retry re-presents the same rejected key."""
+        if from_running:
+            queue.start_verifying(conn, path, item_id, reason="auth failure")
+        return queue.record_auth_blocked(
+            conn,
+            path,
+            item_id,
+            attempt,
+            now=now,
+            reason=str(exc),
+            transport_retries=transport,
+        )
+
     if pause_requested():
         return pause_item()
     pinned = _pinned(conn, run_id, item_id)
-    prepare = run_step(
-        assemble_payload("PREPARE", pinned, carry=_orientation(root)),
-        backend,
-        root,
-        model=model,
-        sleep=sleep,
-    )
+    try:
+        prepare = executor.run_step(
+            item_id, root, assemble_payload("PREPARE", pinned, carry=_orientation(root))
+        )
+    except TransientBackendError as exc:
+        return release_exhausted(exc)
+    except AuthFailure as exc:
+        return park_auth(exc, from_running=True)
+    except EmptyExtraction as exc:
+        return record_empty(exc, from_running=True)
     step_done(prepare)
     if spent > cost_cap:
         return abort_over_cap(from_running=True)
     if pause_requested():
         return pause_item()
-    execute = run_step(
-        assemble_payload("EXECUTE", pinned, carry=prepare.text),
-        backend,
-        root,
-        model=model,
-        sleep=sleep,
-    )
+    try:
+        execute = executor.run_step(
+            item_id, root, assemble_payload("EXECUTE", pinned, carry=prepare.text)
+        )
+    except TransientBackendError as exc:
+        return release_exhausted(exc)
+    except AuthFailure as exc:
+        return park_auth(exc, from_running=True)
+    except EmptyExtraction as exc:
+        return record_empty(exc, from_running=True)
     step_done(execute)
     if spent > cost_cap:
         return abort_over_cap(from_running=True)
@@ -805,6 +1209,16 @@ def run_item(
         )
 
     files, insertions, deletions = stage_all(root)
+    # The item's whole footprint (1b-4): the worktree was reset to the last
+    # commit at attempt start (or resumed from a transport-abandoned attempt's
+    # tree — still this item's own writing), so the staged name-list at this
+    # moment is exactly what this item touched. Captured here — COMMIT has no
+    # tools and cannot change the tree. -z: raw NUL-separated names, so
+    # core.quotepath never octal-escapes a non-ASCII path into a spurious
+    # mismatch.
+    staged_paths = tuple(
+        p for p in _git(root, "diff", "--cached", "--name-only", "-z").split("\0") if p
+    )
     commit_payload = assemble_payload(
         "COMMIT",
         _pinned(conn, run_id, item_id),
@@ -814,12 +1228,43 @@ def run_item(
             f"staged diff: {files} file(s), +{insertions} -{deletions}"
         ),
     )
-    commit_step = run_step(commit_payload, backend, root, model=model, sleep=sleep)
-    step_done(commit_step)
+    try:
+        commit_step = executor.run_step(item_id, root, commit_payload)
+    except TransientBackendError as exc:
+        # Still in 'verifying' — release accepts that too (the COMMIT step
+        # runs there), and the passed verify's receipt survives the abandon.
+        return release_exhausted(exc)
+    except AuthFailure as exc:
+        # Also still in 'verifying' — the park's recorder requires it, and
+        # the tick was never granted, so this is a park, not a retraction.
+        return park_auth(exc, from_running=False)
+    except EmptyExtraction as exc:
+        # Also still in 'verifying': the tick was never granted, so a mute
+        # COMMIT step is an ordinary recorded failure, not a retraction.
+        return record_empty(exc, from_running=False)
+    step_done(commit_step, beat=False)
     if spent > cost_cap:
         # Still in 'verifying' — the tick was never granted, so the abort is
         # an ordinary recorded failure, not a retraction.
         return abort_over_cap(from_running=False)
+
+    # DOC AUDIT, per-item half (SPEC.md §3, 1b-13): the loop writes the dated
+    # DEVLOG entry itself — after the staged footprint was captured, so the
+    # log never enters a scope diff — and COMMIT will not complete unless the
+    # item id appears in it. The grep is a structural obligation; a miss is
+    # an ordinary recorded failure riding the §3 breaker, still in
+    # 'verifying' with the tick never granted.
+    audit.append_devlog(root, item_id, statement, commit_step.text, now=now)
+    if not audit.devlog_mentions(root, item_id):
+        return queue.record_failure(
+            conn,
+            path,
+            item_id,
+            attempt,
+            now=now,
+            error=f"doc audit: item id missing from {audit.DEVLOG}",
+            transport_retries=transport,
+        )
 
     usages = [u for r in results for u in r.usages]
     _tick(
@@ -828,7 +1273,7 @@ def run_item(
         item_id,
         attempt,
         now=now,
-        cost_usd=sum(u.cost_usd for u in usages),
+        cost_usd=_attempt_cost(usages),
         input_tokens=sum(u.prompt_tokens for u in usages),
         output_tokens=sum(u.completion_tokens for u in usages),
         transport_retries=transport,
@@ -848,4 +1293,23 @@ def run_item(
             "deletions": info.deletions,
         },
     )
+    # Post-item scope diff (1b-4): advisory by construction — emitted after
+    # commit.made, so the commit already stands whatever falls outside. An
+    # unscoped item (no patterns declared) emits nothing.
+    patterns = scope.item_patterns(conn, item_id)
+    if patterns:
+        outside = scope.out_of_scope(staged_paths, patterns)
+        if outside:
+            append_event(
+                conn,
+                path,
+                run_id,
+                "scope.exceeded",
+                item_id=item_id,
+                data={
+                    "item_id": item_id,
+                    "patterns": list(patterns),
+                    "files": list(outside),
+                },
+            )
     return "done"

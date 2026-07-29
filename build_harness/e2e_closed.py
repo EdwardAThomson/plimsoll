@@ -21,7 +21,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from build_harness.db import open_db
 from build_harness.events import events_path
@@ -113,6 +115,9 @@ def _script() -> list:
         tool_call_response([("emit_checklist", _checklist_call())]),
         *_item_script(1),
         *_item_script(2),
+        # Run-end DOC AUDIT (1b-13): one cheap call over the two commits;
+        # the record kept up, so it reports "ran, found nothing".
+        tool_call_response([("emit_audit", {"findings": []})]),
     ]
 
 
@@ -130,12 +135,16 @@ def _assert_stamped(project: Path, name: str) -> None:
     _check(stamp["run_id"] == RUN_ID, f"{name} stamp cites the wrong run")
 
 
-def _run(project: Path) -> None:
+def _run(project: Path, make_executor: Callable[[FauxBackend], Any] | None = None) -> None:
+    """Drive the scenario; ``make_executor`` lets a caller route the loop
+    through an explicit ``Executor`` (SPEC.md §16) — ``None`` is the default
+    path, and ``test_executor_protocol.py`` asserts the two are identical."""
     _git(project, "init", "-q")
     # No initial commit: commit_item creates the root commit, so the run's
     # two item commits are the only commits in the repository.
 
     backend = FauxBackend(script=_script())
+    executor = None if make_executor is None else make_executor(backend)
     conn = open_db(project)
     try:
         with conn:
@@ -171,7 +180,8 @@ def _run(project: Path) -> None:
         _check(all(frozen == 1 for _, _, frozen in items), "checklist rows are not frozen")
 
         status = run_loop(
-            conn, events_path(project), RUN_ID, backend, project, now=NOW
+            conn, events_path(project), RUN_ID, backend, project, now=NOW,
+            executor=executor,
         )
         _check(status == "goal_verified", f"run loop ended {status!r}, not goal_verified")
 

@@ -33,7 +33,13 @@ import sqlite3
 
 MAX_TOOL_CALLS_PER_STEP = 25  # [NullClaw]'s per-turn loop bound
 MAX_REQUERIES_PER_STEP = 3  # [SWE-agent]: 3 requeries, then autosubmit
-MAX_TRANSPORT_RETRIES = 5  # §4 ladder: back off and retry, never an attempt
+MAX_TRANSPORT_RETRIES = 5  # §4 ladder rung 1: back off and retry, never an attempt
+# §4 ladder rungs 2 and 4 (1b-14). Overflow gets exactly one condense-and-retry
+# per send — a second overflow of an already-condensed history is deterministic
+# and propagates. Fallback fires on the SECOND hard failure of one model within
+# a send: "repeated", read at its cheapest — one same-model retry first.
+CONDENSE_KEEP_RECENT = 8  # tail messages kept alongside the pinned payload
+HARD_FAILURES_BEFORE_FALLBACK = 2
 
 ITEM_COST_CAP_MULTIPLE = 3.0  # §5: max_item_cost trips at 3× the running median
 COST_CAP_MIN_SAMPLES = 5  # §5: neither relative cap arms until 5 samples exist

@@ -377,11 +377,13 @@ def test_events_emitted_for_verify_and_commit(repo, db):
     assert "verify.ran" in types and "commit.made" in types
     commit = next(e for e in events if e["type"] == "commit.made")
     sha = _git(repo, "rev-parse", "HEAD").strip()
+    # Two files: the item's own write plus the DEVLOG entry (1b-13) — the
+    # dated header, a blank line, the COMMIT summary, and a trailing blank.
     assert commit["data"] == {
         "sha": sha,
         "item_id": ITEM,
-        "files": 1,
-        "insertions": 1,
+        "files": 2,
+        "insertions": 5,
         "deletions": 0,
     }
 

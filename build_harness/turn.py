@@ -32,6 +32,25 @@ class RateLimited(TransientBackendError):
     """The 429 flavor, kept distinct so ``progress`` can name it (§4)."""
 
 
+class ContextOverflow(Exception):
+    """The prompt exceeds the model's window — §4 ladder rung 2.
+
+    Deliberately NOT a ``TransientBackendError``: waiting cannot heal a
+    deterministic overflow, so rung 1's backoff would burn its whole retry
+    budget re-sending the same too-large prompt. The ladder's answer is to
+    condense the history (preserving §4's pinned set) and retry exactly once.
+    """
+
+
+class AuthFailure(Exception):
+    """The credential was rejected — §4 ladder rung 3.
+
+    Also not transient: a 401/403 does not clear by waiting. The ladder's
+    answer is to rotate to another credential; with none left, the item is
+    parked ``blocked`` with the reason (SPEC.md §4), never silently retried.
+    """
+
+
 @dataclass(frozen=True)
 class ToolCall:
     id: str
@@ -43,8 +62,15 @@ class ToolCall:
 class Usage:
     prompt_tokens: int
     completion_tokens: int
-    cost_usd: float
+    # None means the backend did not report a cost — an unmetered CLI path, or
+    # a metering backend whose price table misses this model. Never invent a
+    # number here: NULL is honest, 0.0 is a lie (SPEC.md §12, core-plan 1b-15).
+    cost_usd: float | None
     model: str
+    # Set only by a *metering* backend whose price lookup missed — the signal
+    # that distinguishes "this backend never meters" (cost_usd None, normal)
+    # from "this backend meters but does not know this model" (None + event).
+    unpriced_model: bool = False
 
 
 @dataclass(frozen=True)
@@ -78,6 +104,9 @@ def _normalize(raw: Any) -> Response:
             completion_tokens=usage.completion_tokens,
             cost_usd=usage.cost_usd,
             model=usage.model,
+            # Backends predating the marker (any Usage-shaped reply) default
+            # to False: absence of the field means "not a metering miss".
+            unpriced_model=getattr(usage, "unpriced_model", False),
         ),
     )
 

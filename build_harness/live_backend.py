@@ -15,7 +15,9 @@ converted to Anthropic content blocks: assistant `tool_calls` become
 `finish_reason` maps to the seam's two values ("tool_calls" | "stop"); every
 non-tool stop reason, including max_tokens, collapses to "stop" per the seam
 contract. `cost_usd` is computed from a per-MTok price table because the API
-reports tokens, not dollars.
+reports tokens, not dollars — and a model absent from that table yields
+``cost_usd=None`` with the ``unpriced_model`` marker set, never a silent zero
+(core-plan 1b-15; the §12 hardcoded-price anti-pattern).
 
 Imports of `llm_backends`/`anthropic` are lazy so this module (and the test
 suite) imports cleanly on a machine without the SDK or an API key.
@@ -25,16 +27,58 @@ from __future__ import annotations
 
 from typing import Any
 
-from build_harness.turn import Response, ToolCall, Usage
+from build_harness.turn import (
+    AuthFailure,
+    ContextOverflow,
+    RateLimited,
+    Response,
+    ToolCall,
+    TransientBackendError,
+    Usage,
+)
 
 # USD per million tokens (input, output). Anthropic first-party rates.
 PRICES_PER_MTOK: dict[str, tuple[float, float]] = {
     "claude-haiku-4-5": (1.00, 5.00),
     "claude-sonnet-4-6": (3.00, 15.00),
+    "claude-sonnet-5": (3.00, 15.00),
     "claude-opus-4-6": (5.00, 25.00),
+    "claude-opus-4-7": (5.00, 25.00),
+    "claude-opus-4-8": (5.00, 25.00),
+    "claude-opus-5": (5.00, 25.00),
+    "claude-fable-5": (10.00, 50.00),
 }
 
-DEFAULT_MODEL = "claude-haiku-4-5"
+# A build loop is intelligence-sensitive; the cheap model was a smoke-test
+# default that leaked into the real path. An unpriced model still yields a
+# NULL cost and a pricing.unknown_model event (1b-15) rather than a silent
+# zero, so this table is a convenience, not a source of truth.
+DEFAULT_MODEL = "claude-opus-5"
+
+
+def _map_error(exc: Exception) -> Exception | None:
+    """Classify a provider error into the seam's §4 ladder types, or ``None``.
+
+    Classification only, never retry — llm-backends' client carries its own
+    retry hardening, and an adapter that retried on top of it would multiply
+    both budgets. Without this mapping the ladder can never fire on the live
+    path: the "control that silently does not exist" anti-pattern (§14).
+
+    Anthropic errors carry ``status_code``; an overflow is a 413, or a 400
+    whose message names the prompt/context as too long. Anything unrecognized
+    returns ``None`` and propagates untouched — rung 4's hard-failure class.
+    """
+    status = getattr(exc, "status_code", None)
+    if status in (401, 403):
+        return AuthFailure(str(exc))
+    if status == 429:
+        return RateLimited(str(exc))
+    message = str(exc).lower()
+    if status == 413 or "prompt is too long" in message or "context window" in message:
+        return ContextOverflow(str(exc))
+    if isinstance(status, int) and status >= 500:
+        return TransientBackendError(str(exc))
+    return None
 
 
 def _to_anthropic_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -74,8 +118,17 @@ def _to_anthropic_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any
     return out
 
 
-def _cost_usd(model: str, prompt_tokens: int, completion_tokens: int) -> float:
-    in_price, out_price = PRICES_PER_MTOK.get(model, (0.0, 0.0))
+def _cost_usd(model: str, prompt_tokens: int, completion_tokens: int) -> float | None:
+    """Per-MTok cost, or ``None`` for a model the table does not know.
+
+    The table covering three models and defaulting the rest to $0 was the
+    silent-zero anti-pattern 1b-15 exists to remove: a run on an unlisted
+    model must surface as unmetered (NULL + event), never as free.
+    """
+    prices = PRICES_PER_MTOK.get(model)
+    if prices is None:
+        return None
+    in_price, out_price = prices
     return prompt_tokens * in_price / 1_000_000 + completion_tokens * out_price / 1_000_000
 
 
@@ -89,11 +142,15 @@ def _response_from(raw: Any, model: str) -> Response:
         elif block.type == "tool_use":
             tool_calls.append(ToolCall(id=block.id, name=block.name, arguments=dict(block.input)))
     finish_reason = "tool_calls" if raw.stop_reason == "tool_use" else "stop"
+    cost = _cost_usd(model, raw.usage.input_tokens, raw.usage.output_tokens)
     usage = Usage(
         prompt_tokens=raw.usage.input_tokens,
         completion_tokens=raw.usage.output_tokens,
-        cost_usd=_cost_usd(model, raw.usage.input_tokens, raw.usage.output_tokens),
+        cost_usd=cost,
         model=model,
+        # This backend meters, so a missed lookup is a price-table gap the
+        # loop must announce (pricing.unknown_model), not ordinary unmetered.
+        unpriced_model=cost is None,
     )
     return Response(
         text="".join(text_parts),
@@ -132,5 +189,11 @@ class LiveBackend:
         }
         if tools:
             kwargs["tools"] = tools
-        raw = self._get_client().messages.create(**kwargs)
+        try:
+            raw = self._get_client().messages.create(**kwargs)
+        except Exception as exc:
+            mapped = _map_error(exc)
+            if mapped is not None:
+                raise mapped from exc
+            raise
         return _response_from(raw, self.model)

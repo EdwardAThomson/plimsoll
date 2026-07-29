@@ -66,11 +66,13 @@ def main() -> int:
         return 1
 
     call = response.tool_calls[0]
+    # None means the model missed the price table (1b-15) — say so, never $0.
+    cost = "unmetered" if response.usage.cost_usd is None else f"{response.usage.cost_usd:.6f}"
     print(
         f"smoke_live: PASS - {call.name}({call.arguments}) via {response.usage.model}; "
         f"usage prompt={response.usage.prompt_tokens} "
         f"completion={response.usage.completion_tokens} "
-        f"cost_usd={response.usage.cost_usd:.6f}"
+        f"cost_usd={cost}"
     )
     return 0
 

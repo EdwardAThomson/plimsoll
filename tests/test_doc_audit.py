@@ -1,0 +1,337 @@
+"""DOC AUDIT (core-plan-1b 1b-13, SPEC.md §3).
+
+The item text's three clauses, each covered here:
+
+- **Per item: COMMIT blocks unless the item id appears in DEVLOG.md — a
+  grep.** The loop appends the dated entry itself and the gate checks it;
+  with the append disabled the item records an ordinary failure and no
+  commit is made.
+- **Every 5 items and at run end: one cheap call** over the artifacts and
+  the commits since the last audit — the window is event-derived, so it
+  never re-reads audited history.
+- **Reports "ran, found nothing" rather than staying silent.** ``audit.ran``
+  with ``findings_count: 0`` is a required line (SCHEMA.md §3 rule 2);
+  findings, when they exist, append to BLOCKED.md.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import subprocess
+
+import pytest
+
+from build_harness import audit, lifecycle, loop
+from build_harness.db import open_db
+from build_harness.events import append_event, events_path, read_events
+from build_harness.faux_backend import FauxBackend, text_response, tool_call_response
+
+RUN_ID = "r_1234567890ab"
+NOW = 1_753_747_200  # 2025-07-29T00:00:00Z
+DATE = "2025-07-29"
+
+
+def _git(root, *args):
+    return subprocess.run(
+        ["git", "-C", str(root), *args], capture_output=True, text=True, check=True
+    ).stdout
+
+
+@pytest.fixture
+def repo(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    _git(root, "init", "-q")
+    _git(root, "config", "user.name", "doc-audit-test")
+    _git(root, "config", "user.email", "doc-audit-test@example.invalid")
+    _git(root, "config", "commit.gpgsign", "false")
+    (root / "README.md").write_text("hello repo\n", encoding="utf-8")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "initial")
+    return root
+
+
+@pytest.fixture
+def state(tmp_path):
+    """State dir beside the repo, so git add -A never sweeps harness state."""
+    return tmp_path / "state"
+
+
+@pytest.fixture
+def db(state):
+    conn = open_db(state)
+    with conn:
+        conn.execute(
+            "INSERT INTO run (id, prompt, mode, goal, disposition, backend, model,"
+            " preset, started_at) VALUES (?, 'p', 'closed', 'build the thing',"
+            " 'create', 'faux', 'faux-1', 'full', ?)",
+            (RUN_ID, NOW),
+        )
+    yield conn, events_path(state)
+    conn.close()
+
+
+def _mk_items(conn: sqlite3.Connection, ids: list[str]) -> None:
+    """Insert all items, then freeze once — a frozen closed run takes no new
+    items (db trigger), so the freeze must come last."""
+    with conn:
+        for ordinal, iid in enumerate(ids):
+            conn.execute(
+                "INSERT INTO item (id, run_id, ordinal, statement, kind, owner,"
+                " state, consecutive_failures, frozen, created_at)"
+                " VALUES (?, ?, ?, ?, 'build', 'agent', 'ready', 0, 0, ?)",
+                (iid, RUN_ID, ordinal, f"do {iid}", NOW),
+            )
+            conn.execute(
+                "INSERT INTO verify_cmd (id, item_id, command, timeout_s)"
+                " VALUES (?, ?, 'true', 60)",
+                (f"v_{iid}", iid),
+            )
+        conn.execute("UPDATE item SET frozen = 1")
+
+
+def _passing_item(name: str) -> list:
+    """PREPARE, EXECUTE, COMMIT — verify is ``true``, no tool calls needed."""
+    return [
+        text_response(f"plan: {name}"),
+        text_response(f"did: {name}"),
+        text_response(f"summary: {name}"),
+    ]
+
+
+def _audit_reply(findings: list) -> list:
+    return [tool_call_response([("emit_audit", {"findings": findings})])]
+
+
+def _audit_events(path) -> list[dict]:
+    return [e["data"] for e in read_events(path) if e["type"] == "audit.ran"]
+
+
+# --- unit: append + grep -----------------------------------------------------
+
+
+class TestDevlogAppendAndGrep:
+    def test_append_writes_a_dated_entry(self, tmp_path):
+        audit.append_devlog(tmp_path, "i_aaaaaaaaaaaa", "do the thing", "it is done", now=NOW)
+        text = (tmp_path / "DEVLOG.md").read_text(encoding="utf-8")
+        assert text == f"## {DATE} — i_aaaaaaaaaaaa — do the thing\n\nit is done\n\n"
+
+    def test_append_accumulates_and_blank_summary_is_named(self, tmp_path):
+        audit.append_devlog(tmp_path, "i_aaaaaaaaaaaa", "one", "first", now=NOW)
+        audit.append_devlog(tmp_path, "i_bbbbbbbbbbbb", "two", "  ", now=NOW)
+        text = (tmp_path / "DEVLOG.md").read_text(encoding="utf-8")
+        assert text.index("i_aaaaaaaaaaaa") < text.index("i_bbbbbbbbbbbb")
+        assert "(no summary)" in text
+
+    def test_mentions_is_a_grep_and_missing_file_is_false(self, tmp_path):
+        assert audit.devlog_mentions(tmp_path, "i_aaaaaaaaaaaa") is False
+        audit.append_devlog(tmp_path, "i_aaaaaaaaaaaa", "one", "done", now=NOW)
+        assert audit.devlog_mentions(tmp_path, "i_aaaaaaaaaaaa") is True
+        assert audit.devlog_mentions(tmp_path, "i_bbbbbbbbbbbb") is False
+
+
+# --- per item: the COMMIT gate ----------------------------------------------
+
+
+class TestCommitGate:
+    def test_done_item_commits_its_devlog_entry(self, repo, db):
+        conn, path = db
+        _mk_items(conn, ["i_aaaaaaaaaaaa"])
+        state = loop.run_item(
+            conn, path, "i_aaaaaaaaaaaa",
+            FauxBackend(script=_passing_item("one")), repo, now=NOW,
+        )
+        assert state == "done"
+        # The entry rode the item's own commit — in the tree and in HEAD.
+        devlog = (repo / "DEVLOG.md").read_text(encoding="utf-8")
+        assert f"## {DATE} — i_aaaaaaaaaaaa — do i_aaaaaaaaaaaa" in devlog
+        assert "summary: one" in devlog
+        committed = _git(repo, "show", "HEAD:DEVLOG.md")
+        assert "i_aaaaaaaaaaaa" in committed
+
+    def test_gate_blocks_when_the_entry_is_missing(self, repo, db, monkeypatch):
+        """Append disabled ⇒ the grep misses ⇒ an ordinary recorded failure
+        riding the §3 breaker, with no commit made and no tick granted."""
+        conn, path = db
+        _mk_items(conn, ["i_aaaaaaaaaaaa"])
+        monkeypatch.setattr(audit, "append_devlog", lambda *a, **k: None)
+        state = loop.run_item(
+            conn, path, "i_aaaaaaaaaaaa",
+            FauxBackend(script=_passing_item("one")), repo, now=NOW,
+        )
+        assert state == "ready"  # first failure: back to ready for the retry
+        (outcome, error) = conn.execute(
+            "SELECT outcome, error FROM attempt WHERE item_id = 'i_aaaaaaaaaaaa'"
+        ).fetchone()
+        assert outcome == "failed"
+        assert "doc audit: item id missing from DEVLOG.md" in error
+        # no commit: HEAD is still the fixture's initial commit.
+        assert int(_git(repo, "rev-list", "--count", "HEAD").strip()) == 1
+        assert not [e for e in read_events(path) if e["type"] == "commit.made"]
+
+
+# --- every N items and at run end --------------------------------------------
+
+
+class TestAuditCadence:
+    def test_five_item_run_audits_mid_run_and_at_end(self, repo, db, state):
+        conn, path = db
+        ids = [f"i_{n}aaaaaaaaaaa" for n in range(5)]
+        _mk_items(conn, ids)
+        script = []
+        for iid in ids:
+            script += _passing_item(iid)
+        # One model audit after the 5th commit; the run-end audit then has an
+        # empty window and is mechanical — no second scripted reply needed.
+        script += _audit_reply([])
+        status = lifecycle.run_loop(
+            conn, path, RUN_ID, FauxBackend(script=script), repo,
+            now=NOW, control_root=state,
+        )
+        assert status == "goal_verified"
+        audits = _audit_events(path)
+        assert len(audits) == 2
+        assert audits[0] == {
+            "findings_count": 0, "findings": [], "window": ids, "mode": "model"
+        }
+        assert audits[1] == {
+            "findings_count": 0, "findings": [], "window": [], "mode": "mechanical"
+        }
+
+    def test_run_end_audit_reports_found_nothing(self, repo, db, state):
+        """A clean one-item run still emits audit.ran — found nothing is a
+        required line, never an omission (SCHEMA.md §3 rule 2)."""
+        conn, path = db
+        _mk_items(conn, ["i_aaaaaaaaaaaa"])
+        status = lifecycle.run_loop(
+            conn, path, RUN_ID,
+            FauxBackend(script=_passing_item("one") + _audit_reply([])),
+            repo, now=NOW, control_root=state,
+        )
+        assert status == "goal_verified"
+        audits = _audit_events(path)
+        assert audits == [
+            {
+                "findings_count": 0,
+                "findings": [],
+                "window": ["i_aaaaaaaaaaaa"],
+                "mode": "model",
+            }
+        ]
+        assert not (repo / "BLOCKED.md").exists()  # nothing owed, nothing written
+
+    def test_findings_append_to_blocked_md(self, repo, db, state):
+        conn, path = db
+        _mk_items(conn, ["i_aaaaaaaaaaaa"])
+        finding = {
+            "question": audit.AUDIT_QUESTIONS[1],
+            "finding": "item i_aaaaaaaaaaaa decided a format nothing records",
+        }
+        status = lifecycle.run_loop(
+            conn, path, RUN_ID,
+            FauxBackend(script=_passing_item("one") + _audit_reply([finding])),
+            repo, now=NOW, control_root=state,
+        )
+        assert status == "goal_verified"
+        assert _audit_events(path)[0]["findings_count"] == 1
+        # The event carries the finding itself: the BLOCKED.md append is
+        # uncommitted, and a retry's worktree reset would revert it — the
+        # stream is the durable record, the file a rendering.
+        assert _audit_events(path)[0]["findings"] == [finding]
+        blocked = (repo / "BLOCKED.md").read_text(encoding="utf-8")
+        assert f"## Doc audit — {DATE}" in blocked
+        assert finding["finding"] in blocked
+        assert finding["question"] in blocked
+
+    def test_operator_stop_audits_before_the_run_ends(self, repo, db, state):
+        conn, path = db
+        _mk_items(conn, ["i_aaaaaaaaaaaa"])
+        # Complete the item via run_item directly, leaving the run open with
+        # one unaudited commit; the operator's stop must audit it.
+        assert (
+            loop.run_item(
+                conn, path, "i_aaaaaaaaaaaa",
+                FauxBackend(script=_passing_item("one")), repo, now=NOW,
+            )
+            == "done"
+        )
+        lifecycle.request_stop(state)
+        status = lifecycle.run_loop(
+            conn, path, RUN_ID, FauxBackend(script=_audit_reply([])), repo,
+            now=NOW, control_root=state,
+        )
+        assert status == "stopped"
+        audits = _audit_events(path)
+        assert audits == [
+            {
+                "findings_count": 0,
+                "findings": [],
+                "window": ["i_aaaaaaaaaaaa"],
+                "mode": "model",
+            }
+        ]
+
+    def test_window_is_commits_since_last_audit(self, db):
+        conn, path = db
+        append_event(conn, path, RUN_ID, "commit.made", item_id="i_one", data={})
+        append_event(conn, path, RUN_ID, "audit.ran", data={})
+        append_event(conn, path, RUN_ID, "commit.made", item_id="i_two", data={})
+        append_event(conn, path, RUN_ID, "commit.made", item_id="i_three", data={})
+        assert audit.commits_since_audit(conn, RUN_ID) == ["i_two", "i_three"]
+
+
+# --- mechanical mode and the model-call contract -----------------------------
+
+
+class TestModes:
+    def test_mechanical_mode_with_no_backend(self, repo, db):
+        """The delegate path (§16) has no backend to call: the audit degrades
+        to the per-window DEVLOG grep and says so in the event."""
+        conn, path = db
+        append_event(conn, path, RUN_ID, "commit.made", item_id="i_logged000001", data={})
+        append_event(conn, path, RUN_ID, "commit.made", item_id="i_missing00001", data={})
+        audit.append_devlog(repo, "i_logged000001", "logged", "done", now=NOW)
+        count = audit.run_audit(
+            conn, path, RUN_ID, repo, backend=None, model="faux-1", now=NOW
+        )
+        assert count == 1
+        blocked = (repo / "BLOCKED.md").read_text(encoding="utf-8")
+        assert "item i_missing00001 committed but absent from DEVLOG.md" in blocked
+        assert "i_logged000001" not in blocked
+        assert _audit_events(path) == [
+            {
+                "findings_count": 1,
+                "findings": [
+                    {
+                        "question": audit.AUDIT_QUESTIONS[0],
+                        "finding": (
+                            "item i_missing00001 committed but absent from DEVLOG.md"
+                        ),
+                    }
+                ],
+                "window": ["i_logged000001", "i_missing00001"],
+                "mode": "mechanical",
+            }
+        ]
+
+    def test_reply_without_the_tool_call_is_typed(self, repo, db):
+        conn, path = db
+        append_event(conn, path, RUN_ID, "commit.made", item_id="i_one000000001", data={})
+        with pytest.raises(audit.MissingAuditCall):
+            audit.run_audit(
+                conn, path, RUN_ID, repo,
+                backend=FauxBackend(script=[text_response("all fine, trust me")]),
+                model="faux-1", now=NOW,
+            )
+
+    def test_malformed_findings_are_typed(self, repo, db):
+        conn, path = db
+        append_event(conn, path, RUN_ID, "commit.made", item_id="i_one000000001", data={})
+        with pytest.raises(audit.MalformedAuditCall):
+            audit.run_audit(
+                conn, path, RUN_ID, repo,
+                backend=FauxBackend(
+                    script=[tool_call_response([("emit_audit", {"findings": [{"question": "q"}]})])]
+                ),
+                model="faux-1", now=NOW,
+            )

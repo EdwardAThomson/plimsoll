@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePath
 from typing import Any
 
+from build_harness.presets import AutonomyRefused, Preset
 from build_harness.survey import SurveyEntry, parse_stamp
 from build_harness.turn import Backend, Turn, Usage
 
@@ -374,11 +375,19 @@ def interpret(
     root: Path,
     generated_at: str,
     model: str = "faux-1",
+    preset: Preset | None = None,
 ) -> InterpretResult:
     """Drive one turn, validate the ``emit_spec`` call, write the §2 files.
 
     On adopt, SPEC.md is the human's and is not written; ASSUMPTIONS.md is
     harness-owned output and is written (stamped) on every path.
+
+    ``preset`` gates ``auto_decide`` (SPEC.md §1: "ambiguity halts instead of
+    writing to ASSUMPTIONS.md"): when the active preset withholds it and the
+    turn produced any assumption, ``AutonomyRefused`` is raised before a
+    single file is written — the ambiguity is the operator's to resolve. An
+    unambiguous interpretation proceeds; there was nothing to decide.
+    ``None`` (every pre-preset caller) means no gate.
     """
     root = Path(root)
     decision = classify_decision(inventory)
@@ -405,6 +414,12 @@ def interpret(
         for criterion in spec.gaps
     )
     assumptions = spec.assumptions + gap_assumptions
+    if preset is not None and not preset.auto_decide and assumptions:
+        raise AutonomyRefused(
+            "the active preset withholds auto_decide and the interpretation"
+            f" carries {len(assumptions)} undecided ambiguities; nothing was"
+            " written"
+        )
 
     stamp = render_stamp(run_id, generated_at, regenerable=True)
     spec_path: Path | None = None if decision == "adopt" else root / "SPEC.md"

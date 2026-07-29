@@ -27,8 +27,9 @@ class FauxToolCall:
 class FauxUsage:
     prompt_tokens: int
     completion_tokens: int
-    cost_usd: float
+    cost_usd: float | None
     model: str
+    unpriced_model: bool = False
 
 
 @dataclass(frozen=True)
@@ -39,12 +40,19 @@ class FauxResponse:
     usage: FauxUsage
 
 
-def _usage(model: str, prompt_tokens: int, completion_tokens: int, cost_usd: float) -> FauxUsage:
+def _usage(
+    model: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    cost_usd: float | None,
+    unpriced_model: bool,
+) -> FauxUsage:
     return FauxUsage(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         cost_usd=cost_usd,
         model=model,
+        unpriced_model=unpriced_model,
     )
 
 
@@ -54,14 +62,15 @@ def text_response(
     model: str = "faux-1",
     prompt_tokens: int = 10,
     completion_tokens: int = 5,
-    cost_usd: float = 0.0,
+    cost_usd: float | None = 0.0,
+    unpriced_model: bool = False,
 ) -> FauxResponse:
     """Script a plain text reply (finish_reason "stop")."""
     return FauxResponse(
         text=text,
         tool_calls=(),
         finish_reason="stop",
-        usage=_usage(model, prompt_tokens, completion_tokens, cost_usd),
+        usage=_usage(model, prompt_tokens, completion_tokens, cost_usd, unpriced_model),
     )
 
 
@@ -72,7 +81,8 @@ def tool_call_response(
     model: str = "faux-1",
     prompt_tokens: int = 10,
     completion_tokens: int = 5,
-    cost_usd: float = 0.0,
+    cost_usd: float | None = 0.0,
+    unpriced_model: bool = False,
 ) -> FauxResponse:
     """Script a tool-call reply from (name, arguments) pairs.
 
@@ -91,7 +101,7 @@ def tool_call_response(
         text=text,
         tool_calls=tool_calls,
         finish_reason="tool_calls",
-        usage=_usage(model, prompt_tokens, completion_tokens, cost_usd),
+        usage=_usage(model, prompt_tokens, completion_tokens, cost_usd, unpriced_model),
     )
 
 
