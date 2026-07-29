@@ -1,0 +1,136 @@
+"""Live Anthropic backend behind the Turn seam (core-plan item 6, SPEC.md §12).
+
+Transport is `~/Projects/llm-backends`' problem: this module reuses its shared
+Anthropic client (`_get_anthropic_client` — key canon via ANTHROPIC_API_KEY /
+legacy CLAUDE_API_KEY, retry and timeout hardening) rather than constructing
+its own. What llm-backends verifiably does not do — tool schemas, multi-turn
+messages, usage — is the harness's gap, so the request/response shaping here
+is harness-local and llm-backends is never modified.
+
+Tool schemas are Anthropic-native (`{name, description, input_schema}`); the
+adapter passes them through unchanged. Seam messages (turn.py's shapes) are
+converted to Anthropic content blocks: assistant `tool_calls` become
+`tool_use` blocks, `role: "tool"` messages become `tool_result` user turns.
+
+`finish_reason` maps to the seam's two values ("tool_calls" | "stop"); every
+non-tool stop reason, including max_tokens, collapses to "stop" per the seam
+contract. `cost_usd` is computed from a per-MTok price table because the API
+reports tokens, not dollars.
+
+Imports of `llm_backends`/`anthropic` are lazy so this module (and the test
+suite) imports cleanly on a machine without the SDK or an API key.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from build_harness.turn import Response, ToolCall, Usage
+
+# USD per million tokens (input, output). Anthropic first-party rates.
+PRICES_PER_MTOK: dict[str, tuple[float, float]] = {
+    "claude-haiku-4-5": (1.00, 5.00),
+    "claude-sonnet-4-6": (3.00, 15.00),
+    "claude-opus-4-6": (5.00, 25.00),
+}
+
+DEFAULT_MODEL = "claude-haiku-4-5"
+
+
+def _to_anthropic_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert seam-shaped history (turn.py) into Anthropic message dicts."""
+    out: list[dict[str, Any]] = []
+    for msg in messages:
+        role = msg["role"]
+        if role == "assistant" and msg.get("tool_calls"):
+            content: list[dict[str, Any]] = []
+            if msg.get("content"):
+                content.append({"type": "text", "text": msg["content"]})
+            for call in msg["tool_calls"]:
+                content.append(
+                    {
+                        "type": "tool_use",
+                        "id": call["id"],
+                        "name": call["name"],
+                        "input": dict(call["arguments"]),
+                    }
+                )
+            out.append({"role": "assistant", "content": content})
+        elif role == "tool":
+            out.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": msg["tool_call_id"],
+                            "content": msg["content"],
+                        }
+                    ],
+                }
+            )
+        else:
+            out.append({"role": role, "content": msg["content"]})
+    return out
+
+
+def _cost_usd(model: str, prompt_tokens: int, completion_tokens: int) -> float:
+    in_price, out_price = PRICES_PER_MTOK.get(model, (0.0, 0.0))
+    return prompt_tokens * in_price / 1_000_000 + completion_tokens * out_price / 1_000_000
+
+
+def _response_from(raw: Any, model: str) -> Response:
+    """Build a seam Response from an Anthropic Message object."""
+    text_parts: list[str] = []
+    tool_calls: list[ToolCall] = []
+    for block in raw.content:
+        if block.type == "text":
+            text_parts.append(block.text)
+        elif block.type == "tool_use":
+            tool_calls.append(ToolCall(id=block.id, name=block.name, arguments=dict(block.input)))
+    finish_reason = "tool_calls" if raw.stop_reason == "tool_use" else "stop"
+    usage = Usage(
+        prompt_tokens=raw.usage.input_tokens,
+        completion_tokens=raw.usage.output_tokens,
+        cost_usd=_cost_usd(model, raw.usage.input_tokens, raw.usage.output_tokens),
+        model=model,
+    )
+    return Response(
+        text="".join(text_parts),
+        tool_calls=tuple(tool_calls),
+        finish_reason=finish_reason,
+        usage=usage,
+    )
+
+
+class LiveBackend:
+    """`Backend`-protocol adapter over llm-backends' Anthropic transport."""
+
+    def __init__(self, model: str = DEFAULT_MODEL, max_tokens: int = 1024) -> None:
+        self.model = model
+        self.max_tokens = max_tokens
+        self._client: Any = None
+
+    def _get_client(self) -> Any:
+        if self._client is None:
+            # llm-backends owns client construction: key canon (A6) plus the
+            # retry/timeout hardening it applies in _construct_client.
+            from llm_backends.multi_provider_llm import _get_anthropic_client
+
+            self._client = _get_anthropic_client()
+        return self._client
+
+    def complete(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+    ) -> Response:
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "messages": _to_anthropic_messages(messages),
+        }
+        if tools:
+            kwargs["tools"] = tools
+        raw = self._get_client().messages.create(**kwargs)
+        return _response_from(raw, self.model)
