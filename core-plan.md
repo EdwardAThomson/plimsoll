@@ -18,7 +18,7 @@ Ordering is load-bearing. Do not start an item whose dependencies are unticked.
 
 ## Phase 0 — Foundations
 
-- [ ] **1. Project skeleton**
+- [x] **1. Project skeleton**
   `pyproject.toml`, package `build_harness/`, pytest and ruff configured, one
   trivial passing test. Python, per `SPEC.md` §13 Q1.
   *verify:* `python -m pytest -q && python -m ruff check .`
