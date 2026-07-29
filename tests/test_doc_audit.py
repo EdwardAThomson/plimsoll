@@ -191,8 +191,12 @@ class TestAuditCadence:
         assert status == "goal_verified"
         audits = _audit_events(path)
         assert len(audits) == 2
-        assert audits[0] == {"findings_count": 0, "window": ids, "mode": "model"}
-        assert audits[1] == {"findings_count": 0, "window": [], "mode": "mechanical"}
+        assert audits[0] == {
+            "findings_count": 0, "findings": [], "window": ids, "mode": "model"
+        }
+        assert audits[1] == {
+            "findings_count": 0, "findings": [], "window": [], "mode": "mechanical"
+        }
 
     def test_run_end_audit_reports_found_nothing(self, repo, db, state):
         """A clean one-item run still emits audit.ran — found nothing is a
@@ -207,7 +211,12 @@ class TestAuditCadence:
         assert status == "goal_verified"
         audits = _audit_events(path)
         assert audits == [
-            {"findings_count": 0, "window": ["i_aaaaaaaaaaaa"], "mode": "model"}
+            {
+                "findings_count": 0,
+                "findings": [],
+                "window": ["i_aaaaaaaaaaaa"],
+                "mode": "model",
+            }
         ]
         assert not (repo / "BLOCKED.md").exists()  # nothing owed, nothing written
 
@@ -225,6 +234,10 @@ class TestAuditCadence:
         )
         assert status == "goal_verified"
         assert _audit_events(path)[0]["findings_count"] == 1
+        # The event carries the finding itself: the BLOCKED.md append is
+        # uncommitted, and a retry's worktree reset would revert it — the
+        # stream is the durable record, the file a rendering.
+        assert _audit_events(path)[0]["findings"] == [finding]
         blocked = (repo / "BLOCKED.md").read_text(encoding="utf-8")
         assert f"## Doc audit — {DATE}" in blocked
         assert finding["finding"] in blocked
@@ -250,7 +263,12 @@ class TestAuditCadence:
         assert status == "stopped"
         audits = _audit_events(path)
         assert audits == [
-            {"findings_count": 0, "window": ["i_aaaaaaaaaaaa"], "mode": "model"}
+            {
+                "findings_count": 0,
+                "findings": [],
+                "window": ["i_aaaaaaaaaaaa"],
+                "mode": "model",
+            }
         ]
 
     def test_window_is_commits_since_last_audit(self, db):
@@ -283,6 +301,14 @@ class TestModes:
         assert _audit_events(path) == [
             {
                 "findings_count": 1,
+                "findings": [
+                    {
+                        "question": audit.AUDIT_QUESTIONS[0],
+                        "finding": (
+                            "item i_missing00001 committed but absent from DEVLOG.md"
+                        ),
+                    }
+                ],
                 "window": ["i_logged000001", "i_missing00001"],
                 "mode": "mechanical",
             }

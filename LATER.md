@@ -64,3 +64,12 @@ was noticed under and where it should land instead of the 1a diff.
   `run.started` event data — a run's numbers are not comparable across
   executors. The §1 column row and §3 `run.started` data amendment are the
   operator's to make — SCHEMA.md is the contract, "do not rewrite".
+
+- **SCHEMA.md §3 `audit.ran` field list is `findings_count, window`; the
+  shipped event also carries `mode` (model|mechanical) and `findings` (the
+  entries themselves).** The extras exist because the BLOCKED.md append is
+  uncommitted until the next item's commit sweeps it, and a retry's worktree
+  reset reverts the file — the stream must be the durable record. The §3 row
+  amendment is the operator's to make — SCHEMA.md is the contract, "do not
+  rewrite". A follow-on could re-render lost `## Doc audit` sections into
+  BLOCKED.md from the event stream after a retry reset.

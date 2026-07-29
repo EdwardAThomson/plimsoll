@@ -271,11 +271,21 @@ def run_audit(
         findings, mode = _mechanical_findings(root, window), "mechanical"
     if findings:
         _append_blocked(root, findings, now=now)
+    # The event carries the findings themselves, not just their count: the
+    # BLOCKED.md append is uncommitted until the next item's commit sweeps it,
+    # and a retry's worktree reset (loop.reset_worktree) reverts the file to
+    # the last commit. The stream is the durable record; the file is a
+    # rendering — the same split ASSUMPTIONS.md has with the assumption table.
     append_event(
         conn,
         path,
         run_id,
         "audit.ran",
-        data={"findings_count": len(findings), "window": window, "mode": mode},
+        data={
+            "findings_count": len(findings),
+            "findings": findings,
+            "window": window,
+            "mode": mode,
+        },
     )
     return len(findings)
