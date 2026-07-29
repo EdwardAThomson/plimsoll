@@ -9,6 +9,8 @@ updated: 2026-07-29T03:13:16Z
 
 # build_harness
 
+[[event_registry|event_registry]]: The event-type registry is closed and CHECK-enforced — route new signals through existing types, never invent one.
+
 [[git_environment|git_environment]]: Machine git config gotchas that break test fixtures, and how build-harness commits are immune.
 
 ***

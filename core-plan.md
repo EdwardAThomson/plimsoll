@@ -124,7 +124,7 @@ Ordering is load-bearing. Do not start an item whose dependencies are unticked.
   operator's, and the commit is unsigned.
   *deps:* 11
 
-- [ ] **14. Bounds**
+- [x] **14. Bounds**
   25 tool calls/step, 3 requeries, 2 attempts/item, `ceil(1.5 × items)`
   iterations, item cost caps that abort the item immediately. Transport retries
   counted separately from attempts.

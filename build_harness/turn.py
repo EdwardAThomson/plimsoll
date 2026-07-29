@@ -17,6 +17,21 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 
+class TransientBackendError(Exception):
+    """Rate limit / transient 5xx — the retryable class of SPEC.md §4's ladder.
+
+    A backend (or its adapter) raises this for conditions where the correct
+    response is "back off and retry, **not** an item attempt". ``loop.run_step``
+    catches it around ``send()`` with bounded backoff; anything else a backend
+    raises is a real failure and propagates. The live adapter maps provider
+    rate-limit/5xx errors onto this; the faux backend never raises it.
+    """
+
+
+class RateLimited(TransientBackendError):
+    """The 429 flavor, kept distinct so ``progress`` can name it (§4)."""
+
+
 @dataclass(frozen=True)
 class ToolCall:
     id: str

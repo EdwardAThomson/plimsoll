@@ -24,7 +24,6 @@ from build_harness.loop import (
     PathEscapesRoot,
     PinnedContext,
     UnknownStep,
-    UnknownTool,
     assemble_payload,
 )
 
@@ -168,12 +167,19 @@ def test_tool_path_confined_to_root(tmp_path):
 
 
 def test_commit_step_has_no_tools(repo):
+    # Since core-plan #14, a disallowed call is model garbage: refused and fed
+    # back as a requery (never dispatched), not a crash of the loop.
     backend = FauxBackend(
-        script=[tool_call_response([("write_file", {"path": "x", "content": "y"})])]
+        script=[
+            tool_call_response([("write_file", {"path": "x", "content": "y"})]),
+            text_response("summary without tools"),
+        ]
     )
     payload = assemble_payload("COMMIT", _pinned(), carry="diff stat")
-    with pytest.raises(UnknownTool):
-        loop.run_step(payload, backend, repo, model="faux-1")
+    result = loop.run_step(payload, backend, repo, model="faux-1")
+    assert result.text == "summary without tools"
+    assert (result.tool_calls, result.requeries) == (1, 1)
+    assert not (repo / "x").exists(), "COMMIT's refused write was dispatched"
 
 
 # --- the loop ---------------------------------------------------------------

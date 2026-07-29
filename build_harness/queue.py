@@ -543,6 +543,7 @@ def record_success(
     cost_usd: float | None = None,
     input_tokens: int | None = None,
     output_tokens: int | None = None,
+    transport_retries: int = 0,
 ) -> None:
     """``verifying`` → ``done``; the ONLY clear of ``consecutive_failures``.
 
@@ -559,6 +560,7 @@ def record_success(
         cost_usd=cost_usd,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
+        transport_retries=transport_retries,
     )
     _set_state(
         conn,
@@ -579,6 +581,7 @@ def record_failure(
     now: int,
     error: str,
     default_max_retries: int = DEFAULT_MAX_RETRIES,
+    transport_retries: int = 0,
 ) -> str:
     """``verifying`` → ``failed``, then retry or trip the breaker; return new state.
 
@@ -588,7 +591,15 @@ def record_failure(
     The counter increments here and clears only in ``record_success``.
     """
     item = _require_verifying(conn, item_id)
-    end_attempt(conn, path, attempt_id, ended_at=now, outcome="failed", error=error)
+    end_attempt(
+        conn,
+        path,
+        attempt_id,
+        ended_at=now,
+        outcome="failed",
+        error=error,
+        transport_retries=transport_retries,
+    )
     failures = item["consecutive_failures"] + 1
     _set_state(
         conn,
@@ -632,6 +643,7 @@ def _park_sticky_from_verifying(
     outcome: str,
     reason: str,
     owed: str | None,
+    transport_retries: int = 0,
 ) -> str:
     """Shared tail of the two verifying→blocked recorders.
 
@@ -642,7 +654,15 @@ def _park_sticky_from_verifying(
     attempt is ended, because ``end_attempt`` is irreversible under v4.
     """
     item = _require_verifying(conn, item_id)
-    end_attempt(conn, path, attempt_id, ended_at=now, outcome=outcome, error=reason)
+    end_attempt(
+        conn,
+        path,
+        attempt_id,
+        ended_at=now,
+        outcome=outcome,
+        error=reason,
+        transport_retries=transport_retries,
+    )
     _set_state(
         conn,
         path,
@@ -670,6 +690,7 @@ def record_precondition_unmet(
     *,
     now: int,
     command: str,
+    transport_retries: int = 0,
 ) -> str:
     """Exit 2: ``verifying`` → ``blocked(sticky)`` — neither pass nor fail.
 
@@ -688,6 +709,7 @@ def record_precondition_unmet(
         outcome="abandoned",
         reason=reason,
         owed=command,
+        transport_retries=transport_retries,
     )
 
 
@@ -699,6 +721,7 @@ def record_halt(
     *,
     now: int,
     reason: str,
+    transport_retries: int = 0,
 ) -> str:
     """Gate anomaly: ``verifying`` → ``blocked(sticky)``, attempt ``failed``.
 
@@ -716,6 +739,7 @@ def record_halt(
         outcome="failed",
         reason=reason,
         owed=None,
+        transport_retries=transport_retries,
     )
 
 

@@ -16,8 +16,21 @@ outcome only.
 No REVIEW step: PLAN.md §5 ships three steps in 1a, deliberately. The COMMIT
 session summarizes for the commit body; the git commit itself is made
 mechanically by the harness, citing the item id, as ``build-harness <noreply>``
-and never signed (SPEC.md §9, core-plan #13). Tool calls are counted but not
-capped; the bounds are #14's, this module leaves them the counter.
+and never signed (SPEC.md §9, core-plan #13).
+
+Bounds (core-plan #14, SPEC.md §3 table + §5) are enforced here at their
+seams: ``run_step`` caps tool calls at 25 and requeries at 3 — on either
+limit it autosubmits (tells the model the budget is gone and returns its
+final text) — and wraps every ``send()`` in bounded backoff for
+``TransientBackendError``, so a rate limit is transport weather, never an
+item attempt (§4 ladder). ``run_item`` refuses to claim past the run's
+``ceil(1.5 × items)`` iteration budget and checks the item cost cap after
+every step, aborting the item immediately on a trip rather than winding
+down through the remaining, more expensive steps (§5). Garbage tool calls
+(unknown tool, malformed arguments) are fed back as tool-result errors and
+counted as requeries — "the model produced garbage" is not "the task
+failed" — while ``PathEscapesRoot`` stays a hard raise: that is the §8
+safety envelope, not model garbage.
 
 Ticks are receipt-gated (core-plan #12): every verify execution writes a
 receipt (``build_harness.receipts``), and ``_tick`` runs only behind a
@@ -37,13 +50,14 @@ import os
 import sqlite3
 import subprocess
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from build_harness import queue, receipts
+from build_harness import bounds, queue, receipts
 from build_harness.events import append_event
-from build_harness.turn import Backend, ToolCall, Turn, Usage
+from build_harness.turn import Backend, ToolCall, TransientBackendError, Turn, Usage
 
 STEPS = ("PREPARE", "EXECUTE", "COMMIT")
 
@@ -194,34 +208,120 @@ def _dispatch_tool(root: Path, allowed: frozenset[str], call: ToolCall) -> str:
 @dataclass(frozen=True)
 class StepResult:
     text: str
-    tool_calls: int  # plain counter; core-plan #14 caps it
+    tool_calls: int  # calls charged to the cap — garbage counts too (#14)
+    requeries: int  # garbage calls fed back as errors, capped at max_requeries
+    transport_retries: int  # backoffs survived — never item attempts (§4)
     usages: tuple[Usage, ...]
 
 
+def _send_with_backoff(
+    turn: Turn, *, max_retries: int, sleep: Callable[[float], None]
+) -> tuple[Any, int]:
+    """``turn.send()`` surviving ``TransientBackendError`` — §4's cheapest rung.
+
+    Returns ``(response, retries_taken)``. Past ``max_retries`` the error
+    re-raises: a persistently unreachable backend is the caller's problem,
+    but whatever it costs, it is never recorded as an item attempt.
+    """
+    retries = 0
+    while True:
+        try:
+            return turn.send(), retries
+        except TransientBackendError:
+            if retries >= max_retries:
+                raise
+            sleep(min(2.0**retries, 30.0))
+            retries += 1
+
+
+def _refuse_calls(turn: Turn, calls: tuple[ToolCall, ...], message: str) -> None:
+    """Give undispatched calls an error result so the history stays well-formed."""
+    for call in calls:
+        turn.add_tool_result(call.id, message)
+
+
 def run_step(
-    payload: StepPayload, backend: Backend, root: Path, *, model: str
+    payload: StepPayload,
+    backend: Backend,
+    root: Path,
+    *,
+    model: str,
+    max_tool_calls: int = bounds.MAX_TOOL_CALLS_PER_STEP,
+    max_requeries: int = bounds.MAX_REQUERIES_PER_STEP,
+    max_transport_retries: int = bounds.MAX_TRANSPORT_RETRIES,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> StepResult:
-    """One fresh session: payload in, final text out.
+    """One fresh session: payload in, final text out, bounds enforced (#14).
 
     The ``Turn`` is constructed here and never escapes, so nothing a step
     reads can outlive it. Tool availability comes from the step name alone.
+
+    Two per-step bounds share one exit: on the 26th tool call, or the garbage
+    call after the 3rd requery, the step **autosubmits** — undispatched calls
+    get error results, the model is told the budget is gone and asked for its
+    final note without tools, and that reply's text is returned regardless of
+    its finish_reason. A step ends with an answer, never a crash, because
+    "the model produced garbage" must not present as "the task failed".
     """
     tools = STEP_TOOLS[payload.step]
     allowed = frozenset(tool["name"] for tool in tools)
     turn = Turn(backend=backend, model=model, tools=list(tools) or None)
     turn.add_user(payload.render())
-    tool_calls = 0
+    tool_calls = requeries = transport_retries = 0
+
+    def send() -> Any:
+        nonlocal transport_retries
+        response, retries = _send_with_backoff(
+            turn, max_retries=max_transport_retries, sleep=sleep
+        )
+        transport_retries += retries
+        return response
+
+    def finish(response: Any) -> StepResult:
+        return StepResult(
+            text=response.text,
+            tool_calls=tool_calls,
+            requeries=requeries,
+            transport_retries=transport_retries,
+            usages=tuple(turn.usages),
+        )
+
+    def autosubmit(reason: str) -> StepResult:
+        turn.add_user(
+            f"{reason}. No further tool calls will be dispatched. Reply now "
+            "with your final plain-text note for the next step."
+        )
+        return finish(send())
+
+    response = send()
     while True:
-        response = turn.send()
         if response.finish_reason != "tool_calls":
-            return StepResult(
-                text=response.text,
-                tool_calls=tool_calls,
-                usages=tuple(turn.usages),
-            )
-        for call in response.tool_calls:
+            return finish(response)
+        calls = response.tool_calls
+        for index, call in enumerate(calls):
+            if tool_calls >= max_tool_calls:
+                _refuse_calls(
+                    turn, calls[index:], "error: the step's tool budget is exhausted"
+                )
+                return autosubmit(
+                    f"This step's tool budget ({max_tool_calls} calls) is exhausted"
+                )
             tool_calls += 1
-            turn.add_tool_result(call.id, _dispatch_tool(Path(root), allowed, call))
+            try:
+                result = _dispatch_tool(Path(root), allowed, call)
+            except (UnknownTool, KeyError, TypeError) as exc:
+                # Model garbage — unknown/disallowed tool or malformed
+                # arguments. PathEscapesRoot is deliberately NOT here.
+                garbage = f"error: bad tool call {call.name!r}: {exc!r}"
+                if requeries >= max_requeries:
+                    _refuse_calls(turn, calls[index:], garbage)
+                    return autosubmit(
+                        f"The requery limit ({max_requeries}) is exhausted"
+                    )
+                requeries += 1
+                result = f"{garbage}; fix the call and retry"
+            turn.add_tool_result(call.id, result)
+        response = send()
 
 
 # --- git mechanics ----------------------------------------------------------
@@ -428,6 +528,7 @@ def _tick(
     cost_usd: float,
     input_tokens: int,
     output_tokens: int,
+    transport_retries: int = 0,
 ) -> None:
     """The single path from verify-passed to done; runs only behind a gate
     verdict of ``ok`` (core-plan #12)."""
@@ -440,6 +541,7 @@ def _tick(
         cost_usd=cost_usd,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
+        transport_retries=transport_retries,
     )
 
 
@@ -490,6 +592,7 @@ def run_item(
     now: int,
     model: str = "faux-1",
     claim_id: str | None = None,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> str:
     """Drive one ready item through the three steps; return its final state.
 
@@ -498,6 +601,14 @@ def run_item(
     (receipts written) → gate → tick + mechanical commit; or exit 2 →
     ``record_precondition_unmet``; gate anomaly → ``record_halt``; anything
     else non-zero (or a stale receipt) → ``record_failure``.
+
+    Two run-level bounds (#14): the iteration budget is checked before the
+    claim — an exhausted run raises ``bounds.IterationBudgetExhausted`` and
+    nothing is claimed or attempted — and the item cost cap is checked after
+    every step, aborting the item immediately on a trip (SPEC.md §5: the cap
+    "aborts cheaply", never winding down through the remaining steps). Each
+    transport backoff a step survived is emitted as a ``transport.retry``
+    event; the attempt count is untouched by them (§4).
     """
     root = Path(root)
     row = conn.execute(
@@ -508,6 +619,9 @@ def run_item(
     run_id, statement, state = row
     if state != "ready":
         raise NotReady(f"item {item_id!r} is {state!r}; run_item claims from ready")
+
+    bounds.check_iteration_budget(conn, run_id)
+    cost_cap = bounds.item_cost_cap(conn, run_id)
 
     prior = conn.execute(
         "SELECT outcome FROM attempt WHERE item_id = ? AND ended_at IS NOT NULL"
@@ -521,19 +635,67 @@ def run_item(
         # Any ended attempt makes this a retry — reset, reclaimed or failed.
         reset_worktree(root)
 
+    spent = 0.0
+    transport = 0
+
+    def step_done(result: StepResult) -> None:
+        """Fold one step into the item's running spend and transport record."""
+        nonlocal spent, transport
+        spent += sum(u.cost_usd for u in result.usages)
+        transport += result.transport_retries
+        for _ in range(result.transport_retries):
+            append_event(
+                conn,
+                path,
+                run_id,
+                "transport.retry",
+                item_id=item_id,
+                data={
+                    "condition": "rate limit / transient 5xx",
+                    "action": "backed off and retried",
+                    "model_before": model,
+                    "model_after": model,
+                },
+            )
+
+    def abort_over_cap(*, from_running: bool) -> str:
+        """SPEC.md §5: the item cap aborts *that item*, records it, and the
+        loop continues — via ``record_failure``, so the breaker still parks a
+        repeat offender."""
+        error = f"item cost cap tripped: ${spent:.4f} spent > ${cost_cap:.4f} cap"
+        if from_running:
+            queue.start_verifying(conn, path, item_id, reason=error)
+        return queue.record_failure(
+            conn,
+            path,
+            item_id,
+            attempt,
+            now=now,
+            error=error,
+            transport_retries=transport,
+        )
+
     pinned = _pinned(conn, run_id, item_id)
     prepare = run_step(
         assemble_payload("PREPARE", pinned, carry=_orientation(root)),
         backend,
         root,
         model=model,
+        sleep=sleep,
     )
+    step_done(prepare)
+    if spent > cost_cap:
+        return abort_over_cap(from_running=True)
     execute = run_step(
         assemble_payload("EXECUTE", pinned, carry=prepare.text),
         backend,
         root,
         model=model,
+        sleep=sleep,
     )
+    step_done(execute)
+    if spent > cost_cap:
+        return abort_over_cap(from_running=True)
     results = [prepare, execute]
 
     queue.start_verifying(conn, path, item_id, reason="EXECUTE finished")
@@ -545,7 +707,13 @@ def run_item(
         # SPEC.md §3 on-verify rule 1: preconditions unmet, nothing asserted —
         # neither pass nor fail. Parks sticky with the command as what is owed.
         return queue.record_precondition_unmet(
-            conn, path, item_id, attempt, now=now, command=command
+            conn,
+            path,
+            item_id,
+            attempt,
+            now=now,
+            command=command,
+            transport_retries=transport,
         )
     if exit_code != 0:
         return queue.record_failure(
@@ -555,6 +723,7 @@ def run_item(
             attempt,
             now=now,
             error=f"verify failed ({exit_code}): {command}",
+            transport_retries=transport,
         )
 
     verdict = receipts.check_gate(
@@ -563,7 +732,13 @@ def run_item(
     if verdict.status in ("drop", "control_passed"):
         # The verify itself is lying; a retry re-runs the same lie. Halt.
         return queue.record_halt(
-            conn, path, item_id, attempt, now=now, reason=verdict.detail
+            conn,
+            path,
+            item_id,
+            attempt,
+            now=now,
+            reason=verdict.detail,
+            transport_retries=transport,
         )
     if verdict.status != "ok":
         # 'stale' (tree changed under a passing verify) or a missing/failed
@@ -576,6 +751,7 @@ def run_item(
             attempt,
             now=now,
             error=f"tick refused ({verdict.status}): {verdict.detail}",
+            transport_retries=transport,
         )
 
     files, insertions, deletions = stage_all(root)
@@ -588,7 +764,12 @@ def run_item(
             f"staged diff: {files} file(s), +{insertions} -{deletions}"
         ),
     )
-    commit_step = run_step(commit_payload, backend, root, model=model)
+    commit_step = run_step(commit_payload, backend, root, model=model, sleep=sleep)
+    step_done(commit_step)
+    if spent > cost_cap:
+        # Still in 'verifying' — the tick was never granted, so the abort is
+        # an ordinary recorded failure, not a retraction.
+        return abort_over_cap(from_running=False)
     results.append(commit_step)
 
     usages = [u for r in results for u in r.usages]
@@ -601,6 +782,7 @@ def run_item(
         cost_usd=sum(u.cost_usd for u in usages),
         input_tokens=sum(u.prompt_tokens for u in usages),
         output_tokens=sum(u.completion_tokens for u in usages),
+        transport_retries=transport,
     )
     info = commit_item(root, item_id, statement, body=commit_step.text)
     append_event(
