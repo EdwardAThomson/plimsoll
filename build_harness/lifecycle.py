@@ -132,7 +132,7 @@ def clear_control(root: str | Path) -> None:
 def _run_row(conn: sqlite3.Connection, run_id: str) -> tuple:
     row = conn.execute(
         "SELECT ended_at, mode, preset, model, backend, ceiling_unit,"
-        " ceiling_value FROM run WHERE id = ?",
+        " ceiling_value, executor FROM run WHERE id = ?",
         (run_id,),
     ).fetchone()
     if row is None:
@@ -191,8 +191,8 @@ def _emit_run_started_once(
     ).fetchone()
     if count:
         return
-    _, mode, preset, model, backend, ceiling_unit, ceiling_value = _run_row(
-        conn, run_id
+    _, mode, preset, model, backend, ceiling_unit, ceiling_value, executor = (
+        _run_row(conn, run_id)
     )
     ceiling = (
         {"unit": ceiling_unit, "value": ceiling_value}
@@ -209,6 +209,9 @@ def _emit_run_started_once(
             "preset": preset,
             "model": model,
             "backend": backend,
+            # 1b-5: a run's numbers are not comparable across executors, so
+            # the stream states which one owned the tool loop.
+            "executor": executor,
             "ceiling": ceiling,
         },
     )

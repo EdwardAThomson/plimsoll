@@ -57,3 +57,10 @@ was noticed under and where it should land instead of the 1a diff.
   item_id, patterns, files; advisory, never blocking) and a §1 note for the
   `item_scope` side table are the operator's to make — SCHEMA.md is the
   contract, "do not rewrite".
+
+- **SCHEMA.md §1 `run` table lacks the `executor` column.** Core-plan-1b 1b-5
+  adds `run.executor TEXT NOT NULL DEFAULT 'loop' CHECK (executor IN
+  ('loop','delegate'))` (schema v7) and an `executor` field to the
+  `run.started` event data — a run's numbers are not comparable across
+  executors. The §1 column row and §3 `run.started` data amendment are the
+  operator's to make — SCHEMA.md is the contract, "do not rewrite".

@@ -26,7 +26,7 @@ from __future__ import annotations
 import json
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -35,7 +35,34 @@ from build_harness import bounds, loop, safety
 from build_harness.loop import StepPayload, StepResult
 from build_harness.turn import Backend, Usage
 
-__all__ = ["DelegateExecutor", "Executor", "LoopExecutor"]
+__all__ = [
+    "API_KEY_ENV_VARS",
+    "DelegateExecutor",
+    "Executor",
+    "LoopExecutor",
+    "select_executor",
+]
+
+# What "an API key or OpenRouter route is configured" means (core-plan-1b
+# 1b-5): the variables llm-backends' Anthropic adapter honors — canonical and
+# legacy — plus the OpenRouter route. A key that is set but empty is not
+# configured; nothing else (model names, base URLs) counts as a route.
+API_KEY_ENV_VARS = ("ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "OPENROUTER_API_KEY")
+
+
+def select_executor(env: Mapping[str, str]) -> str:
+    """``'loop'`` when an API route is configured, ``'delegate'`` otherwise.
+
+    The default executor is a fact about the environment: with a key, the
+    harness can drive the loop itself and keeps every 1a guarantee; without
+    one, ``claude -p`` on a subscription is the only route that can pay for
+    tokens, so the delegate is the honest default rather than a guaranteed
+    transport failure. Pure over ``env`` — callers pass ``os.environ`` (or a
+    test mapping); this never reads the process environment itself.
+    """
+    if any(env.get(key) for key in API_KEY_ENV_VARS):
+        return "loop"
+    return "delegate"
 
 
 @runtime_checkable

@@ -44,6 +44,7 @@ from pathlib import Path
 from build_harness import lifecycle, safety
 from build_harness.db import HARNESS_DIR, ensure_state_dir, open_db
 from build_harness.events import events_path, read_events
+from build_harness.executor import DelegateExecutor, select_executor
 from build_harness.faux_backend import FauxResponse, text_response, tool_call_response
 from build_harness.turn import Backend
 
@@ -83,8 +84,13 @@ def child_argv(
     backend: str = "faux",
     script: str | Path | None = None,
     model: str = "faux-1",
+    executor: str | None = None,
 ) -> list[str]:
-    """The real child entry — absolute paths only (#16b supervisor lesson)."""
+    """The real child entry — absolute paths only (#16b supervisor lesson).
+
+    ``executor=None`` sends no flag: the child selects for itself from its
+    own environment, which is the one the choice must be truthful about.
+    """
     argv = [
         sys.executable,
         "-m",
@@ -101,6 +107,8 @@ def child_argv(
         argv += ["--state-root", str(Path(state_root).resolve())]
     if script is not None:
         argv += ["--script", str(Path(script).resolve())]
+    if executor is not None:
+        argv += ["--executor", executor]
     return argv
 
 
@@ -113,6 +121,7 @@ def start(
     backend: str = "faux",
     script: str | Path | None = None,
     model: str = "faux-1",
+    executor: str | None = None,
     env: dict[str, str] | None = None,
 ) -> int:
     """Spawn the detached loop and return its pid without waiting.
@@ -138,7 +147,7 @@ def start(
             raise ValueError("start needs run_id to build the default child argv")
         argv = child_argv(
             root, run_id, state_root=state_root, backend=backend,
-            script=script, model=model,
+            script=script, model=model, executor=executor,
         )
 
     lock_fd = os.open(lock_path(root), os.O_RDWR | os.O_CREAT, 0o644)
@@ -283,6 +292,27 @@ def _build_backend(kind: str, script: str | None, model: str) -> Backend:
     return LiveBackend(model=model)
 
 
+def _record_executor(conn, run_id: str, executor: str) -> None:
+    """Record the executor choice on the run row (core-plan-1b 1b-5).
+
+    Guarded on the stream, not the row: once ``run.started`` has been
+    emitted, the event has already told the world which executor this run's
+    numbers belong to, and a resume under a different flag (or a changed
+    environment) must not make the row contradict it. Before that first
+    emission the row is still this process's to set.
+    """
+    (count,) = conn.execute(
+        "SELECT COUNT(*) FROM event WHERE run_id = ? AND type = 'run.started'",
+        (run_id,),
+    ).fetchone()
+    if count:
+        return
+    with conn:
+        conn.execute(
+            "UPDATE run SET executor = ? WHERE id = ?", (executor, run_id)
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     """The detached child: open the state, build the backend, drive the run."""
     parser = argparse.ArgumentParser(prog="python -m build_harness.detached")
@@ -296,13 +326,38 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--backend", choices=("faux", "live"), default="faux")
     parser.add_argument("--script", default=None, help="faux backend: JSON response script")
     parser.add_argument("--model", default="faux-1")
+    parser.add_argument(
+        "--executor",
+        choices=("loop", "delegate"),
+        default=None,
+        help="who owns the tool loop (SPEC.md §16); default: 'loop' iff an"
+        " API key or OpenRouter route is configured, else 'delegate'",
+    )
     args = parser.parse_args(argv)
 
     root = Path(args.root)
     state_root = Path(args.state_root) if args.state_root else root
-    backend = _build_backend(args.backend, args.script, args.model)
+    executor_kind = args.executor
+    if executor_kind is None:
+        if args.backend == "faux" and args.script is not None:
+            # A scripted faux backend is a configured route: the loop path
+            # runs it without any key, so the environment has no say.
+            executor_kind = "loop"
+        else:
+            executor_kind = select_executor(os.environ)
+    if executor_kind == "delegate":
+        # The delegate owns the loop; no transport backend exists to build,
+        # and run_item never touches ``backend`` when an executor is given.
+        backend = None
+        executor = DelegateExecutor()
+    else:
+        backend = _build_backend(args.backend, args.script, args.model)
+        # executor=None: run_item builds the default LoopExecutor — the
+        # pre-seam path, byte-identical (test_executor_protocol.py).
+        executor = None
     conn = open_db(state_root)
     try:
+        _record_executor(conn, args.run_id, executor_kind)
         status = lifecycle.run_loop(
             conn,
             events_path(state_root),
@@ -312,6 +367,7 @@ def main(argv: list[str] | None = None) -> int:
             now=int(time.time()),
             model=args.model,
             control_root=state_root,
+            executor=executor,
         )
     finally:
         conn.close()

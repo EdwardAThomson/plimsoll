@@ -13,7 +13,9 @@ event table so its type CHECK admits ``loop.heartbeat`` (core-plan #16b).
 Schema v6 adds ``item_scope`` — optional per-item glob patterns for the
 post-item scope diff (core-plan-1b 1b-4), a side table mirroring ``item_dep``
 and frozen the same way — and rebuilds the event table so its CHECK admits
-``scope.exceeded``.
+``scope.exceeded``. Schema v7 records which executor owned the tool loop
+(core-plan-1b 1b-5): ``run.executor``, defaulting to ``'loop'`` — truthful for
+every pre-seam row, since 1a runs had no other path.
 
 Migration is tracked with ``PRAGMA user_version``: ``open_db`` applies each DDL
 step from the stored version up to ``SCHEMA_VERSION``, so a fresh database is
@@ -25,7 +27,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 HARNESS_DIR = ".harness"
 DB_FILENAME = "state.db"
@@ -368,6 +370,15 @@ DROP TABLE event;
 ALTER TABLE event_new RENAME TO event;
 """
 
+# Schema v7 (core-plan-1b 1b-5): a run's numbers are not comparable across
+# executors, so the run row says which one owned the tool loop. ADD COLUMN
+# with a default keeps existing rows valid, and the default is truthful:
+# every pre-v7 run went through the harness-owned loop.
+_DDL_V7 = """
+ALTER TABLE run ADD COLUMN executor TEXT NOT NULL DEFAULT 'loop'
+  CHECK (executor IN ('loop', 'delegate'));
+"""
+
 _MIGRATIONS: dict[int, str] = {
     1: _DDL_V1,
     2: _DDL_V2,
@@ -375,6 +386,7 @@ _MIGRATIONS: dict[int, str] = {
     4: _DDL_V4,
     5: _DDL_V5,
     6: _DDL_V6,
+    7: _DDL_V7,
 }
 
 TABLES = (

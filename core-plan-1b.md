@@ -88,7 +88,7 @@ boundary, not two `Backend`s:
   item produces none.
   *deps:* 1b-2
 
-- [ ] **1b-5. Executor selection**
+- [x] **1b-5. Executor selection**
   `--executor delegate|loop`, defaulting to `delegate` when no API key or
   OpenRouter route is configured and `loop` when one is. Recorded in `run` and
   in `run.started`, because a run's numbers are not comparable across
