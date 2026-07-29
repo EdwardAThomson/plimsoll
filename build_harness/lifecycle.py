@@ -213,6 +213,17 @@ def _emit_run_started_once(
 # --- the run driver ---------------------------------------------------------
 
 
+def _beat(conn: sqlite3.Connection, path: str | Path, run_id: str) -> None:
+    """``loop.heartbeat`` (core-plan #16b): the loop's own liveness signal.
+
+    Emitted at startup and on every control poll — both the item boundary
+    here and the per-step hook inside ``loop.run_item`` — so a long item
+    still beats continuously. A stale last beat is how ``progress`` and the
+    watcher (#17) tell a dead loop from a quiet one.
+    """
+    append_event(conn, path, run_id, "loop.heartbeat", data={"pid": os.getpid()})
+
+
 def run_loop(
     conn: sqlite3.Connection,
     path: str | Path,
@@ -251,10 +262,16 @@ def run_loop(
     if _run_row(conn, run_id)[0] is not None:
         raise RunAlreadyEnded(f"run {run_id!r} already ended; use a new run")
     _emit_run_started_once(conn, path, run_id)
+    _beat(conn, path, run_id)
     queue.reclaim_stale(conn, path, run_id, now=now, ttl_s=ttl_s)
 
+    def poll_control() -> str | None:
+        # Every control poll beats: polling IS the loop's proof of life.
+        _beat(conn, path, run_id)
+        return read_control(control_root)
+
     while True:
-        verb = read_control(control_root)
+        verb = poll_control()
         if verb == "stop":
             # No item in flight at a boundary, so stop ends the run now —
             # also how an operator resolves a budget/blocked halt.
@@ -288,7 +305,7 @@ def run_loop(
                 root,
                 now=now,
                 model=model,
-                control=lambda: read_control(control_root),
+                control=poll_control,
                 sleep=sleep,
             )
         except bounds.IterationBudgetExhausted:

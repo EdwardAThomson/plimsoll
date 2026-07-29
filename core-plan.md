@@ -150,7 +150,7 @@ Ordering is load-bearing. Do not start an item whose dependencies are unticked.
   killed run's claim is reclaimed on next start with the dead attempt recorded.
   *deps:* 10
 
-- [ ] **16b. Detached operation**
+- [x] **16b. Detached operation**
   *Added 2026-07-29, after the run started — numbering is non-contiguous so
   that existing commit references stay valid.*
   `harness start` must **return immediately and keep running after the invoking

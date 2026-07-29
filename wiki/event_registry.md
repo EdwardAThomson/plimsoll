@@ -31,3 +31,12 @@ Practical consequences when designing a feature that "should emit an event":
 - If a genuinely new alerting condition arises, the fix is a SCHEMA.md
   change (with the operator), never a local addition to `EVENT_TYPES` — the
   schema file is the contract, hand-written on purpose.
+- **When the operator's plan itself mandates a new type** (core-plan #16b
+  added `loop.heartbeat` after SCHEMA.md was written), the addition is
+  legitimate: extend `EVENT_TYPES`, and — because the CHECK is baked into
+  the `event` table's DDL — bump `SCHEMA_VERSION` with a migration that
+  rebuilds the table (create `event_new` from the same generated
+  `_EVENT_TYPE_SQL`, copy, drop, rename; the `event` table carries no
+  indexes or triggers, so nothing else needs recreating). Record the
+  SCHEMA.md §3 doc delta in `LATER.md` for the operator rather than editing
+  the contract. Registry count as of #16b: 22 strings.

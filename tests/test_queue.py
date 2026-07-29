@@ -517,7 +517,7 @@ class TestMigration:
         conn.close()
 
         conn = open_db(tmp_path)
-        assert conn.execute("PRAGMA user_version").fetchone() == (4,)
+        assert conn.execute("PRAGMA user_version").fetchone() == (5,)
         triggers = {
             name
             for (name,) in conn.execute(
@@ -526,6 +526,17 @@ class TestMigration:
             )
         }
         assert triggers == {"trg_attempt_no_delete", "trg_attempt_no_update_ended"}
+        # the v5 rebuild widened the event-type CHECK (core-plan #16b).
+        with conn:
+            conn.execute(
+                "INSERT INTO run (id, prompt, mode, goal, disposition, backend,"
+                " model, started_at) VALUES ('r_mig000000000', 'p', 'closed',"
+                " 'g', 'create', 'faux', 'faux-1', 0)"
+            )
+            conn.execute(
+                "INSERT INTO event (run_id, seq, ts, type) VALUES"
+                " ('r_mig000000000', 0, '2026-07-29T00:00:00.000Z', 'loop.heartbeat')"
+            )
         conn.close()
 
     def test_newer_version_refused(self, tmp_path):

@@ -8,7 +8,8 @@ once ``frozen=1``, no item row may be inserted or deleted and no
 ``statement``/``ordinal``/verify may change, enforced by the storage layer.
 Schema v4 makes the §1 "append-only" comment on ``attempt`` a storage rule:
 no row is ever deleted, and a row is writable only while open — an open
-attempt may be completed once, then it is immutable.
+attempt may be completed once, then it is immutable. Schema v5 rebuilds the
+event table so its type CHECK admits ``loop.heartbeat`` (core-plan #16b).
 
 Migration is tracked with ``PRAGMA user_version``: ``open_db`` applies each DDL
 step from the stored version up to ``SCHEMA_VERSION``, so a fresh database is
@@ -20,7 +21,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 HARNESS_DIR = ".harness"
 DB_FILENAME = "state.db"
@@ -152,8 +153,11 @@ CREATE INDEX idx_assumption_run_id ON assumption(run_id);
 
 # SCHEMA.md §3 event-type registry. The §3 table has 18 rows; three rows name
 # a pair of types (claimed/reclaimed, started/ended, raised/cleared), so the
-# registry holds 21 distinct strings. The event table's CHECK is generated
-# from this tuple so the database and the writer cannot drift apart.
+# registry holds 21 distinct strings — plus ``loop.heartbeat``, required by
+# core-plan #16b (post-SCHEMA addition: the loop's own liveness signal, kept
+# distinct from ``watcher.heartbeat`` so #17 can tell the two processes
+# apart). The event table's CHECK is generated from this tuple so the
+# database and the writer cannot drift apart.
 EVENT_TYPES: tuple[str, ...] = (
     "run.started",
     "run.ended",
@@ -176,6 +180,7 @@ EVENT_TYPES: tuple[str, ...] = (
     "transport.retry",
     "audit.ran",
     "watcher.heartbeat",
+    "loop.heartbeat",
 )
 
 _EVENT_TYPE_SQL = ", ".join(f"'{t}'" for t in EVENT_TYPES)
@@ -289,7 +294,33 @@ BEGIN
 END;
 """
 
-_MIGRATIONS: dict[int, str] = {1: _DDL_V1, 2: _DDL_V2, 3: _DDL_V3, 4: _DDL_V4}
+# Schema v5 admits ``loop.heartbeat`` (core-plan #16b). The type CHECK is
+# baked into the event table, so an existing database needs the table rebuilt
+# against the current registry; a fresh database already got the full registry
+# at its v2 step and this copy is a no-op. Same _EVENT_TYPE_SQL as v2, so the
+# two cannot drift.
+_DDL_V5 = f"""
+CREATE TABLE event_new (
+  run_id  TEXT NOT NULL REFERENCES run(id),
+  seq     INTEGER NOT NULL,               -- monotonic per run, gap-free
+  ts      TEXT NOT NULL,                  -- ISO8601 UTC, millisecond precision
+  type    TEXT NOT NULL CHECK (type IN ({_EVENT_TYPE_SQL})),
+  item_id TEXT,
+  data    TEXT NOT NULL DEFAULT '{{}}',   -- JSON object
+  PRIMARY KEY (run_id, seq)
+);
+INSERT INTO event_new SELECT run_id, seq, ts, type, item_id, data FROM event;
+DROP TABLE event;
+ALTER TABLE event_new RENAME TO event;
+"""
+
+_MIGRATIONS: dict[int, str] = {
+    1: _DDL_V1,
+    2: _DDL_V2,
+    3: _DDL_V3,
+    4: _DDL_V4,
+    5: _DDL_V5,
+}
 
 TABLES = (
     "run",

@@ -1,0 +1,316 @@
+"""Detached operation — ``start`` / ``attach`` and the run lock (core-plan #16b).
+
+The loop's whole purpose is to be left alone: ``start`` returns immediately
+and the run survives the invoking terminal, SSH session, or parent process
+dying. Detachment is ``start_new_session=True`` (a new session with no
+controlling terminal, so the parent's SIGHUP never reaches the child) with
+stdio redirected to ``.harness/run.log``.
+
+Mutual exclusion is an ``fcntl.flock`` on ``.harness/run.lock``, acquired by
+``start`` and inherited by the child via ``pass_fds``. A flock lives on the
+open file description: the parent closes its copy after the spawn, the
+child's inherited fd keeps the lock held for exactly the child's lifetime,
+and any death — including SIGKILL — releases it. So ``start``'s own
+acquisition is the refusal check: no pid-file staleness heuristics, no
+probe-then-spawn race, and a second ``start`` against a live run raises
+``AlreadyRunning``. ``.harness/run.pid`` is informational only — for
+``attach``, the watcher, and humans — never the mutual-exclusion mechanism.
+
+The loop writes ``loop.heartbeat`` to the event stream (emitted in
+``lifecycle.run_loop``); ``heartbeat_status`` is what ``progress`` and the
+watcher (#17) read to tell "working" from "dead" — a killed loop reads as
+*stale*, never as quiet.
+
+The child entry is ``python -m build_harness.detached`` — ``sys.executable``
+is absolute, per the core-plan #16b supervisor lesson (a unit that resolves
+binaries against a login PATH reports active while finding nothing). The
+process boundary is the one place wall-clock time is legitimately read;
+``lifecycle.run_loop`` itself stays parameterized on ``now``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+from build_harness import lifecycle
+from build_harness.db import HARNESS_DIR, ensure_state_dir, open_db
+from build_harness.events import events_path, read_events
+from build_harness.faux_backend import FauxResponse, text_response, tool_call_response
+from build_harness.turn import Backend
+
+PID_FILENAME = "run.pid"
+LOCK_FILENAME = "run.lock"
+LOG_FILENAME = "run.log"
+
+
+class AlreadyRunning(lifecycle.LifecycleError):
+    """A live run holds the worktree's lock — a second loop would corrupt
+    the queue and the tree, so ``start`` refuses instead of launching it."""
+
+
+def pid_path(root: str | Path) -> Path:
+    """Where the last-started loop's pid is recorded (informational)."""
+    return Path(root) / HARNESS_DIR / PID_FILENAME
+
+
+def lock_path(root: str | Path) -> Path:
+    """The run lock file; its flock is the one mutual-exclusion mechanism."""
+    return Path(root) / HARNESS_DIR / LOCK_FILENAME
+
+
+def log_path(root: str | Path) -> Path:
+    """The detached loop's stdout/stderr, appended across restarts."""
+    return Path(root) / HARNESS_DIR / LOG_FILENAME
+
+
+# --- start ------------------------------------------------------------------
+
+
+def child_argv(
+    root: str | Path,
+    run_id: str,
+    *,
+    state_root: str | Path | None = None,
+    backend: str = "faux",
+    script: str | Path | None = None,
+    model: str = "faux-1",
+) -> list[str]:
+    """The real child entry — absolute paths only (#16b supervisor lesson)."""
+    argv = [
+        sys.executable,
+        "-m",
+        "build_harness.detached",
+        str(Path(root).resolve()),
+        "--run-id",
+        run_id,
+        "--backend",
+        backend,
+        "--model",
+        model,
+    ]
+    if state_root is not None:
+        argv += ["--state-root", str(Path(state_root).resolve())]
+    if script is not None:
+        argv += ["--script", str(Path(script).resolve())]
+    return argv
+
+
+def start(
+    root: str | Path,
+    argv: list[str] | None = None,
+    *,
+    run_id: str | None = None,
+    state_root: str | Path | None = None,
+    backend: str = "faux",
+    script: str | Path | None = None,
+    model: str = "faux-1",
+    env: dict[str, str] | None = None,
+) -> int:
+    """Spawn the detached loop and return its pid without waiting.
+
+    Acquires the run lock (raising ``AlreadyRunning`` if a live run holds
+    it), spawns the child in a new session with stdio appended to
+    ``run.log``, hands the lock fd to the child, writes ``run.pid``, and
+    returns. ``argv`` defaults to the real ``-m build_harness.detached``
+    entry built from ``run_id`` (required in that case); tests may pass a
+    stub argv to exercise the detachment mechanics in isolation.
+    """
+    root = Path(root)
+    ensure_state_dir(root / HARNESS_DIR)
+    if argv is None:
+        if run_id is None:
+            raise ValueError("start needs run_id to build the default child argv")
+        argv = child_argv(
+            root, run_id, state_root=state_root, backend=backend,
+            script=script, model=model,
+        )
+
+    lock_fd = os.open(lock_path(root), os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise AlreadyRunning(
+                f"a run already holds {lock_path(root)}; refusing a second loop"
+            ) from None
+        log_fd = os.open(
+            log_path(root), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644
+        )
+        try:
+            proc = subprocess.Popen(
+                argv,
+                cwd=root,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fd,
+                stderr=log_fd,
+                start_new_session=True,
+                pass_fds=(lock_fd,),
+                env=env,
+            )
+        finally:
+            os.close(log_fd)
+    finally:
+        # The child's inherited copy shares the open file description, so
+        # the flock stays held for exactly the child's lifetime; on a spawn
+        # failure this same close releases it.
+        os.close(lock_fd)
+    pid_path(root).write_text(f"{proc.pid}\n", encoding="utf-8")
+    return proc.pid
+
+
+# --- liveness and staleness -------------------------------------------------
+
+
+def last_heartbeat(events_file: str | Path, run_id: str) -> tuple[str, int | None] | None:
+    """The run's last ``loop.heartbeat`` as ``(ts, pid)``, or ``None``."""
+    beats = [
+        e
+        for e in read_events(events_file)
+        if e["run_id"] == run_id and e["type"] == "loop.heartbeat"
+    ]
+    if not beats:
+        return None
+    return beats[-1]["ts"], beats[-1]["data"].get("pid")
+
+
+def heartbeat_status(
+    events_file: str | Path, run_id: str, *, now: int, ttl_s: int
+) -> str:
+    """``'fresh'`` / ``'stale'`` / ``'missing'`` — stale is never quiet.
+
+    A killed loop's last beat ages past ``ttl_s`` and must be reported as
+    *dead*, not read as "nothing happening"; a run that never beat at all is
+    ``'missing'``, a distinct condition. ``now`` is a parameter (project
+    convention); a corrupt stream raises rather than passing as quiet.
+    """
+    beat = last_heartbeat(events_file, run_id)
+    if beat is None:
+        return "missing"
+    ts = datetime.fromisoformat(beat[0]).timestamp()
+    return "fresh" if now - ts <= ttl_s else "stale"
+
+
+def loop_alive(root: str | Path) -> bool:
+    """Whether the recorded pid is a live process (signal 0 probe).
+
+    EPERM means "alive but not ours" — still alive. This composes with
+    ``heartbeat_status`` in the watcher: a live pid with a stale heartbeat
+    is a hung loop, a dead pid is a killed one.
+    """
+    try:
+        pid = int(pid_path(root).read_text(encoding="utf-8").strip())
+    except (FileNotFoundError, ValueError):
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError as exc:
+        return exc.errno == errno.EPERM
+    return True
+
+
+# --- attach -----------------------------------------------------------------
+
+
+def attach(root: str | Path, *, lines: int | None = None) -> str:
+    """Observe a running loop without disturbing it: a read-only log tail.
+
+    Opens ``run.log`` read-only and returns its content (the last ``lines``
+    if given). Writes nothing anywhere — observation must not perturb the
+    run; the event stream is equally observable via ``read_events``.
+    """
+    try:
+        text = log_path(root).read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return ""
+    if lines is None:
+        return text
+    kept = text.splitlines(keepends=True)[-lines:]
+    return "".join(kept)
+
+
+# --- child entry ------------------------------------------------------------
+
+
+def load_faux_script(path: str | Path) -> list[FauxResponse]:
+    """JSON response specs → scripted ``FauxResponse``s for the child.
+
+    Each spec is ``{"text": ...}`` or
+    ``{"tool_calls": [[name, arguments], ...], "text": ...}``, mirroring
+    ``text_response`` / ``tool_call_response`` — the child process cannot be
+    handed Python objects, so the script crosses as data.
+    """
+    specs = json.loads(Path(path).read_text(encoding="utf-8"))
+    responses: list[FauxResponse] = []
+    for spec in specs:
+        if spec.get("tool_calls"):
+            responses.append(
+                tool_call_response(
+                    [(name, arguments) for name, arguments in spec["tool_calls"]],
+                    text=spec.get("text", ""),
+                )
+            )
+        else:
+            responses.append(text_response(spec["text"]))
+    return responses
+
+
+def _build_backend(kind: str, script: str | None, model: str) -> Backend:
+    if kind == "faux":
+        if script is None:
+            raise ValueError("--backend faux needs --script")
+        from build_harness.faux_backend import FauxBackend
+
+        return FauxBackend(script=load_faux_script(script), model=model)
+    # Imported lazily: the live adapter needs a key only when actually used.
+    from build_harness.live_backend import LiveBackend
+
+    return LiveBackend(model=model)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """The detached child: open the state, build the backend, drive the run."""
+    parser = argparse.ArgumentParser(prog="python -m build_harness.detached")
+    parser.add_argument("root", help="worktree root the run builds in")
+    parser.add_argument("--run-id", required=True)
+    parser.add_argument(
+        "--state-root",
+        default=None,
+        help="where .harness/ lives (default: the worktree root)",
+    )
+    parser.add_argument("--backend", choices=("faux", "live"), default="faux")
+    parser.add_argument("--script", default=None, help="faux backend: JSON response script")
+    parser.add_argument("--model", default="faux-1")
+    args = parser.parse_args(argv)
+
+    root = Path(args.root)
+    state_root = Path(args.state_root) if args.state_root else root
+    backend = _build_backend(args.backend, args.script, args.model)
+    conn = open_db(state_root)
+    try:
+        status = lifecycle.run_loop(
+            conn,
+            events_path(state_root),
+            args.run_id,
+            backend,
+            root,
+            now=int(time.time()),
+            model=args.model,
+            control_root=state_root,
+        )
+    finally:
+        conn.close()
+    print(f"run_loop returned {status!r}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

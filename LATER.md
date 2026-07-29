@@ -20,6 +20,13 @@ was noticed under and where it should land instead of the 1a diff.
   → `turn.TransientBackendError`, bounded backoff in `loop.run_step`); the
   other rungs need the live adapter (item 6, currently blocked on a key) and
   a credential/model config surface that 1a does not have.
+- **SCHEMA.md §3 registry lacks `loop.heartbeat`.** Core-plan #16b (added
+  2026-07-29, after SCHEMA.md was written) requires the loop to write its own
+  heartbeat to the event stream, distinct from `watcher.heartbeat`; the type
+  is added to `EVENT_TYPES` in code (`db.py`, schema v5) per §3 rule 1. The
+  SCHEMA.md document is the operator's contract ("do not rewrite") — the §3
+  table amendment (`loop.heartbeat` | pid | loop liveness; staleness = dead,
+  not quiet) is the operator's to make.
 - **Mapping live-backend provider errors onto `turn.TransientBackendError`.**
   `live_backend.py` delegates retry hardening to llm-backends; whatever still
   escapes (429s past its internal retries, 5xx) should be wrapped so
