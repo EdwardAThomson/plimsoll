@@ -66,6 +66,19 @@ def _extract_json(text: str) -> dict[str, Any]:
     raise DelegateBackendError("reply carried no JSON object")
 
 
+# Appended verbatim on the one requery. Names the form rather than repeating
+# the ask, per 1b-9: the first reply proved the instruction was read and the
+# *shape* was the thing missed, so restating "reply with JSON" louder is not
+# the correction — saying what was wrong with the last reply is.
+_REQUERY = (
+    "\n\n---\n"
+    "Your previous reply could not be parsed. It must be ONE JSON object and\n"
+    "nothing else: no prose before or after it, no ``` fence, no explanation,\n"
+    "no trailing commentary. Start the reply with { and end it with }.\n"
+    "If the object would be long, that is expected — emit all of it and stop.\n"
+)
+
+
 def _render(messages: list[dict[str, Any]], tool: dict[str, Any]) -> str:
     """Flatten the seam's history into one prompt asking for the arguments."""
     body = "\n\n".join(
@@ -102,6 +115,48 @@ class DelegateBackend:
             # model to choose, which is what DelegateExecutor is for.
             raise DelegateBackendError(f"expected exactly 1 tool, got {len(tools)}")
         tool = tools[0]
+        prompt = _render(messages, tools[0])
+        report = self._ask(prompt)
+        try:
+            arguments = _extract_json(str(report.get("result") or ""))
+        except DelegateBackendError:
+            # 1b-9's rule, which the loop's step path has and this one did not:
+            # an extraction that yields nothing is an error, so requery once
+            # naming the form, and if that fails too keep the raw on record.
+            # A crash that discards the reply destroys the only artifact that
+            # says whether the model refused, wrapped it in prose, or ran out
+            # of room mid-object — three failures with the same traceback.
+            first, first_report = str(report.get("result") or ""), report
+            report = self._ask(prompt + _REQUERY)
+            try:
+                arguments = _extract_json(str(report.get("result") or ""))
+            except DelegateBackendError as exc:
+                path = self._record(tool["name"], first_report, report)
+                raise DelegateBackendError(
+                    f"no JSON object from {tool['name']} after one requery"
+                    f" (replies of {len(first)} and"
+                    f" {len(str(report.get('result') or ''))} chars, both on"
+                    f" record at {path})"
+                ) from exc
+            # The requery's tokens are real and the first attempt's were spent
+            # whatever the reply was worth (§12 price honesty): report both.
+            return Response(
+                text="",
+                tool_calls=(
+                    ToolCall(id="delegate-1", name=tool["name"], arguments=arguments),
+                ),
+                finish_reason="tool_calls",
+                usage=_add(_usage(first_report), _usage(report)),
+            )
+        return Response(
+            text="",
+            tool_calls=(ToolCall(id="delegate-1", name=tool["name"], arguments=arguments),),
+            finish_reason="tool_calls",
+            usage=_usage(report),
+        )
+
+    def _ask(self, prompt: str) -> dict[str, Any]:
+        """One `claude -p` call, returning the parsed CLI report."""
         argv = [
             self.claude_bin,
             "-p",
@@ -114,7 +169,7 @@ class DelegateBackend:
             proc = subprocess.run(
                 argv,
                 cwd=self.cwd,
-                input=_render(messages, tool),
+                input=prompt,
                 env=safety.delegate_env(),
                 capture_output=True,
                 text=True,
@@ -127,16 +182,44 @@ class DelegateBackend:
                 f"{self.claude_bin} exited {proc.returncode}: {proc.stderr.strip()[:400]}"
             )
         try:
-            report = json.loads(proc.stdout)
+            report: dict[str, Any] = json.loads(proc.stdout)
         except ValueError as exc:
             raise DelegateBackendError("CLI did not return a JSON report") from exc
-        arguments = _extract_json(str(report.get("result") or ""))
-        return Response(
-            text="",
-            tool_calls=(ToolCall(id="delegate-1", name=tool["name"], arguments=arguments),),
-            finish_reason="tool_calls",
-            usage=_usage(report),
-        )
+        return report
+
+    def _record(
+        self, tool_name: str, first: dict[str, Any], second: dict[str, Any]
+    ) -> Path:
+        """Both unparseable replies to a file, with the CLI's own verdict.
+
+        `subtype` and `is_error` are the CLI's account of how the turn ended —
+        a reply cut off by a limit and a reply that was prose look identical
+        in `result` alone.
+        """
+        root = Path(self.cwd) if self.cwd is not None else Path.cwd()
+        target = root / ".harness" / f"delegate-raw-{tool_name}.txt"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        blocks = []
+        for label, report in (("first", first), ("requery", second)):
+            blocks.append(
+                f"===== {label}: subtype={report.get('subtype')!r}"
+                f" is_error={report.get('is_error')!r}"
+                f" num_turns={report.get('num_turns')!r} =====\n"
+                f"{report.get('result')}"
+            )
+        target.write_text("\n\n".join(blocks), encoding="utf-8")
+        return target
+
+
+def _add(first: Usage, second: Usage) -> Usage:
+    """Sum two calls' usage, keeping NULL cost null rather than zero (1b-15)."""
+    costs = [u.cost_usd for u in (first, second) if u.cost_usd is not None]
+    return Usage(
+        prompt_tokens=first.prompt_tokens + second.prompt_tokens,
+        completion_tokens=first.completion_tokens + second.completion_tokens,
+        cost_usd=sum(costs) if costs else None,
+        model=second.model,
+    )
 
 
 def _usage(report: dict[str, Any]) -> Usage:
