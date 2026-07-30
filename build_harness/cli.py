@@ -263,15 +263,20 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def cmd_progress(args: argparse.Namespace) -> int:
+    """The operator's window on a detached run (SPEC.md §7).
+
+    A thin delegation to `progress.main`, which owns §7's fail-loudly rule: a
+    monitor that cannot reach the state it watches reports FAIL rather than
+    printing nothing, because "nothing happened" and "I cannot see" must not
+    look alike. This wrapper previously called a `progress.render` that does
+    not exist and passed a `run_id` the renderer has no parameter for, so
+    every invocation raised — the operator's only view of a detached run,
+    broken in the one command that has no test.
+    """
     from build_harness import progress
 
     root = Path(args.directory).expanduser().resolve()
-    conn = open_db(root)
-    try:
-        print(progress.render(conn, run_id=args.run_id))
-    finally:
-        conn.close()
-    return 0
+    return progress.main([str(root)])
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -300,7 +305,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     prog = sub.add_parser("progress", help="what a run has done")
     prog.add_argument("directory")
-    prog.add_argument("--run-id", default=None)
+    # No --run-id: `render_progress` reports the latest run in the database and
+    # takes no run selector, so the flag advertised a capability that did not
+    # exist. It never worked — the command raised before reaching it.
     prog.set_defaults(func=cmd_progress)
 
     return parser

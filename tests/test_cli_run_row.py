@@ -105,3 +105,36 @@ def test_executor_check_constraint_still_bites(conn):
     with pytest.raises(sqlite3.IntegrityError):
         conn.execute("UPDATE run SET executor = 'delagate' WHERE id = ?", (RUN_ID,))
     assert _row(conn)[3] == "delegate"
+
+
+def test_harness_progress_renders_instead_of_raising(tmp_path, capsys):
+    """`harness progress` is the operator's only view of a detached run (§7).
+
+    It called a `progress.render` that does not exist and passed a `run_id`
+    the renderer has no parameter for, so every invocation raised — broken in
+    the one command with no test. A detached run was therefore unobservable,
+    which is the failure SPEC.md §7 is named after.
+    """
+    from build_harness.cli import main
+
+    conn = open_db(tmp_path)
+    try:
+        _insert(conn, executor_kind="delegate")
+    finally:
+        conn.close()
+
+    assert main(["progress", str(tmp_path)]) == 0
+    assert RUN_ID in capsys.readouterr().out
+
+
+def test_harness_progress_fails_loudly_with_no_state(tmp_path, capsys):
+    """The negative control: cannot-see must not look like nothing-happened.
+
+    A monitor that prints nothing on an unreachable database is the exact
+    failure §7 calls out, so absence has to be an error with a message, not
+    an empty report and exit 0.
+    """
+    from build_harness.cli import main
+
+    assert main(["progress", str(tmp_path / "never-ran")]) == 1
+    assert "FAIL" in capsys.readouterr().err
