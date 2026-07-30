@@ -215,22 +215,36 @@ def heartbeat_status(
     return "fresh" if now - ts <= ttl_s else "stale"
 
 
-def loop_alive(root: str | Path) -> bool:
-    """Whether the recorded pid is a live process (signal 0 probe).
+def recorded_pid(root: str | Path) -> int | None:
+    """The pid in ``run.pid``, or ``None`` if unrecorded or unreadable.
 
-    EPERM means "alive but not ours" — still alive. This composes with
-    ``heartbeat_status`` in the watcher: a live pid with a stale heartbeat
-    is a hung loop, a dead pid is a killed one.
+    Split out of ``loop_alive`` so a monitor can *name* the pid it found
+    dead. "The loop is not running" and "the loop is not running, pid 1375"
+    are different messages to an operator holding a terminal.
     """
     try:
-        pid = int(pid_path(root).read_text(encoding="utf-8").strip())
-    except (FileNotFoundError, ValueError):
-        return False
+        return int(pid_path(root).read_text(encoding="utf-8").strip())
+    except (FileNotFoundError, ValueError, OSError):
+        return None
+
+
+def pid_alive(pid: int) -> bool:
+    """Signal-0 probe. EPERM means "alive but not ours" — still alive."""
     try:
         os.kill(pid, 0)
     except OSError as exc:
         return exc.errno == errno.EPERM
     return True
+
+
+def loop_alive(root: str | Path) -> bool:
+    """Whether the recorded pid is a live process (signal 0 probe).
+
+    This composes with ``heartbeat_status`` in the watcher: a live pid with
+    a stale heartbeat is a hung loop, a dead pid is a killed one.
+    """
+    pid = recorded_pid(root)
+    return pid is not None and pid_alive(pid)
 
 
 # --- attach -----------------------------------------------------------------

@@ -77,6 +77,32 @@ is safe only because both call sites already validate every field. If a
 stronger channel is ever needed, that is where to look.
 
 
+## The run preamble is expensive and cannot be resumed
+
+Found 2026-07-30, by a power cut. Run `r_abe87faeb35f` had completed SURVEY
+and INTERPRET and written `SPEC.md` and `ASSUMPTIONS.md`; the machine died
+inside PLAN. What survived was zero items, zero events, no commit, and a `run`
+row with nothing under it. The whole preamble had to be paid again.
+
+SURVEY → INTERPRET → PLAN is the one stretch of a run with no checkpoint in
+it. Every later interruption is cheap because the frozen checklist and the
+per-item commits are on disk: `detached.main --run-id` picks the run back up
+and the queue hands out the next unclaimed item. Before the freeze there is
+nothing to pick up — PLAN emits the entire checklist in a single tool call, so
+it has either happened or it has not.
+
+The obvious repair is to commit `SPEC.md` and `ASSUMPTIONS.md` as soon as
+INTERPRET returns rather than waiting for `_commit_preamble` after PLAN, and
+to let `harness run --run-id <existing>` resume from whichever preamble stage
+last completed. That saves the INTERPRET call and, more importantly, saves the
+*interpretation* — the artifact SPEC.md §1 asks the operator to read before
+anything else. Re-running INTERPRET does not reproduce it, it produces a new
+one, so an operator who has already read and accepted a spec loses that
+acceptance to an unrelated crash.
+
+Not urgent while runs are short. It gets worse in proportion to how long the
+preamble takes, and PLAN is the most expensive single call in the system.
+
 ## A frozen verify that is wrong has no correction path
 
 Found 2026-07-29 on the first real `harness run`. PLAN authored a verify

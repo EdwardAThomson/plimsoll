@@ -12,6 +12,16 @@ is worse than no number at all, so an open rendering never contains one.
 
 Every monitor fails loudly (SPEC §7): a missing or empty state database is an
 explicit error and a non-zero exit, never an empty-looking report.
+
+That rule covered the database and not the loop. Every line here is read out
+of SQLite, and SQLite records what the loop last *wrote* — so a run whose
+process is gone rendered exactly as a working one, down to
+``current: #0 … (running)``. A power cut proved it: the report went on
+describing a run with no process behind it. "The loop wrote 'running' at some
+point" and "the loop is running" are different claims, and only the second is
+what an operator reads this for. So liveness is probed — pid and heartbeat,
+not the database — and a state word that the process contradicts is marked
+stale rather than printed as news.
 """
 
 from __future__ import annotations
@@ -22,14 +32,25 @@ import sys
 import time
 from datetime import UTC, datetime
 
-from build_harness import safety
+from build_harness import detached, safety
 from build_harness.db import db_path, open_db
+from build_harness.events import events_path
 
 # Attempt costs are NULL on subscription backends (SCHEMA.md §1); a NULL cost
 # renders as this marker, never as $0 — zero is a claim, absence is not.
 UNMETERED = "unmetered"
 
 _TERMINAL_STATES = ("done", "failed", "abandoned")
+
+# States whose word implies something is happening *now*. When the loop is
+# gone these are records of the past, and saying so is the whole point.
+_LIVE_STATES = ("running", "verifying")
+
+# How old the last `loop.heartbeat` may be before a live pid reads as hung.
+# The loop beats at startup and every control poll, so a gap this size is not
+# a quiet moment. Matches lifecycle.CLAIM_TTL_S, the window after which the
+# loop's own startup reclaims a claim it assumes was abandoned.
+HEARTBEAT_TTL_S = 300
 
 
 def _rows(conn: sqlite3.Connection, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
@@ -87,11 +108,53 @@ def _latest_run(conn: sqlite3.Connection) -> sqlite3.Row:
     return runs[0]
 
 
-def _header(run: sqlite3.Row) -> list[str]:
+def loop_liveness(run: sqlite3.Row, root: str, now: float) -> tuple[bool, str]:
+    """``(alive, description)`` for the loop behind this run.
+
+    Probed, never read off the run row: the row says what the loop last
+    wrote, which is exactly what a dead loop leaves behind. ``alive`` is the
+    pid answer alone — a hung loop is still a process, and the caller uses
+    the flag to decide whether an item's ``running`` is news or residue.
+    """
+    pid = detached.recorded_pid(root)
+    ended = run["ended_at"] is not None
+    if pid is None:
+        if ended:
+            return False, "not running (run ended)"
+        # No pid file: an in-process run, or a detached one that never got
+        # far enough to record. Either way we do not know, and guessing
+        # "running" here is the failure this function exists to prevent.
+        return False, "unknown — no pid recorded in .harness/run.pid"
+    if not detached.pid_alive(pid):
+        if ended:
+            return False, f"not running (run ended; pid {pid} gone)"
+        return False, (
+            f"DEAD — pid {pid} is gone and the run recorded no ending."
+            " Whatever it was doing stopped without saying so"
+        )
+    if ended:
+        return True, f"pid {pid} is still alive though the run recorded an ending"
+    beat = detached.last_heartbeat(events_path(root), run["id"])
+    if beat is None:
+        return True, f"running (pid {pid}, no heartbeat yet)"
+    age = now - datetime.fromisoformat(beat[0]).timestamp()
+    if age > HEARTBEAT_TTL_S:
+        return True, (
+            f"HUNG — pid {pid} is alive but its last heartbeat was"
+            f" {_fmt_duration(age)} ago"
+        )
+    return True, f"running (pid {pid}, last heartbeat {_fmt_duration(age)} ago)"
+
+
+def _header(run: sqlite3.Row, root: str | None, now: float) -> list[str]:
     lines = [f"run {run['id']} ({run['mode']})", f"goal: {run['goal']}"]
     lines.append(f"started: {_fmt_ts(run['started_at'])}")
     if run["ended_at"] is not None:
         lines.append(f"ended: {_fmt_ts(run['ended_at'])} ({run['end_reason']})")
+    if root is not None:
+        # Omitted rather than guessed when there is no root to probe, the same
+        # way the last-commit line is omitted without a repo.
+        lines.append(f"loop: {loop_liveness(run, root, now)[1]}")
     return lines
 
 
@@ -132,11 +195,22 @@ def _last_verification_line(conn: sqlite3.Connection, run_id: str) -> str:
     )
 
 
+def _stale_suffix(state: str, alive: bool | None) -> str:
+    """Mark a live-sounding state that no live process stands behind."""
+    if alive is False and state in _LIVE_STATES:
+        return f" ({state} — stale: no loop is running)"
+    return f" ({state})"
+
+
 def _render_closed(
-    conn: sqlite3.Connection, run: sqlite3.Row, now: float, git_root: str | None
+    conn: sqlite3.Connection,
+    run: sqlite3.Row,
+    now: float,
+    git_root: str | None,
+    alive: bool | None = None,
 ) -> str:
     run_id = run["id"]
-    lines = _header(run)
+    lines = _header(run, git_root, now)
     lines.append("")
 
     items = _rows(
@@ -146,10 +220,13 @@ def _render_closed(
     )
     done = sum(1 for i in items if i["state"] == "done")
     lines.append(f"items done/total: {done}/{len(items)}")
-    current = [i for i in items if i["state"] in ("running", "verifying")]
+    current = [i for i in items if i["state"] in _LIVE_STATES]
     if current:
         c = current[0]
-        lines.append(f"current: #{c['ordinal']} {c['statement']} ({c['state']})")
+        lines.append(
+            f"current: #{c['ordinal']} {c['statement']}"
+            f"{_stale_suffix(c['state'], alive)}"
+        )
     else:
         lines.append("current: none")
     nxt = [i for i in items if i["state"] == "ready"] or [
@@ -201,11 +278,17 @@ def _render_closed(
     return "\n".join(lines) + "\n"
 
 
-def _render_open(conn: sqlite3.Connection, run: sqlite3.Row, now: float) -> str:
+def _render_open(
+    conn: sqlite3.Connection,
+    run: sqlite3.Row,
+    now: float,
+    root: str | None = None,
+    alive: bool | None = None,
+) -> str:
     # No done/total, no percentage, no estimate anywhere in this rendering:
     # the denominator is invented by the thing being measured (SPEC §7).
     run_id = run["id"]
-    lines = _header(run)
+    lines = _header(run, root, now)
     lines.append("")
 
     established = _rows(
@@ -248,7 +331,10 @@ def _render_open(conn: sqlite3.Connection, run: sqlite3.Row, now: float) -> str:
     if frontier:
         lines.append("frontier:")
         for i in frontier:
-            lines.append(f"  - #{i['ordinal']} {i['statement']} ({i['state']})")
+            lines.append(
+                f"  - #{i['ordinal']} {i['statement']}"
+                f"{_stale_suffix(i['state'], alive)}"
+            )
             if i["bears_on"]:
                 lines.append(f"    bears on goal: {i['bears_on']}")
     else:
@@ -296,14 +382,17 @@ def render_progress(
     """Render the latest run's progress report, dispatching on ``run.mode``.
 
     ``now`` is injectable for window arithmetic in tests; ``git_root=None``
-    omits the last-commit line rather than probing a repo that may not exist.
+    omits the last-commit *and* the liveness line rather than probing a repo
+    or a pid file that may not exist. It is the run root either way — the
+    same directory holds ``.git`` and ``.harness``.
     """
     if now is None:
         now = time.time()
     run = _latest_run(conn)
+    alive = None if git_root is None else loop_liveness(run, git_root, now)[0]
     if run["mode"] == "open":
-        return _render_open(conn, run, now)
-    return _render_closed(conn, run, now, git_root)
+        return _render_open(conn, run, now, git_root, alive)
+    return _render_closed(conn, run, now, git_root, alive)
 
 
 def main(argv: list[str] | None = None) -> int:

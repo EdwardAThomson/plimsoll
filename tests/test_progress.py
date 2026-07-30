@@ -290,3 +290,182 @@ class TestCommand:
     def test_usage_error(self, capsys):
         assert main([]) == 1
         assert "usage:" in capsys.readouterr().err
+
+
+# --- loop liveness ------------------------------------------------------------
+#
+# Every line above this point is read out of SQLite, and SQLite records what
+# the loop last *wrote*. A power cut proved what that costs: the report kept
+# describing a run whose process was gone, down to `current: #0 … (running)`.
+# "The loop wrote 'running'" and "the loop is running" are different claims.
+
+
+def _detach(root, pid: int) -> None:
+    """Write the pid file `start` writes, without starting anything."""
+    harness = root / ".harness"
+    harness.mkdir(parents=True, exist_ok=True)
+    (harness / "run.pid").write_text(f"{pid}\n", encoding="utf-8")
+
+
+def _dead_pid() -> int:
+    """A pid that has certainly exited: a child we spawned and reaped."""
+    import subprocess
+
+    proc = subprocess.Popen(["true"])
+    proc.wait()
+    return proc.pid
+
+
+def _beat(root, at: float, seq: int = 0) -> None:
+    """One `loop.heartbeat` line at a chosen time.
+
+    Written directly rather than through `append_event`, which stamps its own
+    `ts` — the age of the beat is the variable under test here.
+    """
+    import json
+    import os
+    from datetime import UTC, datetime
+
+    from build_harness.events import events_path
+
+    envelope = {
+        "ts": datetime.fromtimestamp(at, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "run_id": RUN_ID,
+        "seq": seq,
+        "type": "loop.heartbeat",
+        "item_id": None,
+        "data": {"pid": os.getpid()},
+    }
+    path = events_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(envelope, separators=(",", ":")) + "\n")
+
+
+@pytest.fixture
+def running_run(tmp_path):
+    """A closed run whose item #0 is recorded `running`."""
+    conn = open_db(tmp_path)
+    with conn:
+        _mk_run(conn, mode="closed", goal="ship it")
+        # A `running` item must carry a claim (db.py enforces it): the
+        # invariant that makes "running" mean a worker holds this item.
+        _mk_item(conn, "i_0", 0, state="running", claim_id="c_0",
+                 heartbeat_at=NOW - 60)
+        _mk_item(conn, "i_1", 1, state="pending")
+    yield conn, tmp_path
+    conn.close()
+
+
+def test_dead_loop_is_reported_dead_not_running(running_run):
+    """The regression: a gone process must not render as a working run."""
+    conn, root = running_run
+    _detach(root, _dead_pid())
+    out = render_progress(conn, now=NOW, git_root=str(root))
+    assert "DEAD" in out
+    assert "recorded no ending" in out
+
+
+def test_dead_loop_marks_the_running_item_stale(running_run):
+    """`current: … (running)` is the line an operator actually reads."""
+    conn, root = running_run
+    _detach(root, _dead_pid())
+    out = render_progress(conn, now=NOW, git_root=str(root))
+    assert "stale: no loop is running" in out
+    # The bare word must not stand unqualified anywhere in the report.
+    assert "(running)" not in out
+
+
+def test_live_loop_reports_running_with_its_pid(running_run):
+    """The negative control: a live loop must not be called dead.
+
+    A liveness check that always said DEAD would also stop the report lying
+    about dead runs — by making it lie about live ones instead. `os.getpid()`
+    is the one pid guaranteed alive while this test runs.
+    """
+    import os
+
+    conn, root = running_run
+    _detach(root, os.getpid())
+    out = render_progress(conn, now=NOW, git_root=str(root))
+    assert "DEAD" not in out
+    assert f"pid {os.getpid()}" in out
+    assert "stale" not in out
+    assert "(running)" in out
+
+
+def test_live_pid_with_an_old_heartbeat_reads_as_hung(running_run):
+    """Alive and stuck is a third state, distinct from dead and from working."""
+    import os
+
+    from build_harness.progress import HEARTBEAT_TTL_S
+
+    conn, root = running_run
+    _detach(root, os.getpid())
+    _beat(root, NOW - HEARTBEAT_TTL_S - 60)
+    out = render_progress(conn, now=NOW, git_root=str(root))
+    assert "HUNG" in out
+    assert "DEAD" not in out
+
+
+def test_fresh_heartbeat_reads_as_running(running_run):
+    """The negative control on the TTL: a recent beat is not stale."""
+    import os
+
+    conn, root = running_run
+    _detach(root, os.getpid())
+    _beat(root, NOW - 5)
+    out = render_progress(conn, now=NOW, git_root=str(root))
+    assert "HUNG" not in out
+    assert "last heartbeat" in out
+
+
+def test_no_pid_file_is_unknown_not_running(running_run):
+    """The power-cut case: died before detaching, so nothing was recorded.
+
+    Absence of evidence must render as absence of evidence — the same rule
+    §7 already applies to an unreachable database.
+    """
+    conn, root = running_run
+    out = render_progress(conn, now=NOW, git_root=str(root))
+    assert "unknown" in out
+    assert "no pid recorded" in out
+    assert "DEAD" not in out
+
+
+def test_ended_run_with_a_dead_pid_is_not_alarming(running_run):
+    """A run that finished and stopped is the normal case, not a fault."""
+    conn, root = running_run
+    with conn:
+        conn.execute(
+            "UPDATE run SET ended_at = ?, end_reason = 'goal_verified' WHERE id = ?",
+            (NOW - 10, RUN_ID),
+        )
+    _detach(root, _dead_pid())
+    out = render_progress(conn, now=NOW, git_root=str(root))
+    assert "DEAD" not in out
+    assert "run ended" in out
+
+
+def test_no_root_omits_the_liveness_line_rather_than_guessing(running_run):
+    """Nothing to probe means say nothing, exactly as with the commit line."""
+    conn, _ = running_run
+    out = render_progress(conn, now=NOW)
+    assert "loop:" not in out
+    assert "DEAD" not in out
+
+
+def test_open_mode_frontier_marks_stale_states_too(tmp_path):
+    """The open rendering reads the same states and needs the same honesty."""
+    conn = open_db(tmp_path)
+    try:
+        with conn:
+            _mk_run(conn, mode="open", goal="find out")
+            _mk_item(conn, "i_0", 0, state="running", bears_on="the question",
+                     claim_id="c_0", heartbeat_at=NOW - 60)
+        _detach(tmp_path, _dead_pid())
+        out = render_progress(conn, now=NOW, git_root=str(tmp_path))
+        assert "stale: no loop is running" in out
+        assert "DEAD" in out
+    finally:
+        conn.close()
