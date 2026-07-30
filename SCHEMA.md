@@ -135,7 +135,8 @@ CREATE TABLE attempt (                   -- append-only. [Hermes] task_runs
   ended_at    INTEGER,
   outcome     TEXT CHECK (outcome IN ('ok','failed','abandoned','reclaimed')),
   error       TEXT,
-  model       TEXT,
+  model       TEXT,                      -- intent: what was asked for
+  model_served TEXT,                     -- observation: what answered; NULL if unreported
   input_tokens  INTEGER,
   output_tokens INTEGER,
   cost_usd    REAL,                      -- NULL on subscription backends, and that is correct
@@ -144,6 +145,24 @@ CREATE TABLE attempt (                   -- append-only. [Hermes] task_runs
   UNIQUE (item_id, seq)
 );
 ```
+
+`model` and `model_served` are two facts, not one field written twice. `model`
+is written when the attempt opens, from configuration, before any call has
+happened: it can only ever record what was *asked for*. `model_served` is read
+back off the response. They were one column until a delegate run recorded
+`model='opus'` for every attempt, which is the CLI alias that was requested and
+says nothing about what answered, so a model silently resolving elsewhere would
+have left no trace in the column whose entire purpose is making runs comparable.
+
+`model_served` is **NULL when the backend reports nothing**, and is never
+backfilled from `model`. An unreported model is not evidence that the requested
+one served, and a copy of the request sitting in the observation column would
+read as confirmation while carrying no information — the same rule as `cost_usd`
+on a subscription backend, where absence is recorded as absence. Where a §4
+rung-4 fallback carried one attempt across models, every distinct id is kept,
+comma separated: "which model did this attempt use" genuinely has more than one
+answer there, and picking a winner would hide the failover the ladder exists to
+survive.
 
 `transport_retries` is separate from `seq` deliberately. A rate limit must never
 consume one of an item's two attempts (§4) — count them apart, and surface them

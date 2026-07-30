@@ -425,6 +425,7 @@ def release(
     input_tokens: int | None = None,
     output_tokens: int | None = None,
     transport_retries: int = 0,
+    model_served: str | None = None,
 ) -> None:
     """``running``/``verifying`` → ``ready`` on request — pause's queue half,
     and transport exhaustion's (§4, 1b-8).
@@ -520,8 +521,17 @@ def end_attempt(
     cost_usd: float | None = None,
     wall_ms: int | None = None,
     transport_retries: int = 0,
+    model_served: str | None = None,
 ) -> None:
-    """Complete an open attempt — once; a completed row is immutable (db v4)."""
+    """Complete an open attempt — once; a completed row is immutable (db v4).
+
+    ``model_served`` is what actually answered, as distinct from ``model``,
+    which is what was asked for and was written at attempt start before any
+    call happened. It stays NULL when the backend reports nothing: an
+    unreported model is not evidence that the requested one served, and
+    backfilling intent into the observation column would erase the only
+    signal that could ever show a silent substitution.
+    """
     if outcome not in ATTEMPT_OUTCOMES:
         raise ValueError(f"outcome must be one of {ATTEMPT_OUTCOMES}, got {outcome!r}")
     row = conn.execute(
@@ -539,7 +549,7 @@ def end_attempt(
         conn.execute(
             "UPDATE attempt SET ended_at = ?, outcome = ?, error = ?,"
             " input_tokens = ?, output_tokens = ?, cost_usd = ?, wall_ms = ?,"
-            " transport_retries = ? WHERE id = ?",
+            " transport_retries = ?, model_served = ? WHERE id = ?",
             (
                 ended_at,
                 outcome,
@@ -549,6 +559,7 @@ def end_attempt(
                 cost_usd,
                 wall_ms,
                 transport_retries,
+                model_served,
                 attempt_id,
             ),
         )
@@ -600,6 +611,7 @@ def record_success(
     input_tokens: int | None = None,
     output_tokens: int | None = None,
     transport_retries: int = 0,
+    model_served: str | None = None,
 ) -> None:
     """``verifying`` → ``done``; the ONLY clear of ``consecutive_failures``.
 
@@ -617,6 +629,7 @@ def record_success(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         transport_retries=transport_retries,
+        model_served=model_served,
     )
     _set_state(
         conn,

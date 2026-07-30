@@ -27,7 +27,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 HARNESS_DIR = ".harness"
 DB_FILENAME = "state.db"
@@ -100,7 +100,7 @@ CREATE TABLE attempt (                   -- append-only
   ended_at    INTEGER,
   outcome     TEXT CHECK (outcome IN ('ok','failed','abandoned','reclaimed')),
   error       TEXT,
-  model       TEXT,
+  model       TEXT,                      -- intent; v10 adds observed alongside
   input_tokens  INTEGER,
   output_tokens INTEGER,
   cost_usd    REAL,                      -- NULL on subscription backends
@@ -403,6 +403,21 @@ ALTER TABLE event_new RENAME TO event;
 
 _DDL_V9 = _DDL_V8  # same rebuild: the CHECK is interpolated from EVENT_TYPES
 
+# Schema v10: `attempt.model` recorded what was *asked for*, never what
+# answered. The row is written at attempt start from the configured value,
+# before any call happens, so on the delegate path it held the CLI alias
+# ('opus') and nothing anywhere recorded the id that actually served. A model
+# silently resolving to something else would leave no trace, and the column
+# exists precisely so runs are comparable.
+#
+# So the two are now separate facts rather than one field doing both jobs
+# badly: `model` stays intent, `model_served` is observation. NULL where the
+# backend reports nothing, never backfilled from intent, because a guess that
+# agrees with the request is exactly the failure this splits apart.
+_DDL_V10 = """
+ALTER TABLE attempt ADD COLUMN model_served TEXT;
+"""
+
 _MIGRATIONS: dict[int, str] = {
     1: _DDL_V1,
     2: _DDL_V2,
@@ -413,6 +428,7 @@ _MIGRATIONS: dict[int, str] = {
     7: _DDL_V7,
     8: _DDL_V8,
     9: _DDL_V9,
+    10: _DDL_V10,
 }
 
 TABLES = (

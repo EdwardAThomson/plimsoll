@@ -805,6 +805,28 @@ def _attempt_cost(usages: list[Usage]) -> float | None:
     return sum(metered)
 
 
+def _served_model(usages: list[Usage]) -> str | None:
+    """What actually answered, as opposed to what was asked for.
+
+    ``attempt.model`` is written at attempt start from the configured value,
+    before any call happens, so on the delegate path it held the CLI alias
+    ('opus') and nothing recorded the id that served. A model silently
+    resolving elsewhere left no trace, in the column whose whole purpose is
+    making runs comparable.
+
+    ``None`` when nothing reported one: an unreported model is not evidence
+    that the requested one served, and filling intent in here would erase the
+    only signal a substitution could ever produce.
+
+    Where an attempt crossed models (a §4 rung-4 fallback), every distinct id
+    is kept, comma separated, rather than one winning. "Which model did this
+    attempt use" has more than one true answer there, and picking a favourite
+    would hide exactly the event the fallback exists to survive.
+    """
+    seen = dict.fromkeys(u.model for u in usages if u.model)
+    return ", ".join(seen) or None
+
+
 def _tick(
     conn: sqlite3.Connection,
     path: str | Path,
@@ -816,6 +838,7 @@ def _tick(
     input_tokens: int,
     output_tokens: int,
     transport_retries: int = 0,
+    model_served: str | None = None,
 ) -> None:
     """The single path from verify-passed to done; runs only behind a gate
     verdict of ``ok`` (core-plan #12)."""
@@ -829,6 +852,7 @@ def _tick(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         transport_retries=transport_retries,
+        model_served=model_served,
     )
 
 
@@ -1155,6 +1179,7 @@ def run_item(
             input_tokens=sum(u.prompt_tokens for u in usages),
             output_tokens=sum(u.completion_tokens for u in usages),
             transport_retries=transport,
+            model_served=_served_model(usages),
         )
         return "paused"
 
@@ -1175,6 +1200,7 @@ def run_item(
             input_tokens=sum(u.prompt_tokens for u in usages),
             output_tokens=sum(u.completion_tokens for u in usages),
             transport_retries=transport,
+            model_served=_served_model(usages),
         )
         return "transport_exhausted"
 
@@ -1374,6 +1400,7 @@ def run_item(
         input_tokens=sum(u.prompt_tokens for u in usages),
         output_tokens=sum(u.completion_tokens for u in usages),
         transport_retries=transport,
+        model_served=_served_model(usages),
     )
     info = commit_item(root, item_id, statement, body=commit_step.text)
     append_event(
