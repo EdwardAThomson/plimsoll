@@ -229,12 +229,31 @@ def recorded_pid(root: str | Path) -> int | None:
 
 
 def pid_alive(pid: int) -> bool:
-    """Signal-0 probe. EPERM means "alive but not ours" — still alive."""
+    """Signal-0 probe, with zombies counted as dead.
+
+    EPERM means "alive but not ours" — still alive. A zombie is the opposite
+    case: ``kill(pid, 0)`` succeeds because the pid is still allocated, but
+    the process has exited and is only waiting to be reaped. Its loop is not
+    running, and a monitor that says otherwise is the failure §7 is named
+    after. This bites whenever the spawning process outlives the child
+    without waiting on it; a detached run is reparented to init and reaped
+    promptly, but nothing guarantees that ordering.
+    """
     try:
         os.kill(pid, 0)
     except OSError as exc:
         return exc.errno == errno.EPERM
-    return True
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        # No procfs, or the process vanished between the two probes. Fall
+        # back to what the signal said rather than inventing a verdict.
+        return True
+    # Field 3 is the state code, and the fields before it include the comm in
+    # parentheses, which may itself contain spaces — so split after the last
+    # ')' rather than on whitespace from the start.
+    _, _, rest = stat.partition(")")
+    return rest.split()[0] != "Z" if rest.split() else True
 
 
 def loop_alive(root: str | Path) -> bool:

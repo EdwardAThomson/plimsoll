@@ -26,7 +26,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from build_harness import detached, loop, safety
+from build_harness import detached, lifecycle, loop, safety
 from build_harness import environment as env_probe
 from build_harness.db import open_db
 from build_harness.events import events_path
@@ -262,6 +262,112 @@ def cmd_run(args: argparse.Namespace) -> int:
             pass
 
 
+def _latest_open_run(conn: sqlite3.Connection) -> sqlite3.Row:
+    """The newest run row, whether or not it has ended."""
+    conn.row_factory = sqlite3.Row
+    row = conn.execute(
+        "SELECT * FROM run ORDER BY started_at DESC, id DESC LIMIT 1"
+    ).fetchone()
+    if row is None:
+        raise CliError("no run in this directory's state database")
+    return row
+
+
+def _require_state(root: Path) -> None:
+    if not (root / ".harness" / "state.db").exists():
+        raise CliError(f"no state database at {root}/.harness/state.db")
+
+
+def cmd_control(args: argparse.Namespace) -> int:
+    """`pause` and `stop`: write the verb the loop polls between steps.
+
+    Both are requests, not kills. The loop consumes the file at its next
+    control poll, which is between steps rather than mid-step, so a verb
+    written here takes effect within one step and never interrupts a
+    half-finished item (SPEC.md §7).
+    """
+    root = Path(args.directory).expanduser().resolve()
+    _require_state(root)
+    verb = args.command
+    if verb == "pause":
+        lifecycle.request_pause(root)
+    else:
+        lifecycle.request_stop(root)
+
+    # A verb nothing will ever read is worth saying out loud. It is not an
+    # error — the file is honoured whenever a loop next runs — but an
+    # operator who types `pause` at a dead run has to know it did not do
+    # what they think, or they will wait for a state change that cannot come.
+    if not detached.loop_alive(root):
+        print(
+            f"{verb} recorded, but no loop is running here, so nothing will"
+            " act on it yet.\n  It will be consumed the moment a run"
+            f" resumes — clear it with: rm {root}/.harness/control",
+            file=sys.stderr,
+        )
+        return 0
+    pid = detached.recorded_pid(root)
+    tail = "finish the current item, commit it, and end the run" if verb == "stop" \
+        else "abandon the in-flight step, release its claim, and exit"
+    print(f"{verb} requested of pid {pid}. The loop will {tail}.")
+    print(f"Watch it land with: harness progress {root}")
+    return 0
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    """Restart a detached loop over an existing run's queue.
+
+    Per-item resume needs no checkpoint beyond the queue (SPEC.md §7): the
+    frozen checklist and the per-item commits are already on disk, so this
+    re-spawns the child and `run_loop` hands out the next unclaimed item.
+    Executor and model come off the run row rather than being re-specified,
+    so a resumed run cannot silently change either and make its own numbers
+    incomparable (SCHEMA.md §1).
+    """
+    root = Path(args.directory).expanduser().resolve()
+    _require_state(root)
+    conn = open_db(root)
+    try:
+        run = _latest_open_run(conn)
+    finally:
+        conn.close()
+
+    if run["ended_at"] is not None:
+        raise CliError(
+            f"run {run['id']} already ended ({run['end_reason']}); a finished"
+            " run is not resumable"
+        )
+    if detached.loop_alive(root):
+        raise CliError(
+            f"run {run['id']} is already running as pid"
+            f" {detached.recorded_pid(root)}; refusing a second loop"
+        )
+
+    # A pause the loop never got to consume would otherwise re-pause the run
+    # the instant it starts. Resuming is an explicit override of a pending
+    # verb, so say which one is being discarded rather than dropping it
+    # silently — `stop` and `pause` mean different things to discard.
+    pending = lifecycle.read_control(root)
+    if pending is not None:
+        lifecycle.clear_control(root)
+        print(f"discarding pending '{pending}' request", flush=True)
+
+    executor_kind = run["executor"]
+    model = run["model"]
+    pid = detached.start(
+        root,
+        run_id=run["id"],
+        backend="live" if executor_kind == "loop" else "faux",
+        model=model,
+        executor=executor_kind,
+    )
+    print(
+        f"resumed {run['id']}  executor={executor_kind}  model={model}\n"
+        f"detached, pid {pid}. Follow with: harness progress {root}"
+    )
+    return 0
+
+
 def cmd_progress(args: argparse.Namespace) -> int:
     """The operator's window on a detached run (SPEC.md §7).
 
@@ -302,6 +408,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="return immediately; the run survives this terminal (SPEC.md §7)",
     )
     run.set_defaults(func=cmd_run)
+
+    for verb, help_text in (
+        ("pause", "abandon the in-flight step and exit; the run stays open"),
+        ("stop", "finish the current item, commit it, then end the run"),
+    ):
+        control = sub.add_parser(verb, help=help_text)
+        control.add_argument("directory", help="the run's root")
+        control.set_defaults(func=cmd_control)
+
+    res = sub.add_parser("resume", help="restart a paused run's detached loop")
+    res.add_argument("directory", help="the run's root")
+    # No --model or --executor: both come off the run row. Letting them be
+    # re-specified here would make a run's cost series span two configurations
+    # while still reading as one run.
+    res.set_defaults(func=cmd_resume)
 
     prog = sub.add_parser("progress", help="what a run has done")
     prog.add_argument("directory")
