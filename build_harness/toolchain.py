@@ -116,6 +116,44 @@ _HEREDOC = re.compile(
 _PLAUSIBLE_NAME = re.compile(r"^[A-Za-z0-9._+@:/-]+$")
 
 
+def _strip_arithmetic(command: str) -> str:
+    """Remove ``$((...))`` spans, whose contents are arithmetic, not commands.
+
+    ``n=$((n+1))`` parked a real item. ``shlex`` splits the ``$`` away from
+    the ``((``, and ``(`` is a connector, so ``n+1`` arrived in command
+    position and looked like a binary nobody has. The ``$``-in-head check
+    could not save it because the ``$`` was in a different token by then.
+
+    Same lesson as the heredoc: the fix is to stop lexing the construct as
+    shell, not to add another filter downstream. Command substitution
+    ``$(...)`` is deliberately left alone — its contents *are* commands, and
+    a binary needed inside one is genuinely needed.
+    """
+    out: list[str] = []
+    index = 0
+    while index < len(command):
+        if command.startswith("$((", index):
+            depth = 0
+            scan = index + 1  # start at the first '(' of the pair
+            while scan < len(command):
+                if command[scan] == "(":
+                    depth += 1
+                elif command[scan] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                scan += 1
+            if depth == 0:
+                # Replace with a placeholder word so `x=$((..))` stays an
+                # env-assignment rather than becoming a bare `x=`.
+                out.append("0")
+                index = scan + 1
+                continue
+        out.append(command[index])
+        index += 1
+    return "".join(out)
+
+
 def _strip_heredocs(command: str) -> str:
     """Drop heredoc bodies, keeping the lines that are actually shell.
 
@@ -157,7 +195,7 @@ def required_binaries(command: str) -> tuple[str, ...]:
     unparseable — unbalanced quotes, expansion in head position, a head that
     cannot be a command name — yields nothing rather than a guess.
     """
-    command = _strip_heredocs(command)
+    command = _strip_arithmetic(_strip_heredocs(command))
     # A newline separates commands exactly as `;` does, but `shlex` in
     # whitespace_split mode hands back plain whitespace, so the word after one
     # never regained head position. Nothing multi-line reached this parser

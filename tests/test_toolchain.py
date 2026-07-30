@@ -431,3 +431,37 @@ def test_module_never_reads_ambient_environ_for_probes(tmp_path):
         ["sh -c 'exit 0'"], tmp_path, env={"PATH": os.environ.get("PATH", "")}
     )
     assert missing_binaries(["sh -c 'exit 0'"], tmp_path, env={"PATH": ""}) == ("sh",)
+
+
+# --- arithmetic expansion -----------------------------------------------------
+#
+# Found by the second open run, in a frozen verify: `n=$((n+1))` parked the
+# item. `shlex` splits the `$` from the `((`, and `(` is a connector, so `n+1`
+# reached command position and the `$`-in-head guard never saw it.
+
+
+VERIFY_WITH_A_COUNTER = (
+    'cd /tmp/audit && n=0; for f in A.md B.md; do test -s "$f" && n=$((n+1)); done;'
+    ' echo "ARTIFACTS_PRESENT: $n"; test "$n" -eq 2'
+)
+
+
+def test_the_counter_verify_that_would_have_parked():
+    assert required_binaries(VERIFY_WITH_A_COUNTER) == ()
+
+
+def test_arithmetic_expansion_yields_no_requirements():
+    assert required_binaries("n=$((n+1)) make all") == ("make",)
+    assert required_binaries("echo $((2 * 3))") == ()
+    # Nested parentheses must not end the span early and spill the tail.
+    assert required_binaries("x=$(( (a+b) * c )); make all") == ("make",)
+
+
+def test_command_substitution_is_left_alone():
+    """The negative control: `$(...)` contents ARE commands, unlike `$((...))`.
+
+    A fix that stripped both would hide a real requirement — a binary needed
+    inside a substitution is genuinely needed, and the preflight exists to
+    catch exactly that.
+    """
+    assert "pytest" in required_binaries("out=$(pytest -q); echo $out")
