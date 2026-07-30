@@ -12,6 +12,16 @@ it reaches `claude -p --model`, which takes an alias (`opus`, `sonnet`,
 (`claude-opus-5`, `claude-sonnet-4-6`, …). Before this the delegate silently
 inherited whatever the CLI was configured to, so a run's model was neither
 chosen nor recorded.
+
+`harness finding` is here for the same reason `pause`/`stop`/`resume` are:
+`findings.record_finding` existed, with a table, a renderer and a stall check
+built on top of it, and nothing outside the e2e driver could call it. An open
+run's whole currency is findings (SPEC.md §7), so with no way in, `progress`
+reported "established: nothing yet" at a run that had established plenty and
+`stall` (whose definition of a result is a `finding.recorded` event) called
+every open run permanently stalled. A subcommand rather than a tool
+definition because the delegate executor owns its own tool loop: a shell
+command is the one channel both executors can reach.
 """
 
 from __future__ import annotations
@@ -31,7 +41,8 @@ from build_harness import environment as env_probe
 from build_harness.db import open_db
 from build_harness.events import events_path
 from build_harness.executor import DelegateExecutor
-from build_harness.interpret import interpret
+from build_harness.findings import FINDINGS_FILENAME, FindingError, record_finding
+from build_harness.interpret import RefusingHumanOverwrite, interpret
 from build_harness.lifecycle import run_loop
 from build_harness.plan import plan
 from build_harness.presets import Preset
@@ -368,6 +379,91 @@ def cmd_resume(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_finding(args: argparse.Namespace) -> int:
+    """Record one finding against the latest run: the agent's way in.
+
+    An open run's result is not a commit, it is a claim with a route to its
+    evidence (SPEC.md §7, SCHEMA.md §1). `findings.record_finding` has always
+    been able to store one, and three things downstream read what it stores:
+    `FINDINGS.md`, `progress`'s open rendering, and `stall`, whose definition
+    of "a result landed" is literally a `finding.recorded` event. None of them
+    could ever see anything, because nothing but the e2e driver called the
+    recorder. This is the missing edge, and it is a subcommand so that the
+    delegate executor (which owns its own tool loop and gets no tool
+    definitions from us) can reach it by shelling out, exactly as the loop
+    executor can.
+
+    Validation is deliberately not repeated here: `record_finding` already
+    refuses an empty claim/evidence/obtained_by, a ruled-out finding with no
+    obstruction, and an established one carrying one. Those refusals are
+    caught and re-raised as `CliError`, so the agent reads the same sentence
+    the library raises rather than a traceback or a second, drifting copy of
+    the rules. What this function owns is everything `record_finding` cannot
+    see: which run, that the run is still open, that it is an open-mode run at
+    all, and that a named item belongs to it.
+    """
+    root = Path(args.directory).expanduser().resolve()
+    _require_state(root)
+    conn = open_db(root)
+    try:
+        run = _latest_open_run(conn)
+        if run["ended_at"] is not None:
+            raise CliError(
+                f"run {run['id']} already ended ({run['end_reason']}); a finished"
+                " run's ledger is history, not a place to write"
+            )
+        if run["mode"] != "open":
+            # Not a formality: findings are the open-mode currency (SPEC.md
+            # §7). A closed run's evidence is its receipts, and its progress
+            # rendering never reads the finding table, so a finding recorded
+            # here would be stored where nothing looks, which is worse than a
+            # refusal because it looks like it worked.
+            raise CliError(
+                f"run {run['id']} is a closed run; findings are the open-mode"
+                " currency (SPEC.md §7). A closed run records evidence as"
+                " receipts against its checklist items"
+            )
+        if args.item is not None:
+            owner = conn.execute(
+                "SELECT run_id FROM item WHERE id = ?", (args.item,)
+            ).fetchone()
+            # The foreign key would catch a nonexistent id, but not one
+            # belonging to a different run, and neither refusal would be
+            # legible. Both are the same mistake: a finding filed against work
+            # this run did not do.
+            if owner is None or owner["run_id"] != run["id"]:
+                raise CliError(
+                    f"no item {args.item!r} in run {run['id']}; --item must name"
+                    " an item this run planned"
+                )
+        try:
+            fid = record_finding(
+                conn,
+                events_path(root),
+                run["id"],
+                status=args.status,
+                claim=args.claim,
+                evidence=args.evidence,
+                obtained_by=args.obtained_by,
+                obstruction=args.obstruction,
+                item_id=args.item,
+                root=root,
+                # Clocked here, never inside findings (project convention:
+                # timestamps are parameters). Same two forms `run` uses.
+                generated_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                recorded_at=int(time.time()),
+            )
+        except (FindingError, RefusingHumanOverwrite) as exc:
+            raise CliError(str(exc)) from exc
+        run_id = run["id"]
+    finally:
+        conn.close()
+
+    print(f"recorded {fid} ({args.status}) against run {run_id}")
+    print(f"{root / FINDINGS_FILENAME} regenerated; see: harness progress {root}")
+    return 0
+
+
 def cmd_progress(args: argparse.Namespace) -> int:
     """The operator's window on a detached run (SPEC.md §7).
 
@@ -423,6 +519,60 @@ def build_parser() -> argparse.ArgumentParser:
     # re-specified here would make a run's cost series span two configurations
     # while still reading as one run.
     res.set_defaults(func=cmd_resume)
+
+    find = sub.add_parser(
+        "finding",
+        help="record what an open run established, or ruled out",
+        description="Record one finding against this directory's latest run."
+        " Open runs only: a finding is the open-mode unit of result (SPEC.md"
+        " §7), and it is what `harness progress` renders and what the stall"
+        " check counts as progress. Every finding carries its evidence and the"
+        " route that obtained it; a ruled-out one also carries the obstruction"
+        " that closed the route.",
+    )
+    find.add_argument("directory", help="the run's root")
+    # Exactly one of the two SCHEMA.md §1 statuses, and no default: an
+    # unlabelled finding is not a finding, and guessing 'established' would
+    # silently promote a dead end into a result.
+    status = find.add_mutually_exclusive_group(required=True)
+    status.add_argument(
+        "--established",
+        dest="status",
+        action="store_const",
+        const="established",
+        help="the claim holds, and the evidence below is why",
+    )
+    status.add_argument(
+        "--ruled-out",
+        dest="status",
+        action="store_const",
+        const="ruled_out",
+        help="the approach is a dead end; requires --obstruction",
+    )
+    # Not `required=True`: findings.record_finding already refuses these when
+    # empty, with a message written for exactly this mistake. Requiring them
+    # here would answer with argparse's usage text instead, and put a second
+    # copy of the rule where it can drift from the first.
+    find.add_argument("--claim", default="", help="one line: what is now known")
+    find.add_argument(
+        "--evidence",
+        default="",
+        help="what makes the claim true (command output, exit code, receipt)",
+    )
+    find.add_argument(
+        "--obtained-by",
+        default="",
+        help="the route: which item, command or verification produced it",
+    )
+    find.add_argument(
+        "--obstruction",
+        default=None,
+        help="ruled out only: what closed this route. Refused on --established",
+    )
+    find.add_argument(
+        "--item", default=None, help="optional: the item id this came out of"
+    )
+    find.set_defaults(func=cmd_finding)
 
     prog = sub.add_parser("progress", help="what a run has done")
     prog.add_argument("directory")

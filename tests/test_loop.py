@@ -406,3 +406,86 @@ def test_success_attempt_records_summed_usage(repo, db):
     ).fetchone()
     # 5 faux sends at the default 10 prompt / 5 completion tokens each.
     assert (tokens_in, tokens_out) == (50, 25)
+
+
+# --- the open-run findings instruction ---------------------------------------
+#
+# `harness finding` made recording reachable; this is what makes it happen.
+# The step prompt is the only text the working agent sees on either executor
+# (DelegateExecutor.run_step feeds exactly this string to `claude -p`), and it
+# said nothing about findings. A live open run therefore reported "established:
+# nothing yet" while its agent had written a 240-line FINDINGS.md by hand.
+
+
+def _pinned_ctx(**over):
+    from build_harness.loop import PinnedContext
+
+    base = dict(
+        goal="find out whether X",
+        item_id="i_aaaaaaaaaaaa",
+        statement="investigate X",
+        state="running",
+        verify_commands=("test -s NOTES.md",),
+        blocked=(),
+    )
+    base.update(over)
+    return PinnedContext(**base)
+
+
+def test_an_open_run_is_told_how_to_record_a_finding():
+    from build_harness.loop import assemble_payload
+
+    text = assemble_payload(
+        "EXECUTE", _pinned_ctx(mode="open", run_root="/runs/audit")
+    ).render()
+    assert "harness finding /runs/audit --established" in text
+    assert "--ruled-out" in text
+    # The reason, not just the command: an agent that does not know the
+    # recording is load-bearing will treat it as bookkeeping and skip it.
+    assert "stall" in text
+    assert "invisible to the harness" in text
+
+
+def test_a_closed_run_is_told_nothing_about_findings():
+    """The negative control: the closed prompt must not grow this text.
+
+    A closed run's currency is the receipt. Findings there would be a second,
+    weaker record of the same thing, and every token of pinned context is
+    re-billed on every step of every item (SPEC.md §4).
+    """
+    from build_harness.loop import assemble_payload
+
+    text = assemble_payload("EXECUTE", _pinned_ctx(mode="closed")).render()
+    assert "harness finding" not in text
+    assert "--established" not in text
+
+
+def test_the_pinned_context_carries_the_run_mode(tmp_path):
+    """`_pinned` must read mode off the run row, or the block never renders."""
+    from build_harness.db import open_db
+    from build_harness.loop import _pinned
+
+    conn = open_db(tmp_path)
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO run (id, prompt, mode, goal, disposition, backend,"
+                " model, started_at) VALUES ('r_1', 'p', 'open', 'g', 'create',"
+                " 'claude-cli', 'opus', 1)"
+            )
+            conn.execute(
+                "INSERT INTO item (id, run_id, ordinal, statement, kind, owner,"
+                " state, consecutive_failures, frozen, created_at)"
+                " VALUES ('i_1', 'r_1', 0, 'do it', 'build', 'agent', 'ready',"
+                " 0, 1, 1)"
+            )
+        pinned = _pinned(conn, "r_1", "i_1", tmp_path)
+        assert pinned.mode == "open"
+        assert pinned.run_root == str(tmp_path)
+        # And it reaches the rendered prompt, which is the only thing the
+        # working agent ever sees.
+        from build_harness.loop import assemble_payload
+
+        assert "harness finding" in assemble_payload("EXECUTE", pinned).render()
+    finally:
+        conn.close()

@@ -27,9 +27,14 @@ final text) — and wraps every ``send()`` in the §4 response ladder
 condense-and-retry for ``ContextOverflow``, credential rotation for
 ``AuthFailure`` (exhausted → the item parks ``blocked``), and a recorded
 model fallback on repeated hard failure. ``run_item`` refuses to claim past the run's
-``ceil(1.5 × items)`` iteration budget and checks the item cost cap after
+``ceil(1.5 × items)`` iteration budget and checks the item ceiling after
 every step, aborting the item immediately on a trip rather than winding
-down through the remaining, more expensive steps (§5). Garbage tool calls
+down through the remaining, more expensive steps (§5). That ceiling is in
+whichever unit the run's backend charges in (``bounds.item_ceiling``):
+dollars on a metered backend, wall-clock on a subscription one, where the
+reported dollars are notional. A trip parks the item ``blocked(sticky)`` —
+re-running an item into the same bound is the one response guaranteed not
+to work. Garbage tool calls
 (unknown tool, malformed arguments) are fed back as tool-result errors and
 counted as requeries — "the model produced garbage" is not "the task
 failed" — while ``PathEscapesRoot`` stays a hard raise: that is the §8
@@ -137,6 +142,16 @@ class PinnedContext:
     state: str
     verify_commands: tuple[str, ...]
     blocked: tuple[BlockedEntry, ...]
+    # An open run's currency is findings, not ticked boxes (SPEC.md §7), and
+    # the step prompt never mentioned them. `findings.record_finding` had a
+    # table, a renderer and a stall check built on it, and the only caller was
+    # the e2e driver: a live open run reported "established: nothing yet"
+    # while its agent had written a 240-line FINDINGS.md by hand. `mode` is
+    # here so the render can ask for the one thing the run is actually for.
+    # Defaults keep every existing construction site valid; a closed run is
+    # told nothing about findings, because for it a receipt is the currency.
+    mode: str = "closed"
+    run_root: str = ""
 
 
 @dataclass(frozen=True)
@@ -171,7 +186,40 @@ class StepPayload:
             f"[{self.pinned.state}] — {self.pinned.statement}\n\n"
             f"## Verify\n{verify}\n\n"
             f"## Open blocked items (do not re-attempt)\n{blocked}\n\n"
+            f"{self._findings_block()}"
             f"## {self.step} input\n{self.carry}\n"
+        )
+
+    def _findings_block(self) -> str:
+        """The open-run instruction: how to record what was learned.
+
+        Written into the prompt rather than offered as a tool definition
+        because the delegate executor owns its own tool loop and cannot be
+        handed one; a shell command is the single channel both executors
+        reach. Empty on a closed run, where the receipt is the record and a
+        finding would be a second, weaker one.
+        """
+        if self.pinned.mode != "open":
+            return ""
+        root = self.pinned.run_root or "<run root>"
+        return (
+            "## Recording what you learn (this is an OPEN run)\n"
+            "This run is judged on findings, not on ticked boxes. A result "
+            "that stays in a file you wrote is invisible to the harness: the "
+            "progress report and the stall detector both read recorded "
+            "findings and nothing else, so an unrecorded result reads as no "
+            "progress at all.\n"
+            "When you settle something, record it before finishing the step:\n"
+            f"  harness finding {root} --established --claim '<what is now "
+            "known>' --evidence '<the output or artefact that carries it>' "
+            "--obtained-by '<the command or method that produced it>'\n"
+            "When you close off a route, record that too. A ruled-out claim "
+            "is a real result and stops the ground being covered twice:\n"
+            f"  harness finding {root} --ruled-out --claim '<what is not so>' "
+            "--evidence '<what showed it>' --obtained-by '<how>' "
+            "--obstruction '<what blocks this route>'\n"
+            "Record each finding once, as you establish it, not in a batch at "
+            "the end.\n\n"
         )
 
 
@@ -784,10 +832,12 @@ def _tick(
     )
 
 
-def _pinned(conn: sqlite3.Connection, run_id: str, item_id: str) -> PinnedContext:
-    goal, statement, state = conn.execute(
-        "SELECT r.goal, i.statement, i.state FROM item i JOIN run r ON r.id = i.run_id"
-        " WHERE i.id = ?",
+def _pinned(
+    conn: sqlite3.Connection, run_id: str, item_id: str, root: Path | None = None
+) -> PinnedContext:
+    goal, statement, state, mode = conn.execute(
+        "SELECT r.goal, i.statement, i.state, r.mode FROM item i"
+        " JOIN run r ON r.id = i.run_id WHERE i.id = ?",
         (item_id,),
     ).fetchone()
     # rowid order is load_checklist's insertion order; verify_cmd ids are
@@ -814,6 +864,8 @@ def _pinned(conn: sqlite3.Connection, run_id: str, item_id: str) -> PinnedContex
         state=state,
         verify_commands=commands,
         blocked=blocked,
+        mode=mode,
+        run_root=str(root) if root is not None else "",
     )
 
 
@@ -859,9 +911,14 @@ def run_item(
 
     Two run-level bounds (#14): the iteration budget is checked before the
     claim — an exhausted run raises ``bounds.IterationBudgetExhausted`` and
-    nothing is claimed or attempted — and the item cost cap is checked after
+    nothing is claimed or attempted — and the item ceiling is checked after
     every step, aborting the item immediately on a trip (SPEC.md §5: the cap
-    "aborts cheaply", never winding down through the remaining steps). Each
+    "aborts cheaply", never winding down through the remaining steps). The
+    ceiling's unit follows ``run.backend``: USD on the metered API, wall-clock
+    on a subscription CLI. The abort parks ``blocked(sticky)`` rather than
+    ending ``ready`` for a retry: the next attempt would take the same item the
+    same way into the same bound, so it is a park for an operator, not a
+    failure for the breaker. Each
     transport backoff a step survived is emitted as a ``transport.retry``
     event; the attempt count is untouched by them (§4). Past a step's bounded
     backoff, ``TransientBackendError`` does not escape either: the attempt is
@@ -899,7 +956,7 @@ def run_item(
         raise NotReady(f"item {item_id!r} is {state!r}; run_item claims from ready")
 
     bounds.check_iteration_budget(conn, run_id)
-    cost_cap = bounds.item_cost_cap(conn, run_id)
+    ceiling = bounds.item_ceiling(conn, run_id)
 
     prior = conn.execute(
         "SELECT outcome, error FROM attempt WHERE item_id = ? AND ended_at IS NOT NULL"
@@ -914,8 +971,13 @@ def run_item(
     # ended_at - started_at, so a frozen pair records every attempt as 0ms.
     # The wc2 runs took 26 minutes and recorded none of it (§5 makes
     # wall-clock the ceiling's unit on a subscription backend).
+    # The item's wall-clock zero (SPEC.md §5). Read from the same clock the
+    # heartbeat uses, so a closed replay (``clock=None``, frozen ``now``)
+    # measures an elapsed of 0 and the wall-clock bound cannot fire there:
+    # nothing in a replay is actually elapsing.
+    item_started = beat_now()
     attempt = queue.start_attempt(
-        conn, path, item_id, started_at=beat_now(), model=model
+        conn, path, item_id, started_at=item_started, model=model
     )
     if prior is not None:
         # Any ended attempt makes this a retry — reset, reclaimed or failed —
@@ -1034,20 +1096,46 @@ def run_item(
                 },
             )
 
-    def abort_over_cap(*, from_running: bool) -> str:
-        """SPEC.md §5: the item cap aborts *that item*, records it, and the
-        loop continues — via ``record_failure``, so the breaker still parks a
-        repeat offender."""
-        error = f"item cost cap tripped: ${spent:.4f} spent > ${cost_cap:.4f} cap"
+    def over_ceiling() -> str | None:
+        """The §5 ceiling check, in the unit this run's backend charges in.
+
+        Called after every step: the cap "aborts cheaply", never winding down
+        through the remaining, more expensive steps. Elapsed is measured at
+        step boundaries only, which is the finest granularity the executor
+        seam allows (§16 gives a delegate step its own interior) — and why §5
+        makes stall detection, not this, the primary signal on a subscription
+        run.
+        """
+        return ceiling.trip_reason(
+            spent_usd=spent, elapsed_s=beat_now() - item_started
+        )
+
+    def abort_over_cap(reason: str, *, from_running: bool) -> str:
+        """SPEC.md §5: the item cap aborts *that item*, records it, the loop
+        continues — and the item parks ``blocked(sticky)``, not ``ready``.
+
+        This used to go through ``record_failure``, which made the abort an
+        ordinary retryable failure. In production item #3 of an open delegate
+        run therefore aborted on the cost cap, was retried byte-identically,
+        and aborted again at the same figure: two attempts and roughly $11 of
+        notional spend for nothing. A ceiling trip is not transient. The next
+        attempt would run the same item, the same way, into the same bound, so
+        retrying is the one response guaranteed not to work — the same
+        reasoning #28712 and ``record_halt`` already apply to a lying verify.
+        Sticky and immediate: the failure counter is untouched (no attempt is
+        consumed on the way to a park that was never going to clear itself),
+        and clearing it takes an operator raising the cap or unblocking, both
+        of which are decisions the harness does not have the standing to make.
+        """
         if from_running:
-            queue.start_verifying(conn, path, item_id, reason=error)
-        return queue.record_failure(
+            queue.start_verifying(conn, path, item_id, reason=reason)
+        return queue.record_halt(
             conn,
             path,
             item_id,
             attempt,
             now=beat_now(),
-            error=error,
+            reason=reason,
             transport_retries=transport,
         )
 
@@ -1126,7 +1214,7 @@ def run_item(
 
     if pause_requested():
         return pause_item()
-    pinned = _pinned(conn, run_id, item_id)
+    pinned = _pinned(conn, run_id, item_id, root)
     try:
         prepare = executor.run_step(
             item_id, root, assemble_payload("PREPARE", pinned, carry=_orientation(root))
@@ -1138,8 +1226,9 @@ def run_item(
     except EmptyExtraction as exc:
         return record_empty(exc, from_running=True)
     step_done(prepare)
-    if spent > cost_cap:
-        return abort_over_cap(from_running=True)
+    tripped = over_ceiling()
+    if tripped:
+        return abort_over_cap(tripped, from_running=True)
     if pause_requested():
         return pause_item()
     try:
@@ -1153,8 +1242,9 @@ def run_item(
     except EmptyExtraction as exc:
         return record_empty(exc, from_running=True)
     step_done(execute)
-    if spent > cost_cap:
-        return abort_over_cap(from_running=True)
+    tripped = over_ceiling()
+    if tripped:
+        return abort_over_cap(tripped, from_running=True)
     if pause_requested():
         return pause_item()
 
@@ -1227,7 +1317,7 @@ def run_item(
     )
     commit_payload = assemble_payload(
         "COMMIT",
-        _pinned(conn, run_id, item_id),
+        _pinned(conn, run_id, item_id, root),
         carry=(
             f"verify: exit 0 — all {len(pinned.verify_commands)} command(s)"
             " passed\n"
@@ -1249,10 +1339,11 @@ def run_item(
         # COMMIT step is an ordinary recorded failure, not a retraction.
         return record_empty(exc, from_running=False)
     step_done(commit_step, beat=False)
-    if spent > cost_cap:
+    tripped = over_ceiling()
+    if tripped:
         # Still in 'verifying' — the tick was never granted, so the abort is
-        # an ordinary recorded failure, not a retraction.
-        return abort_over_cap(from_running=False)
+        # a recorded park, not a retraction.
+        return abort_over_cap(tripped, from_running=False)
 
     # DOC AUDIT, per-item half (SPEC.md §3, 1b-13): the loop writes the dated
     # DEVLOG entry itself — after the staged footprint was captured, so the

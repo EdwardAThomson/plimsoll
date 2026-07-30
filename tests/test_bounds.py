@@ -101,6 +101,20 @@ def _seed_done_item(conn, iid: str, ordinal: int, cost_usd: float | None):
         )
 
 
+def _set_backend(conn, backend: str, executor: str = "loop"):
+    """Point the run row at another transport (SPEC.md §5's currency question).
+
+    ``backend`` and ``executor`` are set together and independently on purpose:
+    the tests below use the combinations to prove the split is read off the
+    former, not the latter.
+    """
+    with conn:
+        conn.execute(
+            "UPDATE run SET backend = ?, executor = ? WHERE id = ?",
+            (backend, executor, RUN_ID),
+        )
+
+
 def _pinned(**over):
     base = dict(
         goal="build the thing",
@@ -323,7 +337,9 @@ def test_cost_cap_aborts_item_immediately_not_after_remaining_steps(repo, db):
 
     state = loop.run_item(conn, path, ITEM, backend, repo, now=NOW)
 
-    assert state == "ready"  # recorded failure #1; the breaker still applies
+    # Parked, not retried: the next attempt would run the same item the same
+    # way into the same cap (see the sticky tests below).
+    assert state == "blocked"
     assert len(backend.calls) == 1
     outcome, error = conn.execute(
         "SELECT outcome, error FROM attempt WHERE item_id = ?", (ITEM,)
@@ -347,9 +363,256 @@ def test_cost_accumulates_across_steps_before_tripping(repo, db):
     )
     state = loop.run_item(conn, path, ITEM, backend, repo, now=NOW)
 
-    assert state == "ready"
+    assert state == "blocked"
     assert len(backend.calls) == 2  # aborted after EXECUTE, before verify
     assert not [e for e in read_events(path) if e["type"] == "verify.ran"]
+
+
+# --- bound 5b: the ceiling's unit follows the backend (SPEC.md §5) -------------
+
+CLI_BACKENDS = ("claude-cli", "codex", "gemini-cli")
+
+
+def _ceiling(backend: str, cost_usd: float | None):
+    return bounds.ItemCeiling(
+        backend=backend,
+        cost_usd=cost_usd,
+        wall_clock_s=bounds.MAX_ITEM_WALL_CLOCK_S,
+    )
+
+
+def _priced_script(prepare_usd: float, execute_usd: float):
+    """The happy four-response script with dollars on PREPARE and EXECUTE."""
+    return [
+        text_response("note", cost_usd=prepare_usd),
+        tool_call_response([("write_file", {"path": "out.txt", "content": "built\n"})]),
+        text_response("wrote out.txt", cost_usd=execute_usd),
+        text_response("summary", cost_usd=0.0),
+    ]
+
+
+# The production figure: item #3 of an open delegate run aborted twice on
+# "$5.6359 spent > $5.0000 cap" — notional dollars from `claude -p`, on a
+# subscription that was billed nothing for either attempt.
+PROD_PREPARE_USD = 2.0
+PROD_EXECUTE_USD = 3.6359
+PROD_SPENT_USD = PROD_PREPARE_USD + PROD_EXECUTE_USD  # 5.6359
+
+
+class _JumpingClock:
+    """A live clock that leaps forward after its first read.
+
+    ``run_item`` takes the item's wall-clock zero from its first read and every
+    later elapsed measurement from a later one, so this is the smallest thing
+    that can present a wedged item to the bound without a test sleeping.
+    """
+
+    def __init__(self, jump_s: int):
+        self.jump_s = jump_s
+        self.reads = 0
+
+    def __call__(self) -> int:
+        self.reads += 1
+        return NOW + (0 if self.reads == 1 else self.jump_s)
+
+
+def test_cli_backends_are_subscription_and_everything_else_is_metered():
+    assert not any(bounds.is_metered(b) for b in CLI_BACKENDS)
+    # Negative control: the check must not answer "subscription" to everything.
+    # 'api' is §5's metered row, and an id the list does not know fails closed
+    # on spend rather than losing its dollar cap silently.
+    assert bounds.is_metered("api")
+    assert bounds.is_metered("faux")
+    assert bounds.is_metered(None)
+
+
+def test_ceiling_is_dollars_on_the_metered_api(db):
+    conn, _ = db
+    _set_backend(conn, "api")
+    for i, cost in enumerate([0.01, 0.02, 0.03, 0.04, 0.50]):
+        _seed_done_item(conn, f"i_done{i:07d}", i, cost)
+
+    ceiling = bounds.item_ceiling(conn, RUN_ID)
+    # The metered path is untouched: 3× median, armed at five samples.
+    assert ceiling.metered
+    assert ceiling.cost_usd == pytest.approx(3 * 0.03)
+    assert ceiling.wall_clock_s == bounds.MAX_ITEM_WALL_CLOCK_S
+
+
+def test_ceiling_drops_dollars_on_a_subscription_backend(db):
+    conn, _ = db
+    for i, cost in enumerate([0.01, 0.02, 0.03, 0.04, 0.50]):
+        _seed_done_item(conn, f"i_done{i:07d}", i, cost)
+    for backend in CLI_BACKENDS:
+        _set_backend(conn, backend, "delegate")
+        ceiling = bounds.item_ceiling(conn, RUN_ID)
+        # No threshold at all, rather than a large one: there is nothing left
+        # for a notional figure to trip (§5).
+        assert (ceiling.cost_usd, ceiling.metered) == (None, False)
+        assert ceiling.wall_clock_s == bounds.MAX_ITEM_WALL_CLOCK_S
+
+
+def test_currency_is_decided_by_backend_not_executor(db):
+    conn, _ = db
+    # A delegate executor over the metered API keeps its dollar cap...
+    _set_backend(conn, "api", "delegate")
+    assert bounds.item_ceiling(conn, RUN_ID).cost_usd == bounds.DEFAULT_ABS_ITEM_COST_USD
+    # ...and the harness's own loop over a subscription CLI does not have one.
+    _set_backend(conn, "claude-cli", "loop")
+    assert bounds.item_ceiling(conn, RUN_ID).cost_usd is None
+
+
+def test_subscription_ceiling_ignores_notional_dollars():
+    ceiling = _ceiling("claude-cli", None)
+    assert ceiling.trip_reason(spent_usd=PROD_SPENT_USD, elapsed_s=600) is None
+    # Negative control: the ceiling is not simply switched off — it still
+    # trips, in the unit §5 says it charges in.
+    wedged = ceiling.trip_reason(
+        spent_usd=PROD_SPENT_USD, elapsed_s=bounds.MAX_ITEM_WALL_CLOCK_S + 1
+    )
+    assert "wall-clock cap tripped" in wedged
+
+
+def test_metered_ceiling_still_trips_on_the_same_dollars():
+    ceiling = _ceiling("api", bounds.DEFAULT_ABS_ITEM_COST_USD)
+    reason = ceiling.trip_reason(spent_usd=PROD_SPENT_USD, elapsed_s=600)
+    assert reason is not None
+    assert "$5.6359 spent > $5.0000 cap" in reason
+    # Negative control: a cent under the cap is not a trip.
+    assert ceiling.trip_reason(spent_usd=4.9999, elapsed_s=600) is None
+
+
+def test_wall_clock_bound_is_a_backstop_not_a_tight_budget():
+    assert bounds.MAX_ITEM_WALL_CLOCK_S == 4 * 60 * 60
+    ceiling = _ceiling("claude-cli", None)
+    # Negative control first: an item that ran for most of the bound is a slow
+    # item, not a wedged one, and §5 leaves slow to stall detection (§3).
+    assert ceiling.trip_reason(spent_usd=0.0, elapsed_s=bounds.MAX_ITEM_WALL_CLOCK_S) is None
+    assert ceiling.trip_reason(spent_usd=0.0, elapsed_s=bounds.MAX_ITEM_WALL_CLOCK_S + 1)
+
+
+def test_delegate_claude_cli_item_is_not_aborted_for_notional_dollars(repo, db):
+    """The production regression, end to end: executor='delegate',
+    backend='claude-cli', $5.6359 of notional cost on one item."""
+    conn, path = db
+    _set_backend(conn, "claude-cli", "delegate")
+    _mk_item(conn)
+    backend = FauxBackend(script=_priced_script(PROD_PREPARE_USD, PROD_EXECUTE_USD))
+
+    state = loop.run_item(conn, path, ITEM, backend, repo, now=NOW)
+
+    assert state == "done"
+    assert len(backend.calls) == 4  # nothing aborted; all three steps ran
+    assert not [e for e in read_events(path) if e["type"] == "blocked.raised"]
+
+
+def test_same_spend_on_the_metered_api_still_aborts(repo, db):
+    """Negative control for the test above: identical script and identical
+    dollars, on the backend where the dollars are real."""
+    conn, path = db
+    _set_backend(conn, "api")
+    _mk_item(conn)
+    backend = FauxBackend(script=_priced_script(PROD_PREPARE_USD, PROD_EXECUTE_USD))
+
+    state = loop.run_item(conn, path, ITEM, backend, repo, now=NOW)
+
+    assert state == "blocked"
+    (error,) = conn.execute(
+        "SELECT error FROM attempt WHERE item_id = ?", (ITEM,)
+    ).fetchone()
+    assert "$5.6359 spent > $5.0000 cap" in error
+
+
+# --- the abort is a park, not a retryable failure ------------------------------
+
+
+def test_cost_cap_abort_parks_sticky_and_is_never_retried(repo, db):
+    conn, path = db
+    _set_backend(conn, "api")
+    _mk_item(conn)
+    backend = FauxBackend(script=_priced_script(PROD_PREPARE_USD, PROD_EXECUTE_USD))
+
+    assert loop.run_item(conn, path, ITEM, backend, repo, now=NOW) == "blocked"
+
+    state, kind, failures = conn.execute(
+        "SELECT state, block_kind, consecutive_failures FROM item WHERE id = ?",
+        (ITEM,),
+    ).fetchone()
+    assert (state, kind) == ("blocked", "sticky")
+    # No attempt consumed on the way to a park a retry could never clear.
+    assert failures == 0
+    (attempts,) = conn.execute(
+        "SELECT COUNT(*) FROM attempt WHERE item_id = ?", (ITEM,)
+    ).fetchone()
+    assert attempts == 1
+    raised = [e for e in read_events(path) if e["type"] == "blocked.raised"]
+    assert raised[-1]["data"]["block_kind"] == "sticky"
+    assert "item cost cap tripped" in raised[-1]["data"]["reason"]
+    # The production defect itself: the identical retry is refused at the door.
+    with pytest.raises(loop.NotReady):
+        loop.run_item(
+            conn,
+            path,
+            ITEM,
+            FauxBackend(script=_priced_script(PROD_PREPARE_USD, PROD_EXECUTE_USD)),
+            repo,
+            now=NOW + 10,
+        )
+
+
+def test_an_ordinary_failure_is_still_retried(repo, db):
+    """Negative control for the sticky park: the §3 breaker still owns every
+    failure a retry could plausibly fix. A failed verify is one of those."""
+    conn, path = db
+    _set_backend(conn, "api")
+    _mk_item(conn, verify=("false",))
+    backend = FauxBackend(script=[text_response("note"), text_response("did nothing")])
+
+    assert loop.run_item(conn, path, ITEM, backend, repo, now=NOW) == "ready"
+
+    state, kind, failures = conn.execute(
+        "SELECT state, block_kind, consecutive_failures FROM item WHERE id = ?",
+        (ITEM,),
+    ).fetchone()
+    assert (state, kind, failures) == ("ready", None, 1)
+
+
+def test_wall_clock_cap_aborts_a_wedged_subscription_item(repo, db):
+    conn, path = db
+    _set_backend(conn, "claude-cli", "delegate")
+    _mk_item(conn)
+    backend = FauxBackend(script=_happy_script())
+    clock = _JumpingClock(bounds.MAX_ITEM_WALL_CLOCK_S + 1)
+
+    state = loop.run_item(conn, path, ITEM, backend, repo, now=NOW, clock=clock)
+
+    assert state == "blocked"
+    assert len(backend.calls) == 1  # aborted after PREPARE, like the cost cap
+    (kind,) = conn.execute(
+        "SELECT block_kind FROM item WHERE id = ?", (ITEM,)
+    ).fetchone()
+    (error,) = conn.execute(
+        "SELECT error FROM attempt WHERE item_id = ?", (ITEM,)
+    ).fetchone()
+    assert kind == "sticky"
+    assert "item wall-clock cap tripped" in error
+    assert "claude-cli" in error
+    assert not [e for e in read_events(path) if e["type"] == "verify.ran"]
+
+
+def test_wall_clock_cap_leaves_a_normal_subscription_item_alone(repo, db):
+    """Negative control: the same run, the same clock mechanism, a step
+    boundary a minute later instead of four hours."""
+    conn, path = db
+    _set_backend(conn, "claude-cli", "delegate")
+    _mk_item(conn)
+    backend = FauxBackend(script=_happy_script())
+    clock = _JumpingClock(60)
+
+    state = loop.run_item(conn, path, ITEM, backend, repo, now=NOW, clock=clock)
+
+    assert state == "done"
+    assert clock.reads > 1  # the clock really was consulted
 
 
 # --- bound 6: transport retries are never item attempts ------------------------

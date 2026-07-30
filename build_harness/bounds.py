@@ -22,14 +22,20 @@ the run driver that catches it owns the ``run.ended`` story.
 
 Enforcement seams: ``loop.run_step`` applies the per-step bounds;
 ``loop.run_item`` applies the iteration budget (guard before ``queue.claim``)
-and the item cost cap (checked after every step, SPEC.md §5: an item cap
+and the item ceiling (checked after every step, SPEC.md §5: an item cap
 "aborts cheaply", never winding down through the remaining steps).
+
+The item ceiling is backend-aware (§5): on a metered backend it is dollars,
+on a subscription backend it is wall-clock, because there the dollars the
+transport reports are notional. ``item_ceiling`` is the one constructor;
+``item_cost_cap`` stays the pure USD computation underneath it.
 """
 
 from __future__ import annotations
 
 import math
 import sqlite3
+from dataclasses import dataclass
 
 MAX_TOOL_CALLS_PER_STEP = 25  # [NullClaw]'s per-turn loop bound
 MAX_REQUERIES_PER_STEP = 3  # [SWE-agent]: 3 requeries, then autosubmit
@@ -48,6 +54,33 @@ COST_CAP_MIN_SAMPLES = 5  # §5: neither relative cap arms until 5 samples exist
 # 28-iteration run averaged well under this per item), tight enough that a
 # single runaway item cannot eat a meaningful fraction of the run ceiling.
 DEFAULT_ABS_ITEM_COST_USD = 5.0
+
+# SPEC.md §5: "where dollars are not the currency, the ceiling is not dollars".
+# The split is read off ``run.backend``, never ``run.executor``, and the two
+# answer different questions (SCHEMA.md §1): ``executor`` says which side owned
+# the tool loop, ``backend`` says what carried the bytes and therefore who is
+# billed. They are not the same axis. A delegate executor could drive a metered
+# API and the harness's own loop could drive a CLI on a subscription, so
+# deciding the currency off ``executor`` would be reading the wrong column and
+# would get both of those runs wrong.
+#
+# Membership is negative on purpose: a backend id this list does not know stays
+# metered and keeps its dollar cap. Failing closed on spend is the safe
+# direction, and it keeps the faux backend (which reports real, if fictional,
+# per-response prices in tests) on the metered path it has always been on.
+SUBSCRIPTION_BACKENDS = frozenset({"claude-cli", "codex", "gemini-cli"})
+
+# §5's substitute unit on a subscription backend, and a backstop everywhere.
+# Deliberately generous: §5 says that on a subscription run "stall detection
+# (§3) becomes the primary signal, not the ceiling", so this number exists to
+# catch an item that is *wedged*, not one that is merely slow. It has to clear
+# the slowest legitimate item by an order of magnitude rather than sit near it,
+# because a bound that fires on normal operation is how fractal's caps became
+# harmful (§5's opening). Sizing: the wc2 delegate runs took 26 minutes for a
+# whole multi-item run, and one ``claude -p`` step is minutes. Four hours is
+# roughly an order of magnitude above the slowest item anyone has observed, and
+# well inside the open-run horizon that §1 wants to be safe to walk away from.
+MAX_ITEM_WALL_CLOCK_S = 4 * 60 * 60
 
 
 class BoundsError(Exception):
@@ -129,3 +162,89 @@ def item_cost_cap(conn: sqlite3.Connection, run_id: str) -> float:
     if median <= 0.0:
         return DEFAULT_ABS_ITEM_COST_USD
     return ITEM_COST_CAP_MULTIPLE * median
+
+
+def is_metered(backend: str | None) -> bool:
+    """Does this backend charge in dollars? SPEC.md §5's currency question.
+
+    Metered means the cost the transport reports is money actually spent on
+    this run. A CLI backend on a subscription reports a number (``claude -p
+    --output-format json`` returns ``total_cost_usd``) that is a notional API
+    equivalent, not a charge: the subscription is paid either way. Unknown ids
+    stay metered, per ``SUBSCRIPTION_BACKENDS``.
+    """
+    return backend not in SUBSCRIPTION_BACKENDS
+
+
+def run_backend(conn: sqlite3.Connection, run_id: str) -> str | None:
+    """The run's ``backend`` column (an llm-backends id), or ``None``."""
+    row = conn.execute("SELECT backend FROM run WHERE id = ?", (run_id,)).fetchone()
+    return None if row is None else row[0]
+
+
+@dataclass(frozen=True)
+class ItemCeiling:
+    """SPEC.md §5's per-item ceiling, in whichever unit the backend charges in.
+
+    Two bounds, and which of them can fire depends on the backend:
+
+    - ``cost_usd`` is the §5 dollar cap (3× the running median once
+      ``COST_CAP_MIN_SAMPLES`` samples exist, the conservative absolute before
+      that). It is ``None`` on a subscription backend, where dollars are not
+      the currency: an item there once aborted twice on "$5.6359 spent >
+      $5.0000 cap" and produced nothing for roughly $11 of *notional* spend,
+      which is a control firing on a number that meant nothing.
+    - ``wall_clock_s`` is §5's substitute unit, and it is set on every backend.
+      On a subscription run it is the ceiling; on a metered one it is a
+      backstop, because a wedged item is a wedged item whoever is billing. It
+      cannot make a metered run cheaper, only bounded.
+
+    An ``iterations`` counter is not carried here even though §5 names it
+    alongside wall-clock: the §3 table already bounds iterations twice over,
+    per run (``ceil(1.5 × items)``) and per item (``queue.DEFAULT_MAX_RETRIES``
+    attempts, then BLOCKED.md), and both are already backend-independent.
+    """
+
+    backend: str | None
+    cost_usd: float | None
+    wall_clock_s: int
+
+    @property
+    def metered(self) -> bool:
+        return self.cost_usd is not None
+
+    def trip_reason(self, *, spent_usd: float, elapsed_s: float) -> str | None:
+        """The abort reason if this item is over its ceiling, else ``None``.
+
+        The reason names the bound and the observation, because it becomes the
+        item's sticky block reason and is the only thing an operator reading
+        BLOCKED.md gets to work from.
+        """
+        if self.cost_usd is not None and spent_usd > self.cost_usd:
+            return (
+                f"item cost cap tripped: ${spent_usd:.4f} spent"
+                f" > ${self.cost_usd:.4f} cap"
+            )
+        if elapsed_s > self.wall_clock_s:
+            unit = "ceiling" if not self.metered else "backstop"
+            return (
+                f"item wall-clock cap tripped: {elapsed_s / 3600.0:.2f}h elapsed"
+                f" > {self.wall_clock_s / 3600.0:.2f}h cap"
+                f" (backend {self.backend!r}, §5 wall-clock {unit})"
+            )
+        return None
+
+
+def item_ceiling(conn: sqlite3.Connection, run_id: str) -> ItemCeiling:
+    """The run's per-item ceiling, in the unit its backend actually charges in.
+
+    SPEC.md §5's table, implemented: API/metered → USD; CLI/subscription →
+    wall-clock. The dollar cap is simply omitted in the second case rather
+    than raised to some large number, so there is no threshold left to trip on
+    a fictional figure and no arithmetic on notional dollars anywhere.
+    """
+    backend = run_backend(conn, run_id)
+    cost_usd = item_cost_cap(conn, run_id) if is_metered(backend) else None
+    return ItemCeiling(
+        backend=backend, cost_usd=cost_usd, wall_clock_s=MAX_ITEM_WALL_CLOCK_S
+    )

@@ -420,6 +420,101 @@ def test_fresh_heartbeat_reads_as_running(running_run):
     assert "last heartbeat" in out
 
 
+def _set_executor(conn: sqlite3.Connection, kind: str) -> None:
+    """Make the run a `loop` or a `delegate` run (SCHEMA.md §1 `run.executor`)."""
+    with conn:
+        conn.execute("UPDATE run SET executor = ? WHERE id = ?", (kind, RUN_ID))
+
+
+def test_a_long_delegate_step_is_not_hung(running_run):
+    """The false positive this pair of constants exists to fix.
+
+    A delegate step is a whole `claude -p` session and the loop only beats
+    between steps, so a gap that would be alarming on the loop executor is an
+    item being worked on here. Observed live: pid 49603 reported HUNG on a
+    5m-old heartbeat while the run was working normally.
+    """
+    import os
+
+    from build_harness.progress import HEARTBEAT_TTL_S
+
+    conn, root = running_run
+    _set_executor(conn, "delegate")
+    _detach(root, os.getpid())
+    _beat(root, NOW - HEARTBEAT_TTL_S - 60)
+    out = render_progress(conn, now=NOW, git_root=str(root))
+    assert "HUNG" not in out
+    assert "last heartbeat" in out
+
+
+def test_a_delegate_past_its_own_step_timeout_still_reads_as_hung(running_run):
+    """The negative control on the raised budget: it must still fire.
+
+    A gap longer than the delegate's own step timeout is not a long step:
+    nothing in the harness would let a healthy one get there, so this is the
+    hang no other check reports.
+    """
+    import os
+
+    from build_harness.progress import DELEGATE_HEARTBEAT_TTL_S
+
+    conn, root = running_run
+    _set_executor(conn, "delegate")
+    _detach(root, os.getpid())
+    _beat(root, NOW - DELEGATE_HEARTBEAT_TTL_S - 60)
+    out = render_progress(conn, now=NOW, git_root=str(root))
+    assert "HUNG" in out
+    assert "DEAD" not in out
+    assert "delegate executor" in out
+
+
+def test_delegate_budget_outlasts_the_delegate_step_timeout():
+    """The budget is derived from the executor's own "wedged" line, not guessed.
+
+    If someone raises `DELEGATE_STEP_TIMEOUT_S`, a monitor that kept the old
+    number would call every long step hung; this is what catches that.
+    """
+    from build_harness.executor import DELEGATE_STEP_TIMEOUT_S
+    from build_harness.progress import DELEGATE_HEARTBEAT_TTL_S
+
+    assert DELEGATE_HEARTBEAT_TTL_S > DELEGATE_STEP_TIMEOUT_S
+
+
+def test_a_hung_loop_executor_is_still_caught_at_the_shorter_budget(running_run):
+    """The two budgets are not one budget: the loop path keeps the tighter one."""
+    import os
+
+    from build_harness.progress import DELEGATE_HEARTBEAT_TTL_S, HEARTBEAT_TTL_S
+
+    conn, root = running_run
+    _set_executor(conn, "loop")
+    _detach(root, os.getpid())
+    # A gap the delegate would call healthy, on the executor that beats
+    # between steps of its own tool loop.
+    _beat(root, NOW - DELEGATE_HEARTBEAT_TTL_S + 600)
+    out = render_progress(conn, now=NOW, git_root=str(root))
+    assert "HUNG" in out
+    assert "loop executor" in out
+    assert HEARTBEAT_TTL_S < DELEGATE_HEARTBEAT_TTL_S
+
+
+def test_a_run_row_without_an_executor_takes_the_tighter_budget(running_run):
+    """Absent evidence takes the loud side, the same rule §7 applies elsewhere.
+
+    A row from a database predating the `executor` column has no such key.
+    The monitor must neither crash on it nor quietly grant it an hour of
+    silence.
+    """
+    from build_harness.progress import HEARTBEAT_TTL_S, heartbeat_ttl, run_executor
+
+    conn, _ = running_run
+    cur = conn.cursor()
+    cur.row_factory = sqlite3.Row
+    row = cur.execute("SELECT id, mode FROM run").fetchone()
+    assert run_executor(row) == "loop"
+    assert heartbeat_ttl(row) == HEARTBEAT_TTL_S
+
+
 def test_no_pid_file_is_unknown_not_running(running_run):
     """The power-cut case: died before detaching, so nothing was recorded.
 

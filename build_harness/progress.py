@@ -35,6 +35,7 @@ from datetime import UTC, datetime
 from build_harness import detached, safety
 from build_harness.db import db_path, open_db
 from build_harness.events import events_path
+from build_harness.executor import DELEGATE_STEP_TIMEOUT_S
 
 # Attempt costs are NULL on subscription backends (SCHEMA.md §1); a NULL cost
 # renders as this marker, never as $0 — zero is a claim, absence is not.
@@ -47,10 +48,39 @@ _TERMINAL_STATES = ("done", "failed", "abandoned")
 _LIVE_STATES = ("running", "verifying")
 
 # How old the last `loop.heartbeat` may be before a live pid reads as hung.
-# The loop beats at startup and every control poll, so a gap this size is not
-# a quiet moment. Matches lifecycle.CLAIM_TTL_S, the window after which the
-# loop's own startup reclaims a claim it assumes was abandoned.
-HEARTBEAT_TTL_S = 300
+#
+# The old constant was 300s, justified as "the loop beats at startup and every
+# control poll, so a gap this size is not a quiet moment". The premise was
+# wrong. The polls are at the item boundary (`lifecycle.poll_control`) and
+# between the steps of an item (`loop.run_item`'s `control` hook), never
+# *inside* a step. So the budget is not a latency expectation, it is the
+# longest a healthy step, plus the tail that follows the last poll, can take
+# without beating. Measured against a real step it was far too small: a live
+# delegate run (pid 49603) reported HUNG on a 5m-old heartbeat while it was
+# working normally, on the same path where one item spent $5.63.
+#
+# It is per executor, because the cadence genuinely differs and SCHEMA.md §1
+# says so outright: "a run's numbers are not comparable across executors".
+#
+# `loop`: a step is bounded turns over the API, and the unbeaten tail after
+# the last poll is the verify (`verify_cmd.timeout_s` defaults to 600s per
+# command, SCHEMA.md §1), then the gate, the commit and the periodic doc
+# audit. 900s is that single-command budget plus a tail's worth of slack.
+#
+# `delegate`: one step is a whole `claude -p` session that plans, edits and
+# runs tools before answering, and `executor.DELEGATE_STEP_TIMEOUT_S` is the
+# harness's own "something is wedged" line for it. Crying hung before the
+# executor's own timeout could even fire is crying wolf, so the delegate
+# budget is that wedge line plus the same harness-side tail. Imported rather
+# than copied: two numbers that must stay in step drift the moment one of them
+# is edited alone.
+#
+# Not disabled and not unbounded: a beat older than this is a loop that is
+# past even its own step timeout, which nothing else reports, and SPEC.md §7's
+# rule is that a monitor fails loudly. A check that never fires is as broken
+# as one that always does.
+HEARTBEAT_TTL_S = 900
+DELEGATE_HEARTBEAT_TTL_S = int(DELEGATE_STEP_TIMEOUT_S) + HEARTBEAT_TTL_S
 
 
 def _rows(conn: sqlite3.Connection, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
@@ -108,6 +138,30 @@ def _latest_run(conn: sqlite3.Connection) -> sqlite3.Row:
     return runs[0]
 
 
+def run_executor(run: sqlite3.Row) -> str:
+    """Which side owned the tool loop: ``'loop'`` or ``'delegate'``.
+
+    Read defensively. A row assembled by a caller, or one from a database
+    predating the ``executor`` column (db.py adds it by migration), has no
+    such key, and the monitor's job is not to crash on it. Unknown takes the
+    tighter budget below: a spurious HUNG is loud and an operator can check
+    it in a second, whereas a hang that never reports is exactly the quiet
+    failure SPEC.md §7 forbids.
+    """
+    try:
+        value = run["executor"]
+    except (IndexError, KeyError):
+        return "loop"
+    return value or "loop"
+
+
+def heartbeat_ttl(run: sqlite3.Row) -> int:
+    """How stale this run's last beat may be before it means hung, not quiet."""
+    if run_executor(run) == "delegate":
+        return DELEGATE_HEARTBEAT_TTL_S
+    return HEARTBEAT_TTL_S
+
+
 def loop_liveness(run: sqlite3.Row, root: str, now: float) -> tuple[bool, str]:
     """``(alive, description)`` for the loop behind this run.
 
@@ -138,10 +192,15 @@ def loop_liveness(run: sqlite3.Row, root: str, now: float) -> tuple[bool, str]:
     if beat is None:
         return True, f"running (pid {pid}, no heartbeat yet)"
     age = now - datetime.fromisoformat(beat[0]).timestamp()
-    if age > HEARTBEAT_TTL_S:
+    ttl = heartbeat_ttl(run)
+    if age > ttl:
+        # The budget and the executor are named, not just the age: the number
+        # only means "hung" relative to the cadence that executor beats at,
+        # and an operator reading this is the one who has to judge it.
         return True, (
             f"HUNG — pid {pid} is alive but its last heartbeat was"
-            f" {_fmt_duration(age)} ago"
+            f" {_fmt_duration(age)} ago, past the {_fmt_duration(ttl)}"
+            f" budget for the {run_executor(run)} executor"
         )
     return True, f"running (pid {pid}, last heartbeat {_fmt_duration(age)} ago)"
 
