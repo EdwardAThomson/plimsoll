@@ -96,6 +96,109 @@ def test_if_is_transparent_to_head_position():
     assert required_binaries("if grep -q x f; then echo y; fi") == ("grep",)
 
 
+# --- heredocs ---------------------------------------------------------------
+#
+# The run that motivated these: PLAN wrote every verify as `python - <<'PY'`,
+# the parser read the Python body as shell, and item 0 parked on twenty
+# invented requirements. Ten of eleven items depended on it transitively, so
+# one false "missing" ended the build with a single item shipped.
+
+
+VERIFY_FROM_THE_DEAD_RUN = (
+    "cd /tmp/todo-run && /tmp/venv/bin/python - <<'PY'\n"
+    "import os,sys,tempfile\n"
+    "sys.path.insert(0,'.')\n"
+    "from todoapp import store as S\n"
+    "d=tempfile.mkdtemp(); path=os.path.join(d,'t.json')\n"
+    "s=S.Store(path)\n"
+    "assert len(s.list())==0, 'fresh store not empty: %r'%(s.list(),)\n"
+    "a=s.add('alpha'); b=s.add('beta')\n"
+    "act=s.list(status='active'); dn=s.list(status='done')\n"
+    "assert len(act)+len(dn)==len(s.list()), (act,dn)\n"
+    "assert [t['id'] for t in dn]==[b['id']], dn\n"
+    "print('OK store checks=7')\n"
+    "PY"
+)
+
+
+def test_the_verify_that_killed_the_run():
+    """The regression, whole and verbatim: the interpreter, and nothing else."""
+    assert required_binaries(VERIFY_FROM_THE_DEAD_RUN) == ("/tmp/venv/bin/python",)
+
+
+def test_heredoc_body_yields_no_requirements():
+    assert required_binaries("cat <<EOF\nmake all\npytest -q\nEOF") == ("cat",)
+
+
+def test_quoted_and_dashed_delimiters_are_understood():
+    assert required_binaries("cat <<'EOF'\nmake x\nEOF") == ("cat",)
+    assert required_binaries('cat <<"EOF"\nmake x\nEOF') == ("cat",)
+    # `<<-` strips leading tabs from the terminator, so the body still ends.
+    assert required_binaries("cat <<-EOF\n\tmake x\n\tEOF") == ("cat",)
+
+
+def test_commands_after_the_heredoc_still_parse():
+    """Skipping the body must not swallow the shell that follows it."""
+    assert required_binaries(
+        "python - <<'PY'\nimport sys\nPY\npytest -q && make check"
+    ) == ("python", "pytest", "make")
+
+
+def test_here_string_is_not_a_heredoc():
+    """`<<<` has no body; treating it as one would eat the lines after it."""
+    assert required_binaries('grep -q x <<< "$text"\nmake all') == ("grep", "make")
+
+
+def test_a_newline_separates_commands():
+    """Shell's other separator. Nothing multi-line reached this parser before.
+
+    Without it the word after a newline stays out of head position, so every
+    command below the first in a multi-line verify went unprobed — a silent
+    hole that only opened once PLAN started writing heredocs.
+    """
+    assert required_binaries("make build\npytest -q") == ("make", "pytest")
+    assert required_binaries("cd src\nnpm ci\nnpm test") == ("npm",)
+
+
+def test_line_continuation_is_not_a_separator():
+    """A `\\` before the newline makes one command, so the next word is not a head."""
+    assert required_binaries("pytest \\\n  -q tests/") == ("pytest",)
+
+
+def test_unterminated_heredoc_fails_open():
+    """Consuming to EOF can only lose requirements, never invent them."""
+    assert required_binaries("python - <<'PY'\nimport sys\nmake all") == ("python",)
+
+
+def test_implausible_head_discredits_the_whole_parse():
+    """A misread string's other heads are misreadings too, not requirements.
+
+    The second layer, asserted independently of the heredoc rule: whatever
+    produced `OK store checks=7` was not shell, so `alpha` beside it is not a
+    binary the item needs — it is another fragment of the same mistake.
+    """
+    # Quoted, because that is how it reached the parser: the token came from
+    # `print('OK store checks=7')`, and posix lexing hands back one word.
+    assert required_binaries("alpha && 'OK store checks=7'") == ()
+    assert required_binaries("act,dn,al") == ()
+    assert required_binaries("make all\nb[id],") == ()
+
+
+def test_plausible_names_are_not_over_rejected():
+    """The negative control on that filter: it must not reject real tools.
+
+    A filter that condemns everything would also 'fix' this bug — by making
+    the preflight useless. These are the shapes real binaries have.
+    """
+    assert required_binaries("docker-compose up") == ("docker-compose",)
+    assert required_binaries("python3.12 -V") == ("python3.12",)
+    assert required_binaries("g++ -o out main.cc") == ("g++",)
+    assert required_binaries("./scripts/run_all.sh") == ("./scripts/run_all.sh",)
+    assert required_binaries("/usr/local/bin/node --version") == (
+        "/usr/local/bin/node",
+    )
+
+
 # --- missing_binaries -------------------------------------------------------
 
 

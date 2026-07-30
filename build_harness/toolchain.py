@@ -11,6 +11,18 @@ The parse is deliberately **fail-open**: a command we cannot classify yields
 no requirement, because the verify run will discover the truth itself. A
 false "missing" that parks a runnable verify is the worse error — the
 preflight only parks on a *definite* miss.
+
+That rule was stated here and then broken. A real run planned its first
+verify as ``python - <<'PY' … PY``; the parser walked into the heredoc body,
+read the Python as shell, and invented twenty requirements out of
+expressions (``s.list``, ``act,dn,al``, ``OK store checks=7``). None resolve,
+so it parked the item — and ten of eleven items depended on it. "Definite"
+had been measured on the wrong thing: it is definite that no binary named
+``s.list`` exists, but ``s.list`` was never a requirement. Confidence about
+*resolution* is not confidence about the *parse*, so the parse now has to
+answer for itself twice — heredoc bodies are removed before lexing, and a
+head that cannot be a command name discredits every head from that same
+command.
 """
 
 from __future__ import annotations
@@ -90,16 +102,85 @@ _ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 # so it yields no requirement (fail open).
 _UNRESOLVABLE = frozenset("$`*?~")
 
+# `<<WORD`, `<<'WORD'`, `<<"WORD"`, `<<-WORD` — a redirection whose operand is
+# a *delimiter*, not a filename, and whose body is not shell at all. The
+# lookarounds exclude `<<<` (a here-string: one line, no body) and the second
+# half of a `<<<` seen from the middle.
+_HEREDOC = re.compile(
+    r"(?<!<)<<(?!<)(-?)\s*(?:'([^']*)'|\"([^\"]*)\"|([A-Za-z_][A-Za-z0-9_]*))"
+)
+
+# What a command name can look like. Deliberately generous — letters, digits,
+# and the punctuation that really does appear in binary names and paths — so
+# that rejecting one is strong evidence we are not reading shell.
+_PLAUSIBLE_NAME = re.compile(r"^[A-Za-z0-9._+@:/-]+$")
+
+
+def _strip_heredocs(command: str) -> str:
+    """Drop heredoc bodies, keeping the lines that are actually shell.
+
+    A heredoc body is arbitrary text — Python, JSON, SQL — and lexing it as
+    shell is how twenty command names got invented from one verify. Removing
+    it before the lexer sees it is the only reading that is right rather than
+    merely safe: the body was never in command position to begin with.
+
+    An unterminated heredoc consumes the rest of the input. That direction is
+    the fail-open one: it can only cost us requirements, never invent them.
+    """
+    lines = command.split("\n")
+    kept: list[str] = []
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        kept.append(line)
+        index += 1
+        for match in _HEREDOC.finditer(line):
+            dash = match.group(1) == "-"
+            word = match.group(2) or match.group(3) or match.group(4)
+            while index < len(lines):
+                body = lines[index]
+                index += 1
+                # `<<-` strips leading tabs from the terminator; plain `<<`
+                # requires the delimiter alone on its line.
+                if (body.lstrip("\t") if dash else body).rstrip() == word:
+                    break
+    return "\n".join(kept)
+
 
 def required_binaries(command: str) -> tuple[str, ...]:
     """Best-effort static parse of a shell command for its head binaries.
 
     Heads are the first word and any word following a connector
-    (``&&`` ``||`` ``|`` ``;`` ``&`` ``(``). Env-assignment prefixes,
-    builtins, keywords, flags and redirect targets are skipped. Anything
-    unparseable — unbalanced quotes, expansion in head position — yields
-    nothing rather than a guess.
+    (``&&`` ``||`` ``|`` ``;`` ``&`` ``(``) or a newline. Env-assignment
+    prefixes, builtins, keywords, flags and redirect targets are skipped.
+    Heredoc bodies are removed first — they are not shell. Anything
+    unparseable — unbalanced quotes, expansion in head position, a head that
+    cannot be a command name — yields nothing rather than a guess.
     """
+    command = _strip_heredocs(command)
+    # A newline separates commands exactly as `;` does, but `shlex` in
+    # whitespace_split mode hands back plain whitespace, so the word after one
+    # never regained head position. Nothing multi-line reached this parser
+    # until heredocs did. Continuations are rejoined first: `foo \` + newline
+    # is one command, not two.
+    heads: list[str] = []
+    for line in re.sub(r"\\\n", " ", command).split("\n"):
+        heads.extend(_heads_in_line(line))
+    # One head that cannot be a command name condemns all of them. It is
+    # evidence about the *parse*, not about that head: if this string yielded
+    # `OK store checks=7` we were not reading shell, so `alpha` from the same
+    # string is not a requirement either — it is another fragment of whatever
+    # we misread. Second layer, not the fix: it narrows the blast radius of a
+    # misparse the heredoc rule does not already prevent, and on its own it
+    # would not have saved the run that motivated it (eight of that verify's
+    # twenty inventions were perfectly plausible names).
+    if any(not _PLAUSIBLE_NAME.match(head) for head in heads):
+        return ()
+    return tuple(dict.fromkeys(heads))
+
+
+def _heads_in_line(command: str) -> tuple[str, ...]:
+    """The head binaries of one newline-free stretch of shell."""
     lex = shlex.shlex(command, posix=True, punctuation_chars=True)
     lex.whitespace_split = True
     try:
@@ -138,7 +219,7 @@ def required_binaries(command: str) -> tuple[str, ...]:
         if any(ch in _UNRESOLVABLE for ch in token):
             continue
         heads.append(token)
-    return tuple(dict.fromkeys(heads))
+    return tuple(heads)
 
 
 def missing_binaries(
