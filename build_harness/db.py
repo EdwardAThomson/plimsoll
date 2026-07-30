@@ -24,6 +24,7 @@ just the 0→1→2→3 migrations and reopening an up-to-date one applies nothin
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path
 
@@ -464,17 +465,73 @@ def ensure_state_dir(state_dir: str | Path) -> Path:
     return state_dir
 
 
+class MigrationWhileRunning(RuntimeError):
+    """A pending migration met a live loop; refused rather than applied."""
+
+
+def _live_foreign_loop(root: str | Path) -> int | None:
+    """The pid of a live loop that is not this process, or ``None``.
+
+    Imported locally because ``detached`` imports this module at load time;
+    by the time any caller reaches here that import has completed, so the
+    cycle never closes.
+
+    "Not this process" is the load-bearing half. The detached child *is* the
+    recorded pid and must be able to migrate its own database at startup;
+    everything else that opens the file while it runs must not.
+    """
+    from build_harness import detached
+
+    pid = detached.recorded_pid(root)
+    if pid is None or pid == os.getpid():
+        return None
+    return pid if detached.pid_alive(pid) else None
+
+
 def open_db(root: str | Path) -> sqlite3.Connection:
     """Open (creating and migrating as needed) the state db under ``root``.
 
     Creates ``<root>/.harness/`` (self-ignoring) if absent, enables foreign
     keys and WAL, and applies migrations up to ``SCHEMA_VERSION`` idempotently.
+
+    **A pending migration is refused while another process is running the
+    loop.** Every process that opens this file migrates it, and more of them
+    do so than is obvious: the working agent shells out to ``harness
+    finding`` several times per item, and each of those calls opens the
+    database. So editing this module during a live run migrates that run's
+    schema underneath it, using code the running loop has not imported. It
+    happened, with v10.
+
+    An ``ADD COLUMN`` survives that: the loop names its columns explicitly.
+    A table rebuild does not. v5 and v8 create, copy, drop and rename the
+    event table, and under a live writer that can lose the events written
+    between the copy and the rename. The loop is also executing the code it
+    imported at startup, so after any migration it is old code against a new
+    schema, which an ``ADD COLUMN`` tolerates and a ``NOT NULL`` addition
+    would not.
+
+    Refusing loudly is the §7 rule applied to ourselves: stop the run, then
+    migrate. Silently doing it is how a monitor becomes the thing that
+    breaks the run it is watching.
     """
     path = db_path(root)
     ensure_state_dir(path.parent)
     conn = sqlite3.connect(path)
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
+    (version,) = conn.execute("PRAGMA user_version").fetchone()
+    if version < SCHEMA_VERSION:
+        pid = _live_foreign_loop(root)
+        if pid is not None:
+            conn.close()
+            raise MigrationWhileRunning(
+                f"state.db at {path} is schema v{version} and this build wants"
+                f" v{SCHEMA_VERSION}, but pid {pid} is running the loop."
+                " Migrating under a live run can rewrite tables it is writing"
+                " to, and leaves it executing code that predates the new"
+                " schema. Stop it first: harness stop "
+                f"{Path(root)}"
+            )
     _migrate(conn)
     return conn
 
