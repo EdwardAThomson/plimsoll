@@ -342,8 +342,25 @@ def _dispatch_tool(root: Path, allowed: frozenset[str], call: ToolCall) -> str:
     """Execute one tool call; the result string goes back into the session."""
     if call.name not in allowed:
         raise UnknownTool(f"tool {call.name!r} is not available to this step")
-    path = _resolve(root, str(call.arguments["path"]))
+    rel = str(call.arguments["path"])
+    path = _resolve(root, rel)
     if call.name == "read_file":
+        # SPEC.md §8: the secret must be unreachable, not merely unread. The
+        # shell door is masked by a bind mount (safety.sandboxed_argv); this
+        # door reads in the harness process, where no mount reaches, so it
+        # refuses instead. Both doors read safety.MASKED_FILENAMES, and the
+        # refusal is never gated on sandbox_available() — the shell path
+        # degrades to an unsandboxed shell on a kernel without user
+        # namespaces, and inheriting that degradation would reopen the hole.
+        # The refusal is returned, not raised: the step should see why it was
+        # turned away and carry on, where an empty read would be
+        # indistinguishable from an empty file (DIVERGENCES.md D11).
+        if safety.is_masked_path(root, rel):
+            return (
+                f"refused: {rel!r} is a masked secret (SPEC.md §8) — the harness"
+                " makes it unreadable to shell commands and this tool will not"
+                " read it either. Continue without its contents."
+            )
         try:
             return path.read_text(encoding="utf-8")
         except OSError as exc:
