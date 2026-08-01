@@ -4,9 +4,11 @@ version = "0.1.0"
 description = "A loop that takes one prompt, writes its own spec and checklist, and works unattended until the goal verifies or the operator stops it."
 requires-python = ">=3.12"
 dependencies = []
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
