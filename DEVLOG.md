@@ -343,3 +343,21 @@ Four things worth carrying:
 - **The amendment is scoped to one clause, not to the paragraph.** D3's startup cap-versus-median sentence sits in the same six lines and was deliberately left alone, as was `max_item_cost`'s 3× median, which still arms on a metered backend. The D3 item therefore still has all three of its sites intact; if it had been swallowed here it would have had nothing left to amend.
 - **`amendment_defect` in `tests/test_spec_amendments.py` is meant to be reused, not copied.** It is one definition of what an amendment is: clause still present, an `Amendment 2026-08-01` note within 12 lines of it, the note naming the divergence id and citing DIVERGENCES.md. D3, D5 and D9 should add a two-line test each and a clause constant, not a second checker. It returns a defect string rather than a bool so a failure says which half went missing. Its five negative controls are synthetic documents missing the note, the clause, the citation, naming a different divergence, and with the note moved to the end; discrimination against the real file was proved separately by cutting the note out of `SPEC.md` and watching both D2 tests fail, then restoring from a `/tmp` copy.
 - **`**amended**` is a new word in the ledger's Status column.** The Proposed column already says `fix spec`, and a spec amendment resolves a divergence by changing the document rather than the tree, so `**fixed**` would have been misleading. D3, D5 and D9 should match. Both verify greps are indifferent to the word. Unchanged from the last two items: the goal's "684-test suite" is a stale floor (the tree is at 765), and the full suite now takes about 160s, over the default 120s command timeout.
+## 2026-08-01 — i_af56a7a7836c — D2: leave §5's max_step_cost / 4x running median clause in place in SPEC.md and add an amendment note beside it, headed 'Amendment 2026-08-01', citing DIVERGENCES.md, saying the cap moves to wall-clock and iterations because on a subscription backend the dollar figures are notional, and recording that max_step_cost was dropped because the unit was wrong rather than because the bound was unwanted; fill the D2 Decision cell in DIVERGENCES.md; commit with 'D2:' in the message.
+
+COMMIT done. Item i_af56a7a7836c is closed; worktree clean, nothing staged.
+
+**Note for the next step**
+
+Three commits carry D2, all authored `plimsoll <noreply>`, unsigned (`%G?` = N), hooks disabled:
+
+- `1be8d9a` — the amendment: the `Amendment 2026-08-01 (D2)` block at `SPEC.md:506-521`, the D2 Decision cell, and a new `tests/test_spec_amendments.py` (9 tests).
+- `059eba1` — ledger Status set to `**amended** 1be8d9a`, the two-commit shape D1/D6/D8/D11 used.
+- `d6b14f6` — this step: the DEVLOG.md entry only, 1 file, +21 −0.
+
+All three verifies re-run on the final tree: **765 passed** in the full suite (up from 756, none weakened, skipped or deleted), SPEC grep and ledger grep exit 0, two `D2:` commits in range. The DEVLOG commit touches no code, so the suite result is unchanged from EXECUTE's.
+
+Four things worth carrying. The item said §5 and the clause is in §3, but both readings land on `SPEC.md:499-504`, which opens "Cost caps are relative, per §5"; D3's other two sites (`681-683`, `711-712`) are genuinely in §5 and are untouched. The amendment was scoped to one clause and not the paragraph, so D3's startup cap-versus-median sentence and `max_item_cost`'s 3× median are both intact and D3 still has all three of its sites. `amendment_defect` in `tests/test_spec_amendments.py` is one definition of what an amendment is (clause present, note within 12 lines, note naming the divergence and citing DIVERGENCES.md) and D3, D5 and D9 should add a clause constant and a two-line test each rather than a second checker. And `**amended**` is a new word in the ledger's Status column, chosen because the Proposed column already says `fix spec` and a spec amendment changes the document rather than the tree; the remaining three amendments should match, and both verify greps are indifferent.
+
+Unchanged from the last two items: the goal's "684-test suite" is a stale floor (765 now), and the full suite takes about 155s, over the default 120s command timeout.
+
