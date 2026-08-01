@@ -1,0 +1,141 @@
+# Divergences
+
+Where the implementation and the specification disagree, what we propose to do
+about each, and the decision once it is taken.
+
+Source: the open-mode spec audit of 2026-07-30, run `r_5568723a3f33`, which read
+`SPEC.md` and `SCHEMA.md` against the tree at `fef5457` and recorded fifteen
+divergences with a command, real output and an exit status each. The full
+evidence is in that run's `FINDINGS.md` (kept at
+`~/Projects/scratch/spec-audit/`); this file carries only the verdicts.
+
+**A divergence is a disagreement, not a bug report.** It can be resolved from
+either end. Three verdicts are available:
+
+- **fix code** — the spec is right and the implementation is behind.
+- **fix spec** — the clause was aspirational, or has been overtaken by a
+  decision made since. The code's behaviour is correct or better.
+- **accept** — both are defensible and the gap is deliberate. Say why, and say
+  what would change the answer.
+
+Nothing here is resolved by deleting a clause. A superseded clause stays in
+`SPEC.md` with an amendment note beside it recording what we do instead and
+why, on the same principle the harness applies to itself: `finding.supersedes`
+keeps the corrected claim, `verify_cmd.supersedes` keeps the replaced test with
+the finding that justified it. A spec we silently rewrite is a spec whose
+history we cannot audit, and the reasoning is the part we will want back.
+
+**Status** is against the current tree, re-checked 2026-08-01, not against the
+audit's snapshot. Two have moved since it ran.
+
+**Debt** marks a divergence that also appears in the agent comparison
+(`r_f6dca96683df`) as an area where a reviewed project does better. Those carry
+into `DESIGN-DEBT.md` with prior art attached, so the fix is a design to read
+rather than one to invent.
+
+---
+
+## The ledger
+
+| # | Divergence | Status | Proposed | Decision | Debt |
+|---|---|---|---|---|---|
+| D1 | §5's run ceiling is never set and `ceiling.alert` is never emitted | open | fix code | | ✓ |
+| D2 | §3's `max_step_cost` (4× running median) is absent | open | fix spec | | |
+| D3 | §5's startup check that a cap sits above the observed median is absent | open | fix spec | | |
+| D4 | §3/§5's stall signal never reached `progress` | **fixed** `d53cbd4` | — | done | |
+| D5 | §7's `LATER.md` scope tripwire has no writer | open | fix spec | | |
+| D6 | §3/§7's `BLOCKED.md` is not written on exit 2 or attempt exhaustion | **partly fixed** `d53cbd4` | fix code | | |
+| D7 | `DEVLOG.md` is written unstamped, and the harness's own writer then refuses it | open | fix code | | |
+| D8 | The `assumption` table has no writer; `ASSUMPTIONS.md` renders from memory | open | fix code | | |
+| D9 | §12's `llm-backends` transport seam is unused; the harness drives the SDK | open | fix spec | | |
+| D10 | `attempt.transport_retries` is written faithfully and never read back | open | fix code | | |
+| D11 | `read_file` returns the `.env` the sandbox masks for shell commands | open | fix code | | ✓ |
+| D12 | §6's memory store does not exist; three of four mechanisms absent | open | fix code | | ✓ |
+| D13 | §10 says an unfailed verification is not evidence; controls are optional | open | **decide** | | ✓ |
+| D14 | §16 says the delegate starts each step fresh; it passes `--resume` | open | **decide** | | |
+| D15 | §11 forbids a god-file; `loop.py` was 1,412 lines, now 1,594 | worse | fix code | | |
+
+---
+
+## Why each verdict
+
+### Fix code, uncontroversial
+
+**D10, D7, D11** are small and want no discussion. D10 is a line in the
+`progress` rendering for a column that is already populated. D7 routes one
+writer through the stamped-write path every other document writer already uses,
+ending an inconsistency where the harness produces a file its own reader
+classifies as human-authored and refuses to touch. D11 is a security hole: a
+step's `read_file` tool reads `.env` in the harness process, consulting nothing
+in `safety`, while `safety.sandboxed_argv` masks that same file for shell
+commands. The masking exists; one door was left open.
+
+**D6** is now half done. `blocked.py` writes `BLOCKED.md` when the queue runs
+out of runnable work. The two paths the audit actually named, exit 2 and
+per-item attempt exhaustion, still write nothing, and an item can park on
+either while the run carries on.
+
+**D8** is the same shape as the bug that cost run `r_5568723a3f33` most of its
+early effort: a table with a renderer and no writer. `ASSUMPTIONS.md` is what
+SPEC.md §1 asks the operator to read before anything else, and it is currently
+rendered from an in-memory tuple, so nothing about the run's interpretive
+choices is queryable, resumable, or visible to the doc audit.
+
+**D15** is real but not urgent, and it has moved the wrong way under this
+month's work. A refactor with no behavioural change is exactly what a large,
+frozen test suite is for.
+
+### Fix code, but a decision comes first
+
+**D1** is the most consequential item here. §5 calls the ceiling "what makes an
+unbounded open run safe to walk away from", and no run to date has had one.
+What blocks a straight fix is that the unit is a choice: §5's own table makes
+it dollars on a metered backend and wall-clock or iterations on a subscription,
+and every run so far has been on a subscription, where the dollar figures are
+notional. So the fix and the D2/D3 spec amendment are one decision, not two.
+SWE-agent and Hermes both enforce bounds (comparison run, ruled-out axis on
+enforcement), so this is debt with a reference implementation.
+
+**D12** is the largest known gap in the system and already has an entry in
+`LATER.md` explaining why: a cached *negative* capability does not stop a build,
+it silently redirects it into workarounds, and every workaround looks like
+diligence in the log. It is a phase of work, not a patch, and §6 is also the
+part of the spec most likely to be wrong in detail once something real exists.
+memU in the review corpus is a memory framework; that is the design to read.
+
+### Fix spec
+
+**D2 and D3** are one family, and the decision that overtook them has already
+been made: on a subscription backend the dollar figures are notional, so a cap
+expressed in dollars measures nothing. §5's own unit table argues against §5's
+own cap clauses. The amendment should rewrite the family in wall-clock and
+iterations and record that `max_step_cost` was dropped because the unit was
+wrong, not because the bound was unwanted.
+
+**D5** asks for a `LATER.md` written by the harness. It has been maintained by
+hand throughout and that has worked; the entries in it are judgements about
+scope, which is the kind of thing the operator should be writing. The clause
+should say so.
+
+**D9** describes `llm-backends` as the transport seam. The harness imports the
+provider SDK directly and keeps its own price table, and the reason is already
+recorded in `LATER.md`: the `claude_cli_interface` path drops the usage data
+this project exists to record. That is a defensible choice badly described.
+
+### Decide
+
+**D13** is load-bearing. The receipts argument is that a verification which has
+never failed is not evidence, and `negative_control` is optional, so most ticks
+in this repo were earned without one. Mandatory is the honest reading of §10 and
+would block a great deal of work, including possibly a run in flight. Optional
+in the spec weakens the claim the project is built on. A third position —
+mandatory on `build` items, optional on `inquiry` — is defensible rather than a
+fudge, since an inquiry item's evidence is its finding, but it is a change of
+position and should be recorded as one.
+
+**D14** looks like a stale document until you price it. §4's largest claim is a
+fresh session per step with an explicit payload, measured against a 10×
+re-billing tax. The delegate passes `--resume` between steps, so on that path
+the claim does not hold. Either §4 and §16 are describing the loop executor and
+should say so, or the delegate is undoing the thing the project is proudest of.
+This also bounds what `COMPARISON.md` is allowed to claim.
