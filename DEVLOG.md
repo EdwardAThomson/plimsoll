@@ -193,3 +193,20 @@ The suite floor is now 707 collected, not the 684 in `parts/baseline/tests-colle
 
 Remaining per the DIVERGENCES.md ledger: D1, D2, D3, D5, D7, D8, D9, D11 open, and D6 **partly fixed** `d53cbd4` — D6 needs the exit-2 path and per-item attempt exhaustion added to what already exists, so its item should read the current `blocked.write_blocked` before planning rather than assume a greenfield writer.
 
+## 2026-08-01 — i_92c720393d70 — D7: route the DEVLOG.md writer through the stamped-write discipline every other document writer uses (SCHEMA.md §2) so the harness's own reader classifies the file as harness-authored; add a test named so it matches -k 'devlog and (stamp or provenance)' asserting the stamp is present and accepted by the audit/provenance classification, plus a negative-control test asserting an unstamped DEVLOG.md is still classified human; fill the D7 Decision cell in DIVERGENCES.md; commit with 'D7:' in the message, naming any existing test changed because it encoded the old behaviour.
+
+Nothing to commit: the item's work was already committed during EXECUTE and the tree is clean.
+
+**Note for the next step**
+
+D7 is complete and committed as two commits on `main`:
+- `8ff6326` — "D7: stamp DEVLOG.md under the SCHEMA.md §2 write discipline" (code, tests, e2e assertion, Decision cell)
+- `6537901` — "D7: cite the fixing commit in the ledger row"
+
+Working tree clean, staged diff empty, all four verifies exit 0 (targeted `-k 'devlog and (stamp or provenance)'` selects 4 passing tests; full suite 711 passed; D7 ledger grep matches; two `D7:` commits in range).
+
+Carried forward for later items:
+- `audit._append_blocked` still appends to `BLOCKED.md` unstamped, which is the same shape D7 just fixed for DEVLOG and lands squarely in **D6**'s path (exit-2 and attempt-exhaustion writers). Worth resolving there rather than reopening D7.
+- `tests/test_safety.py::TestNoRemoteWritePath` scans everything tracked under `plimsoll/` and `scripts/` for the literal substring "pu"+"sh", comments included. Any future item writing prose in those directories must avoid the word; it cost one round-trip here.
+- Suite is now 711 collected against the 684 baseline floor (`-ge`), so further test additions remain safe.
+
