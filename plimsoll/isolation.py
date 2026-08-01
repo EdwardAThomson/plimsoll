@@ -39,8 +39,19 @@ from __future__ import annotations
 
 import shutil
 import sqlite3
+import sys
 import threading
 from pathlib import Path
+
+from plimsoll import capacity
+
+
+def log(message: str) -> None:
+    """A narrowing an operator can see. Silent capacity limits are the same
+    lie as a silent cap on a list: the result looks like a decision the
+    planner made rather than one the machine forced."""
+    print(f"plimsoll: {message}", file=sys.stderr, flush=True)
+
 
 PARTS_DIRNAME = "parts"
 
@@ -143,4 +154,15 @@ def parallel_batch(
         batch.append(item_id)
         if len(batch) >= limit:
             break
-    return batch if len(batch) > 1 else []
+    if len(batch) <= 1:
+        return []
+    # `limit` counts items; the machine counts megabytes. Nothing in this
+    # harness asked what the machine had until 2026-08-01, so an operator
+    # passing --max-parallel 8 on a small box would get eight `claude -p`
+    # sessions and find out from the OOM killer. Narrowed rather than refused:
+    # capacity.affordable_workers never returns zero, because declining to run
+    # anything is an outage rather than a safeguard.
+    allowed, reason = capacity.affordable_workers(len(batch))
+    if reason is not None:
+        log(f"narrowing the batch to {allowed}: {reason}")
+    return batch[:allowed] if allowed > 1 else []

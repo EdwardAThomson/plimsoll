@@ -199,6 +199,40 @@ secret the sandbox masks, no memory store, negative controls are optional,
 forbids) are in that file with a command, real output and an exit status each.
 Read them there rather than trusting this summary.
 
+## The harness does not know what machine it is on
+
+Recorded 2026-08-01, after an operator asked whether anything checks RAM before
+a run starts. Nothing did: the package had no reference to memory, `meminfo`,
+or any resource probe anywhere. `--max-parallel` bounds concurrency in *items*,
+which is a count of work rather than a measure of the machine, and those are
+the same number only on a box with room to spare.
+
+`capacity.py` now narrows a parallel batch to what available memory allows, and
+says so on stderr when it does. That closes the immediate hole and leaves three
+open.
+
+**The run records no capacity facts.** `environment.py` probes the toolchain at
+run start and pins it into the prompt, because a checklist planned against a
+`python` that is not there is unbuildable the moment it freezes. Memory and CPU
+are the same class of fact and are not recorded, which is why the question
+"what did the machine look like when this failed" could not be answered from
+run r_b2c588921361's own data. Recording them costs nothing.
+
+**Capacity is not a ceiling.** SPEC.md §5's ceiling is about spend. This is
+about the machine, and the two need separate vocabulary: a run that is within
+budget and out of memory is not over its ceiling, it is about to be killed.
+
+**The estimate is a constant, not a measurement.** `WORKER_MEMORY_MB = 1024` is
+a guess at what a `claude -p` session plus a test suite wants. The honest
+version measures a step's actual peak and adapts. Until then it is deliberately
+generous, because over-reserving costs a narrower batch and under-reserving
+costs the OOM killer choosing which worker dies.
+
+Related and operator-side rather than harness-side: this container has no
+`memory.max` at all, so a runaway run competes with the whole host instead of
+being contained. Setting a cgroup limit would convert an invisible host-wide
+problem into a visible contained one.
+
 ## A frozen verify that is wrong has no correction path
 
 Found 2026-07-29 on the first real `plimsoll run`. PLAN authored a verify

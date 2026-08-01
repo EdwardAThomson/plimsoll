@@ -369,3 +369,60 @@ class _ScriptedExecutor:
         finally:
             with self._lock:
                 self._live -= 1
+
+
+# --- capacity: item counts are not a measure of the machine --------------------
+
+
+class TestCapacity:
+    """`--max-parallel` counts work; the OOM killer counts megabytes.
+
+    Nothing in this harness asked what the machine had until 2026-08-01, when
+    the question came up while diagnosing a verify failure. Memory exhaustion
+    turned out not to be that failure's cause (`memory.events` reports
+    `oom_kill 0`), but the blindness it exposed was real: an operator passing
+    --max-parallel 8 on a small box would have got eight `claude -p` sessions
+    and found out from the kernel.
+    """
+
+    def test_a_tight_machine_narrows_the_batch(self):
+        from plimsoll import capacity
+
+        tight = capacity.Capacity(available_mb=2560, source="test")
+        allowed, reason = capacity.affordable_workers(4, tight)
+        assert allowed == 2, reason
+        assert "2560 MiB available" in reason
+
+    def test_a_roomy_machine_changes_nothing(self):
+        """Negative control, and the common case. A capacity check that
+        narrows a batch on a machine with room has invented a limit."""
+        from plimsoll import capacity
+
+        roomy = capacity.Capacity(available_mb=64_000, source="test")
+        assert capacity.affordable_workers(4, roomy) == (4, None)
+
+    def test_an_unreadable_machine_fails_open(self):
+        """A probe that cannot read /proc must not block work. Refusing to run
+        because we cannot measure is inventing a failure, not preventing one."""
+        from plimsoll import capacity
+
+        blind = capacity.Capacity(available_mb=None, source="unreadable")
+        assert capacity.affordable_workers(4, blind) == (4, None)
+
+    def test_it_never_narrows_below_one(self):
+        """One at a time is what the harness did for its whole life before
+        parallelism. Returning zero would turn a safeguard into an outage."""
+        from plimsoll import capacity
+
+        starved = capacity.Capacity(available_mb=1, source="test")
+        allowed, reason = capacity.affordable_workers(4, starved)
+        assert allowed == 1 and reason is not None
+
+    def test_the_probe_reads_this_machine(self):
+        """The seam. A capacity module nothing calls, or that reads nothing, is
+        the shape of every unreachable mechanism in this repository."""
+        from plimsoll import capacity
+
+        c = capacity.probe()
+        assert c.available_mb is None or c.available_mb > 0
+        assert c.source
