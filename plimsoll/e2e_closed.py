@@ -192,6 +192,9 @@ def _run(project: Path, make_executor: Callable[[FauxBackend], Any] | None = Non
             )
         ]
         _check(states == ["done", "done"], f"item states {states}, not both done")
+        # The log the loop wrote for itself is a harness document like any
+        # other (D7): stamped, and stamped by this run.
+        _assert_stamped(project, "DEVLOG.md")
         for n in (1, 2):
             artifact = project / f"out{n}.txt"
             _check(artifact.exists(), f"out{n}.txt was not built")

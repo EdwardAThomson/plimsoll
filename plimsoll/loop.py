@@ -67,6 +67,7 @@ from typing import TYPE_CHECKING, Any
 from plimsoll import audit, bounds, isolation, queue, receipts, safety, scope, toolchain
 from plimsoll.db import LIVE_VERIFY_SQL
 from plimsoll.events import append_event
+from plimsoll.interpret import RefusingHumanOverwrite
 from plimsoll.turn import (
     AuthFailure,
     Backend,
@@ -1529,7 +1530,25 @@ def run_item(
     # item id appears in it. The grep is a structural obligation; a miss is
     # an ordinary recorded failure riding the §3 breaker, still in
     # 'verifying' with the tick never granted.
-    audit.append_devlog(root, item_id, statement, commit_step.text, now=now)
+    # A DEVLOG.md the §2 parser does not accept is human-authored and
+    # read-only (D7), which is a fact about the project, not a crash: the
+    # refusal joins the same recorded-failure ladder as a missing entry,
+    # naming the refusal so the operator is not sent looking for an id that
+    # was never allowed to be written.
+    try:
+        audit.append_devlog(
+            root, item_id, statement, commit_step.text, run_id=run_id, now=now
+        )
+    except RefusingHumanOverwrite as exc:
+        return queue.record_failure(
+            conn,
+            path,
+            item_id,
+            attempt,
+            now=beat_now(),
+            error=f"doc audit: {exc}",
+            transport_retries=transport,
+        )
     if not audit.devlog_mentions(root, item_id):
         return queue.record_failure(
             conn,
