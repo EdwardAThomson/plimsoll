@@ -1,0 +1,173 @@
+## 2026-08-01 — i_471ea6abee34 — Record the run baseline: build-harness tracked-file status plus HEAD into parts/baseline/build-harness.state, and the clone's collected test count into parts/baseline/tests-collected.txt.
+
+COMMIT note for item i_471ea6abee34 (record run baseline):
+
+**Committed** `a0e185d` on `main`, 2 files, +2 -0: `parts/baseline/build-harness.state` and `parts/baseline/tests-collected.txt`.
+
+The COMMIT input said "staged diff: 0 files" because both files were untracked; staging was scoped to `parts/baseline/` per the item's scope, so nothing else could be swept in. `parts/i_471ea6abee34/` is empty and git ignored it.
+
+Commit mechanics mirror `loop.commit_item` rather than the operator's config: subject is `<item_id>: <statement>` verbatim, author and committer pinned to `plimsoll <noreply>`, `--no-gpg-sign`, `core.hooksPath=/dev/null`. Confirmed after the fact: `%G?` reports `N` and the author is `plimsoll <noreply>`. This matters here because the global config on this box has `commit.gpgsign=true` with `gpg.format=ssh`, which is exactly what killed run `r_8c3fa83af970` (commit `0faf5df`); an unqualified `git commit` would have asked for a key passphrase and failed.
+
+**State for the next item**
+- Clone worktree is clean, no untracked files.
+- `/home/edward/Projects/build-harness` re-checked after the commit: still clean, still `0faf5df`. Item 12's diff will match as long as nothing writes there.
+- Baseline is now frozen at 684. Later items must not rewrite `tests-collected.txt` when they add tests, or their own negative controls stop meaning anything.
+
+## 2026-08-01 — i_45690c437524 — Locate the code seams for D10 (progress rendering of attempt.transport_retries), D7 (DEVLOG.md writer and the stamped-write discipline) and D11 (the read_file tool and safety.sandboxed_argv masking), naming files, functions and the existing tests that touch them, into parts/seams-a/notes.md.
+
+COMMIT note for item i_45690c437524 (locate seams for D10, D7, D11):
+
+**Committed** `4f832f7` on `main`, 1 file, +249 -0: `parts/seams-a/notes.md`.
+
+The COMMIT input said "staged diff: 0 files" because the file was untracked. Staging was scoped to `parts/seams-a/` per the item's scope, so nothing else could be swept in; the staged diff was confirmed to be that one file before committing. Both verifies re-run against the committed content still exit 0, and `git diff HEAD -- parts/seams-a/` is empty, so the blob in the commit is the blob the verifies read.
+
+Commit mechanics mirror `loop.commit_item` and the previous item: subject is `<item_id>: <statement>` verbatim, author and committer pinned to `plimsoll <noreply>`, `--no-gpg-sign`, `core.hooksPath=/dev/null`. Confirmed after the fact: `%G?` reports `N`, author `plimsoll <noreply>`. The clone's local config already carries `commit.gpgsign=false` and `core.hooksPath=/dev/null`, but the flags were passed explicitly anyway rather than relying on config that a later item could change.
+
+**Two things the next item needs**
+
+`DEVLOG.md` is untracked in this worktree and stays that way, as it was after the previous item. It is the outer harness's file, it is outside this item's scope, and committing it here would be the run quietly making the D7 decision before the D7 item gets to it. Worth stating plainly because it is load-bearing for D7: that file is currently unstamped, so whatever D7 implements must handle the already-unstamped-and-ours case or it will refuse the log of the run implementing it. The notes record this as a decision the D7 item owes.
+
+`/home/edward/Projects/build-harness` re-checked after the commit: still clean under `status --porcelain -uno`, still `0faf5df`, matching `parts/baseline/build-harness.state`. Nothing this item did wrote outside the clone.
+
+Suite was 684 passed at EXECUTE and no code changed between then and the commit, so the baseline in `parts/baseline/tests-collected.txt` is untouched and still means what it did.
+
+## 2026-08-01 — i_7a02e02bb5a7 — Locate the code seams for D6 (blocked.write_blocked, the exit-2 path and per-item attempt exhaustion), D8 (the assumption table, the ASSUMPTIONS.md renderer, and how findings.py writes and renders FINDINGS.md) and D1 (run row, bounds.is_metered, event emission), naming files, functions and the existing tests, into parts/seams-b/notes.md.
+
+COMMIT note for item i_7a02e02bb5a7 (locate seams for D6, D8, D1):
+
+**Committed** `c727c69` on `main`, 1 file, +382 -0: `parts/seams-b/notes.md`.
+
+The COMMIT input said "staged diff: 0 files" because the file was untracked, the same as the two items before it. Staging was scoped to `parts/seams-b/` so nothing else could be swept in; the staged diff was confirmed to be that one file before committing. Both verifies re-run after the commit still exit 0, and `git diff HEAD -- parts/seams-b/` is empty, so the blob in the commit is the blob the verifies read.
+
+Commit mechanics mirror `loop.commit_item` and the two previous items: subject is `<item_id>: <statement>` verbatim, author and committer pinned to `plimsoll <noreply>`, `--no-gpg-sign`, `core.hooksPath=/dev/null`. Confirmed after the fact: `%G?` reports `N`, author `plimsoll <noreply>`.
+
+`DEVLOG.md` stays untracked, for the reason the previous item recorded: it is the outer harness's file, it is outside this item's scope, and committing it would be the run quietly making the D7 decision before the D7 item gets to it. That reasoning is unchanged and this entry does not revisit it.
+
+**What the next items inherit**
+
+The note is a locating document only: no production code was touched by this item, and the full suite was 684 passed at EXECUTE with nothing changed between then and the commit, so `parts/baseline/tests-collected.txt` still means what it did.
+
+Every `file:line` anchor in the note was checked mechanically at EXECUTE by resolving each reference and printing the target line, not by transcription. Nine were wrong and were corrected before the commit, so the fixing items can trust the anchors as of `c727c69` — but they are anchors, not contracts: re-grep the symbol if a number has drifted, exactly as `parts/seams-a/notes.md` says.
+
+Three findings in the note are worth carrying forward because they change what the fixing items must do rather than just where they must look. `loop.reset_worktree` runs `git clean -fd` as well as `git reset --hard`, so a mid-run uncommitted `BLOCKED.md` does not survive the next retried item (D6). `attempt.cost_usd` is nullable and `progress` renders NULL as `UNMETERED`, so a usd run ceiling must treat NULL as not-counted rather than zero (D1). And SPEC.md:709-712's startup cap-versus-median check sits inside the same §5 section as the run ceiling but is D3, a spec amendment, so the D1 item must not implement it by proximity.
+
+`/home/edward/Projects/build-harness` re-checked after the commit: still clean under `status --porcelain -uno`, still `0faf5df`, matching `parts/baseline/build-harness.state`. Nothing this item did wrote outside the clone.
+
+## 2026-08-01 — i_7a02e02bb5a7 — Locate the code seams for D6 (blocked.write_blocked, the exit-2 path and per-item attempt exhaustion), D8 (the assumption table, the ASSUMPTIONS.md renderer, and how findings.py writes and renders FINDINGS.md) and D1 (run row, bounds.is_metered, event emission), naming files, functions and the existing tests, into parts/seams-b/notes.md.
+
+Committed.
+
+**Note for the next step**
+
+`c727c69` on `main`, 1 file, +382 -0: `parts/seams-b/notes.md`. The COMMIT input said "staged diff: 0 files" because the file was untracked; staging was scoped to `parts/seams-b/` so nothing else could be swept in. Both verifies re-run after the commit exit 0, and `git diff HEAD -- parts/seams-b/` is empty, so the committed blob is the blob the verifies read.
+
+Commit mechanics match the two previous items: subject is `<item_id>: <statement>` verbatim, author and committer pinned to `plimsoll <noreply>`, `--no-gpg-sign`, `core.hooksPath=/dev/null`. Confirmed after the fact: `%G?` is `N`, author `plimsoll <noreply>`.
+
+`DEVLOG.md` remains untracked, carrying the new entry. That is deliberate and unchanged from the previous item's reasoning: it is the outer harness's file, outside this item's scope, and committing it here would be the run quietly deciding D7 before the D7 item gets to it.
+
+Three things the fixing items inherit, all recorded in the note and the DEVLOG entry:
+
+- `loop.reset_worktree` runs `git clean -fd` as well as `git reset --hard`, so a mid-run uncommitted `BLOCKED.md` does not survive the next retried item (D6).
+- `attempt.cost_usd` is nullable and `progress` renders NULL as `UNMETERED`, so a usd run ceiling must treat NULL as not-counted, not zero (D1).
+- SPEC.md:709-712's startup cap-versus-median check sits in the same §5 section as the run ceiling but is D3, a spec amendment. D1 must not implement it by proximity.
+
+No production code was touched. Suite was 684 passed at EXECUTE with nothing changed between then and the commit, so `parts/baseline/tests-collected.txt` is untouched. `/home/edward/Projects/build-harness` re-checked after the commit: clean under `status --porcelain -uno` and still `0faf5df`, matching the recorded baseline.
+
+## 2026-08-01 — i_e939cbb24556 — Transcribe from DIVERGENCES.md the recorded reasoning for D2, D3, D5 and D9, and record the SPEC.md line numbers of the four superseded clauses (§5 max_step_cost / 4x running median, §5 startup cap-versus-median check, §7 harness-written LATER.md, §12 llm-backends transport seam), into parts/clauses/notes.md.
+
+Committed `a1b1aa7` on `main`: `parts/clauses/notes.md`, 201 lines, one file. Working tree clean apart from untracked `DEVLOG.md`, which was already untracked at the run baseline and is left alone (it is D7's subject, not this item's).
+
+**Note for the next step**
+
+Item i_e939cbb24556 is done and committed. All three verifies passed at exit 0 and each was shown to fail against an empty stub. The 684-test suite passes unchanged; no code was touched, so nothing in the suite was at risk.
+
+The next items to consume this are the four spec amendments (D2, D3, D5, D9). Read `parts/clauses/notes.md` before editing `SPEC.md`; three things in it change how those items should be scoped:
+
+- D2 and D3 each have more than one clause site. `max_step_cost` is stated at `SPEC.md:499`-504 and restated at `SPEC.md:681`-683; the startup cap-versus-median sentence appears at `SPEC.md:501`, `SPEC.md:682` and `SPEC.md:711`. An amendment note at one site leaves the others standing as unqualified spec, so each item covers all of its sites or cross-references between them.
+- D3's third site (`SPEC.md:711`-712) is inside the §5 run-ceiling defaults paragraph that the D1 code item implements against. Order D1 and D3 rather than running them adjacent.
+- `DIVERGENCES.md:122` miscites `LATER.md` as holding D9's reasoning. It does not; `SPEC.md:1357`-1360 (§16, "Usage must be parsed, not inherited") does. The D9 note should cite §16 alongside DIVERGENCES.md, and the amendment is narrower than the ledger implies: §16 is already correct and §12 is the section that never caught up.
+
+The section-number mismatch between the checklist wording ("§5 max_step_cost") and the ledger ("§3's max_step_cost") is resolved in the note: the clause physically sits in §3 and says "per §5" because §5 carries the sibling statement. Both numbers are pointing at real text, so neither item text is wrong.
+
+## 2026-08-01 — i_32c560ea2946 — Merge parts/seams-a, parts/seams-b and parts/clauses into parts/brief.md: one section per divergence D1, D2, D3, D5, D6, D7, D8, D9, D10, D11 giving the target file, the target clause and the intended change, and confirm none of D4, D12, D13, D14 or D15 is in scope.
+
+Committed on `main`: `parts/brief.md`, one file, 744 lines. Staging was scoped to
+`parts/brief.md` so nothing else could be swept in. `SPEC.md`, `DIVERGENCES.md`
+and every file under `plimsoll/` and `tests/` are untouched.
+
+The brief carries a header stating the no-deletion rule (DIVERGENCES.md:21-26)
+that governs the four amendments, then ten sections in the order D1, D2, D3, D5,
+D6, D7, D8, D9, D10, D11, each with the ledger row and verdict, the target files,
+the target clause quoted with its SPEC.md or SCHEMA.md line anchors, and the
+intended change. Then an out-of-scope table and a cross-cutting section.
+
+It preserves, rather than summarising away, the decisions the part notes flagged
+as still owed and the traps they found: D1's nullable-cost rule (a usd ceiling on
+an all-NULL run must never alert) and the live `tick()` requirement; D6's
+`git clean -fd` trap and the parallel-worker race; D7's two decisions, the
+append-versus-regenerate shape and the already-unstamped live DEVLOG.md that a
+strict refusal would trip on at the very next item; D8's threading choice for
+`interpret()` and the post-`auto_decide` ordering constraint; D10's
+which-surface decision; D11's rule that the refusal must not be gated on
+`sandbox_available()`. Where this run's ASSUMPTIONS.md has already decided a
+question, the brief says so and says not to re-decide it.
+
+Out of scope, confirmed against the ledger at DIVERGENCES.md:40-56: D4 is fixed
+in `d53cbd4`; D12 is open but is a phase of work, not a patch; D13 and D14 both
+carry the verdict "decide" and no decision has been taken; D15 is status "worse"
+and deferred.
+
+**Note for the next step**
+
+Both verifies exit 0 and were re-run after the commit, so the committed blob is
+the blob they read. One honest limitation worth recording: v_05c777b354d2 alone
+does not discriminate a real merge from a copy of `parts/clauses/notes.md`, which
+also mentions all ten ids in its cross-references and so passes that check on its
+own. It fails v_ab5bc1c77b8e, so the pair does discriminate. A sharper single
+check would have been a count of `^## D` headings equal to 10.
+
+Two things the downstream items inherit from the merge itself:
+
+- `cli.cmd_run` is touched by both D1 (two subparser arguments, two INSERT
+  columns) and D8 (an insert after `interpret`). Different lines, same function,
+  so build in either order but expect the second to rebase over the first.
+- Three of the six code fixes need no schema migration at all. D1's two ceiling
+  columns, D8's `assumption` table and both `ceiling.alert` and
+  `assumption.recorded` have been in the DDL and the §3 registry since v1/v2.
+  `tests/test_events.py:39` and `tests/test_schema.py:56` stay untouched.
+
+`tests/test_loop.py:380` remains the one existing expectation to re-read before
+editing, flagged by both D6 and D7: its two-file commit count is coupled to how
+DEVLOG.md is written and could move if a new file appears in the worktree.
+
+No production code was touched. The suite was 684 passed at EXECUTE with nothing
+changed between then and the commit, so `parts/baseline/tests-collected.txt` is
+untouched. DEVLOG.md stays untracked, as at the run baseline and as for the three
+previous items: it is D7's subject, and committing it here would be this run
+quietly deciding D7 before the D7 item runs.
+
+## 2026-08-01 — i_32c560ea2946 — Merge parts/seams-a, parts/seams-b and parts/clauses into parts/brief.md: one section per divergence D1, D2, D3, D5, D6, D7, D8, D9, D10, D11 giving the target file, the target clause and the intended change, and confirm none of D4, D12, D13, D14 or D15 is in scope.
+
+COMMIT done.
+
+**Note for the next step**
+
+`04fb84d` on `main`, 1 file, +744 -0: `parts/brief.md`. Author and committer pinned to `plimsoll <noreply>`, `--no-gpg-sign`, `core.hooksPath=/dev/null`, `%G?` is `N`. Subject is `<item_id>: <statement>` verbatim from `checklist.yaml:68`. Staging was scoped to `parts/brief.md` alone, so nothing else could be swept in; `git diff HEAD -- parts/brief.md` is empty, so the committed blob is the blob the verifies read. Both verifies re-run after the commit exit 0.
+
+One deviation from the previous item, deliberate: `a1b1aa7` was authored as `EdwardAThomson` while every other commit in this run is `plimsoll <noreply>`. I followed the dominant pattern rather than the immediately preceding one. If the run wants the operator identity instead, `a1b1aa7` is the outlier to reconcile against, not this commit.
+
+`DEVLOG.md` stays untracked, carrying the new entry, unchanged from the reasoning of the three previous items: it is D7's subject, and committing it here would be this run quietly deciding D7 before the D7 item gets to it.
+
+The outer `/home/edward/Projects/build-harness` re-checked after the commit: clean under `status --porcelain -uno` and still `0faf5df`, matching the recorded baseline.
+
+Carried forward for the fixing items, all recorded in the brief:
+
+- `cli.cmd_run` is touched by both D1 (two subparser arguments, two INSERT columns) and D8 (an insert after `interpret`). Same function, different lines: build in either order and expect the second to rebase over the first.
+- `SPEC.md:711-712` is D3's third amendment site and sits inside the §5 run-ceiling paragraph the D1 code item implements against. Sequence them.
+- No schema migration is needed anywhere. D1's two ceiling columns, D8's `assumption` table, and both `ceiling.alert` and `assumption.recorded` have been in the DDL and the §3 registry since v1/v2, so `tests/test_events.py:39` and `tests/test_schema.py:56` stay untouched.
+- `tests/test_loop.py:380` is the one existing expectation to re-read before editing, flagged by both D6 and D7.
+
+Verify quality, stated plainly rather than left implicit: `v_05c777b354d2` on its own does not discriminate a real merge from a copy of `parts/clauses/notes.md`, which mentions all ten ids in its cross-references and passes that check. It fails `v_ab5bc1c77b8e`, so the pair does discriminate. A count of `^## D` headings equal to 10 would have been the sharper single check.
+
+No production code was touched. The suite was 684 passed at EXECUTE with nothing changed between then and the commit, so `parts/baseline/tests-collected.txt` is untouched.
+
