@@ -381,3 +381,21 @@ Three commits carry D3, all `plimsoll <noreply>`, unsigned, hooks disabled:
 
 Unchanged: the goal's "684-test suite" is a stale floor (768 now), and the full suite takes about 130s, over the default 120s command timeout.
 
+## 2026-08-01 — i_6cd73384e9ce — D3: leave §5's startup check that a cap sits above the observed median in place in SPEC.md and add an amendment note beside it, headed 'Amendment 2026-08-01', citing DIVERGENCES.md, restating the check in wall-clock and iterations for the same reason recorded for D2; fill the D3 Decision cell in DIVERGENCES.md; commit with 'D3:' in the message.
+
+COMMIT done. Item i_6cd73384e9ce is closed; worktree clean, nothing staged.
+
+Three commits carry D3, all `plimsoll <noreply>`, unsigned (`%G?` = N), hooks disabled:
+
+- `2cfd155` — the amendment: the `Amendment 2026-08-01 (D3)` block at `SPEC.md:701-724`, the D3 Decision cell, three tests appended to `tests/test_spec_amendments.py`.
+- `80ce79f` — ledger Status set to `**amended** 2cfd155`, D2's two-commit shape.
+- `31dce01` — the DEVLOG.md entry only, no code.
+
+All three verifies re-run on the final tree: **768 passed** (765 before, +3 from this item, none weakened, skipped or deleted), SPEC grep exit 0, ledger grep exit 0 with two `D3:` commits in range.
+
+**One correction worth carrying.** EXECUTE made this item's first two commits under the operator's git identity. SPEC.md §9's identity table forbids that: agent commits are `plimsoll <noreply>` and unsigned, so agent output is never attributed to the keyholder. I reset both (nothing pushed, and this repo writes no remote) and remade them with the harness identity, `--no-gpg-sign` and `core.hooksPath=/dev/null`. That is why the ledger cites `2cfd155` rather than the `2c2b547` EXECUTE's note names. I diffed the rewritten tree against the pre-rewrite tree: it differs in exactly one line, the ledger's own hash citation. `git config user.name` in this clone is the operator, so the default is wrong every time; later items should set the identity on the commit itself.
+
+**For D5 and D9, the two remaining amendments.** The pattern is now settled and reusable: a `D<n>_CLAUSE` constant plus three tests against `amendment_defect`/`amendment_note`, not a second checker; `**amended**` in the Status column has three users. Two practical notes: SPEC.md is hard-wrapped mid-phrase, so any assertion about a sentence must run over whitespace-collapsed text (my first scope control failed on a line break); and scope the note to one clause, proving the neighbours untouched with a negative control, which is what left D3 all three of its sites intact after D2.
+
+Unchanged: the goal's "684-test suite" is a stale floor (768 now), and the full suite takes about 130s, over the default 120s command timeout.
+
