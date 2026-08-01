@@ -88,6 +88,15 @@ class InvalidTransition(QueueError):
     """The requested edge is not in the SPEC.md §3 diagram."""
 
 
+class StateMovedUnderUs(InvalidTransition):
+    """Another writer changed the item between the edge check and the write.
+
+    A subclass, so callers that already handle a refused transition keep
+    working: from their side "this edge is not available" is the same answer
+    whether the state was wrong when read or became wrong before the write.
+    """
+
+
 class ClaimMismatch(QueueError):
     """Heartbeat presented a claim_id the item does not hold."""
 
@@ -161,6 +170,21 @@ def _set_state(
 
     ``claim_id``/``heartbeat_at`` are NULL unless ``state='running'`` (§1), so
     any edge leaving ``running`` clears them unless ``sets`` says otherwise.
+
+    The UPDATE is a compare-and-swap on the state it validated against, not a
+    blind write by id. The edge check above reads a row that was fetched
+    earlier, so between the read and the write another writer may have moved
+    the item: without the guard, the later write silently wins and the edge
+    that was actually taken is not the edge that was checked. Two workers
+    could both see ``ready``, both pass ``ready → running``, and both claim
+    the same item, with the second overwriting the first's claim_id and the
+    first still building.
+
+    Nothing today can hit that — ``detached.start`` holds an exclusive flock,
+    so one loop per run — which is exactly why it has never bitten and why it
+    would bite the moment the driver dispatches more than one item. `rowcount`
+    of 0 means the row moved under us, and that is a lost update, not a
+    no-op.
     """
     frm = item["state"]
     if (frm, to) not in _ALLOWED:
@@ -169,12 +193,21 @@ def _set_state(
     if to != "running":
         cols.setdefault("claim_id", None)
         cols.setdefault("heartbeat_at", None)
-    assignments = ", ".join(f"{name} = ?" for name in cols)
+    # Built as a list so an empty `cols` yields "SET state = ?" rather than a
+    # trailing comma. Reachable only when moving *to* running with no `sets`,
+    # which every caller today happens to avoid, and a syntax error is a poor
+    # way to find that out.
+    assignments = ", ".join(["state = ?", *(f"{name} = ?" for name in cols)])
     with conn:
-        conn.execute(
-            f"UPDATE item SET state = ?, {assignments} WHERE id = ?",
-            (to, *cols.values(), item["id"]),
+        cur = conn.execute(
+            f"UPDATE item SET {assignments} WHERE id = ? AND state = ?",
+            (to, *cols.values(), item["id"], frm),
         )
+        if cur.rowcount == 0:
+            raise StateMovedUnderUs(
+                f"item {item['id']!r}: expected {frm!r} at write time but another"
+                f" writer had already moved it; {frm} → {to} was not applied"
+            )
     append_event(
         conn,
         path,

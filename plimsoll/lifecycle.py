@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from plimsoll import audit, blocked, bounds, loop, presets, queue, stall
+from plimsoll import executor as executor_mod
 from plimsoll.db import ensure_state_dir, state_dir
 from plimsoll.events import append_event
 from plimsoll.interpret import RefusingHumanOverwrite
@@ -53,11 +54,41 @@ if TYPE_CHECKING:
 CONTROL_FILENAME = "control"
 CONTROL_VERBS = ("stop", "pause")
 
-# Claim TTL for startup reclamation. A live loop touches the heartbeat at
-# least once per item claim; five minutes of silence on a single-process 1a
-# harness means the process is dead, not slow — and reclamation only runs at
-# start, where the old process is by definition gone.
-CLAIM_TTL_S = 300
+# Claim TTL for startup reclamation: how stale a claim's heartbeat may be
+# before the claim is treated as abandoned and the item returned to `ready`.
+#
+# The old value, 300s flat, rested on "a live loop touches the heartbeat at
+# least once per item claim". That premise is wrong in the same way
+# `progress.HEARTBEAT_TTL_S`'s was, and for the same reason: beats happen at
+# step boundaries (`loop.run_item`), never *inside* a step, and one delegate
+# step is a whole `claude -p` session bounded by `DELEGATE_STEP_TIMEOUT_S`
+# (3600s). A healthy delegate step could therefore go twelve times the claim
+# TTL without beating.
+#
+# It has never bitten, and not because of the numbers. `queue.reclaim_stale`
+# has exactly one caller — the startup sweep in `run_loop` — and `cli.py`
+# refuses to start a second driver while a loop is alive, so the only thing
+# that ever sweeps is a process starting when nothing is running. The safety
+# was entirely in that call-site accident: add a periodic sweep, or dispatch
+# more than one worker, and a healthy item gets reclaimed mid-step while its
+# worker keeps going.
+#
+# So it is derived, not guessed: the longest a healthy step can take plus the
+# harness-side tail after the last beat. Imported rather than copied, because
+# two numbers that must stay in step drift the moment one is edited alone.
+CLAIM_GRACE_S = 300
+LOOP_CLAIM_TTL_S = CLAIM_GRACE_S
+DELEGATE_CLAIM_TTL_S = int(executor_mod.DELEGATE_STEP_TIMEOUT_S) + CLAIM_GRACE_S
+
+# Kept as the conservative default for callers that cannot say which executor
+# a run used. Reclaiming too eagerly is the dangerous direction, so anything
+# that knows the run should call `claim_ttl` instead.
+CLAIM_TTL_S = LOOP_CLAIM_TTL_S
+
+
+def claim_ttl(executor_kind: str | None) -> int:
+    """How stale a claim may be, per executor (SCHEMA.md §1's comparability)."""
+    return DELEGATE_CLAIM_TTL_S if executor_kind == "delegate" else LOOP_CLAIM_TTL_S
 
 
 class LifecycleError(Exception):
@@ -291,7 +322,10 @@ def run_loop(
     *,
     now: int,
     model: str = "faux-1",
-    ttl_s: int = CLAIM_TTL_S,
+    # None derives it from the run's own executor. An explicit value still
+    # wins, because the tests that exercise reclamation need to name a TTL,
+    # and a caller who says 60 means 60.
+    ttl_s: int | None = None,
     control_root: str | Path | None = None,
     sleep: Callable[[float], None] = time.sleep,
     stall_window: int = stall.DEFAULT_STALL_WINDOW,
@@ -358,7 +392,8 @@ def run_loop(
         # Dry: never reclaims, promotes, or claims — a dry run has never
         # held a claim, so the startup sweep has nothing to sweep.
         return "dry"
-    queue.reclaim_stale(conn, path, run_id, now=now, ttl_s=ttl_s)
+    effective_ttl = claim_ttl(run_row[7]) if ttl_s is None else ttl_s
+    queue.reclaim_stale(conn, path, run_id, now=now, ttl_s=effective_ttl)
     items_this_call = 0
 
     # `now` is frozen for the whole call, which is right for reproducible
@@ -470,7 +505,7 @@ def resume(
     *,
     now: int,
     model: str = "faux-1",
-    ttl_s: int = CLAIM_TTL_S,
+    ttl_s: int | None = None,   # None: derived from the run's executor
     control_root: str | Path | None = None,
     sleep: Callable[[float], None] = time.sleep,
     executor: Executor | None = None,
