@@ -159,13 +159,44 @@ In flight. Writing `DESIGN-DEBT.md` from the comparison run's gap axes, and
 amending two `LATER.md` sections that have gone stale, including the one about
 unreachable machinery, which still says the pattern occurred four times.
 
+Nine of eleven items in 77 minutes at $2.52 per shipped item, which is the best
+throughput any run has managed, and then it parked on the assembly item.
+`toolchain.required_binaries` misparsed its five multi-line `python -c`
+verifies and demanded binaries called `p`, `not` and `p+:+n`, which are
+fragments of the programs' own source. That is the fourth instance of this
+function inventing requirements, and it happened twenty minutes after the entry
+above called the first one "the first recorded instance". Root cause: the
+parser split on every newline before lexing, so a quoted argument spanning
+lines was torn out of its quotes. Fixed in `183a05b`.
+
+Two further things fell out of unparking it:
+
+**Running the harness from inside the target silently runs the target's copy.**
+The first resume was launched with the working directory set to the clone, so
+Python put the clone's `plimsoll/` first on `sys.path` and the run blocked
+again on the same misparse, against the unfixed parser it had just been
+rescued from. Nothing said which harness was executing. Every clone this
+project drives contains a `plimsoll/`, so this is the normal case rather than
+an exotic one.
+
+**`BLOCKED.md` was never written.** The `EXHAUSTED` banner told the operator to
+read `BLOCKED.md`, and the file at the clone's root was the one inherited from
+the repository, last touched on 2026-07-29 and describing an item that needed
+an API key. Nothing marked it stale. That is divergence D6 with a sharper edge
+than the ledger records: an unwritten `BLOCKED.md` is a gap, but an inherited
+one reads as current and answers a question nobody asked.
+
 ---
 
 ## Open
 
 - `DESIGN-DEBT.md` does not exist yet; `r_6323a6e98c87` is writing it.
-- D13 (are negative controls mandatory) and D14 (`--resume` on the delegate
-  path contradicts §4's fresh-session claim) are decisions nobody has taken.
-  Both are in `DIVERGENCES.md` with the argument on each side.
+- The `EXHAUSTED` banner has no currency check. `_stall_is_current` exists so a
+  recovered stall stops alarming; exhaustion never got the equivalent, so
+  `r_b2c588921361` still reports "5 of 17 done, blocked on #5" while it works
+  on item #11. An alarm that stays on after the problem is gone teaches the
+  operator to ignore it, which is what that sibling docstring says.
+- Running the harness from a working directory that contains a `plimsoll/`
+  package uses that copy. Nothing warns. See `r_6323a6e98c87` above.
 - The two live runs are not archived under `evidence/`, because their documents are
   still being written. Archive them when they end.
