@@ -76,6 +76,32 @@ def waiting_on_blocked(conn: sqlite3.Connection, run_id: str) -> list[sqlite3.Ro
     )
 
 
+def _last_failing_output(conn: sqlite3.Connection, run_id: str) -> list[tuple]:
+    """The most recent failing verify per parked item, with what it said.
+
+    This is the whole point of storing the output at all. A parked item's
+    `block_reason` names the command that failed; until schema v15 nothing
+    anywhere recorded its output, so BLOCKED.md could say what was run and
+    never what went wrong. Item i_d425db3b8fee of run r_b2c588921361 failed
+    four times in one afternoon and left no error message behind.
+    """
+    rows = _rows(
+        conn,
+        "SELECT r.item_id, r.command, r.output_tail, r.output_truncated,"
+        "       MAX(r.ran_at) AS ran"
+        " FROM receipt r JOIN item i ON i.id = r.item_id"
+        " WHERE i.run_id = ? AND i.state IN ('blocked', 'failed')"
+        "   AND r.exit_code <> 0"
+        " GROUP BY r.item_id",
+        (run_id,),
+    )
+    return [
+        (r["item_id"], r["command"], r["output_tail"] or "", bool(r["output_truncated"]))
+        for r in rows
+        if r["output_tail"]
+    ]
+
+
 def render_blocked_body(conn: sqlite3.Connection, run_id: str) -> str:
     parked = blocked_items(conn, run_id)
     waiting = waiting_on_blocked(conn, run_id)
@@ -111,6 +137,20 @@ def render_blocked_body(conn: sqlite3.Connection, run_id: str) -> str:
                 ]
             else:
                 lines.append("")
+
+    lines += ["## What the verify said", ""]
+    said = _last_failing_output(conn, run_id)
+    if said:
+        for item_id, command, tail, truncated in said:
+            lines.append(f"### {item_id}")
+            lines.append("")
+            lines.append(f"- command: `{command}`")
+            if truncated:
+                lines.append("- (output truncated; the tail is what follows)")
+            fence = fence_for(tail)
+            lines += ["", f"  {fence}", *_indent(tail), f"  {fence}", ""]
+    else:
+        lines += ["No failing verify recorded output.", ""]
 
     lines += ["## Waiting on a parked item", ""]
     if waiting:
