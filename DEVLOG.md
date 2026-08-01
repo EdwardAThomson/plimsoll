@@ -210,3 +210,17 @@ Carried forward for later items:
 - `tests/test_safety.py::TestNoRemoteWritePath` scans everything tracked under `plimsoll/` and `scripts/` for the literal substring "pu"+"sh", comments included. Any future item writing prose in those directories must avoid the word; it cost one round-trip here.
 - Suite is now 711 collected against the 684 baseline floor (`-ge`), so further test additions remain safe.
 
+## 2026-08-01 — i_ee5ec22e8823 — D11: make the read_file tool refuse the .env contents safety.sandboxed_argv already masks for shell commands (SPEC.md §8), with the refusal visible to the step rather than a silent empty read; add a test named so it matches -k 'read_file and (env or secret or masked)' and a second test named so it matches -k 'read_file and (ordinary or still_reads or negative_control)' proving read_file still returns an ordinary file's contents; fill the D11 Decision cell in DIVERGENCES.md; commit with 'D11:' in the message, naming any existing test changed because it encoded the old behaviour.
+
+Nothing to commit: the working tree is clean and both D11 commits already landed during EXECUTE. Verified state rather than re-committing.
+
+**COMMIT note — i_ee5ec22e8823 (D11), done**
+
+All four verify legs exit 0. `git status` is clean; `git log --grep='D11:' 0faf5df..HEAD` finds `c0fbfbc` (the fix) and `33fd0a6` (the ledger hash citation), satisfying the ≥1 requirement twice over. The item is complete and needs no follow-up.
+
+*Shipped.* `safety.MASKED_FILENAMES` plus `masked_paths()`/`is_masked_path()`; `sandboxed_argv` iterates that tuple instead of hardcoding `.env`, so the shell mask and the tool refusal cannot drift apart; `loop._dispatch_tool` returns a `refused: ...` string for a masked path before reading. Five tests in `tests/test_safety.py::TestReadFileDoor`, driving a real PREPARE step so the assertion is on the tool-result the model received. Suite 711 → 716, no existing test changed, weakened, skipped or deleted. `DIVERGENCES.md` D11 is `**fixed** \`c0fbfbc\`` with the decision in prose; Debt `✓` left in place, since the preamble defines it as presence in the agent comparison, which a fix does not discharge.
+
+*For the next item.* Four of the ten are now done (D4 was already fixed before this run; D7, D10, D11 landed here). Six remain: D6, D8, D1 as code fixes and D2, D3, D5, D9 as spec amendments — seven items, since D2 and D3 share one amendment note per the goal but are separate ledger rows.
+
+Two things worth carrying forward. The goal's "684-test suite" is stale: the tree is at 716 and each item adds tests, so read that clause as "the full suite", not the literal count. And `ruff format --check` disagrees with the entire existing codebase, so it is not this project's formatter; `ruff check` is the one that passes and the one to use.
+
