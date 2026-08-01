@@ -26,6 +26,7 @@ stale rather than printed as news.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import subprocess
 import sys
@@ -205,6 +206,86 @@ def loop_liveness(run: sqlite3.Row, root: str, now: float) -> tuple[bool, str]:
     return True, f"running (pid {pid}, last heartbeat {_fmt_duration(age)} ago)"
 
 
+def _alarms(conn: sqlite3.Connection, run: sqlite3.Row, alive: bool | None) -> list[str]:
+    """The conditions that mean "stop reading and do something", first.
+
+    Everything else in this report is a description. These are the two states
+    where the run needs the operator and cannot get them, and both were
+    previously legible only by inference: a stall showed up as a long "since
+    last established" window the reader had to judge for themselves, and an
+    exhausted queue showed up as nothing whatsoever.
+
+    Ordered by what has to be acted on: exhaustion is terminal without
+    intervention, a stall may still resolve itself. A run that is neither
+    prints nothing here, which is the point — an alarm that shows on healthy
+    runs is wallpaper within a day.
+    """
+    if run["ended_at"] is not None:
+        # A finished run's history is not an emergency. Both conditions below
+        # describe a run that is supposed to still be going.
+        return []
+
+    lines: list[str] = []
+    exhausted = conn.execute(
+        "SELECT data FROM event WHERE run_id = ? AND type = 'run.exhausted'"
+        " ORDER BY seq DESC LIMIT 1",
+        (run["id"],),
+    ).fetchone()
+    if exhausted is not None:
+        data = json.loads(exhausted[0])
+        names = ", ".join(data.get("blocked") or []) or "none recorded"
+        lines.append(
+            f"EXHAUSTED — the queue has nothing runnable: {data.get('items_done')}"
+            f" of {data.get('items_total')} done, blocked on {names},"
+            f" {data.get('waiting_on_blocked')} item(s) waiting on those."
+        )
+        lines.append("  Nothing further happens unaided. See BLOCKED.md.")
+
+    stalled = conn.execute(
+        "SELECT data FROM event WHERE run_id = ? AND type = 'stall.detected'"
+        " ORDER BY seq DESC LIMIT 1",
+        (run["id"],),
+    ).fetchone()
+    if stalled is not None and _stall_is_current(conn, run["id"]):
+        data = json.loads(stalled[0])
+        lines.append(
+            f"STALLED — {data.get('items_since_result')} attempt(s) since"
+            f" anything was established (window {data.get('window')})."
+        )
+        tried = data.get("tried") or []
+        if tried:
+            lines.append(f"  Tried: {'; '.join(tried)}")
+
+    if not lines and alive is False:
+        # Weaker than the two above and deliberately last: the loop being gone
+        # is only an alarm when the run did not end. It can be legitimate (an
+        # operator pause), so it says what is known, not what it means.
+        lines.append(
+            "NO LOOP — the run never recorded an ending and no process is"
+            " behind it. It was interrupted rather than finished."
+        )
+    return [*lines, ""] if lines else []
+
+
+def _stall_is_current(conn: sqlite3.Connection, run_id: str) -> bool:
+    """Has anything landed since the stall fired?
+
+    Without this the banner is permanent: a run that stalled once and then
+    recovered would carry the alarm to its grave, and an alarm that stays on
+    after the problem is gone teaches the operator to ignore it.
+    """
+    row = conn.execute(
+        "SELECT"
+        " (SELECT MAX(seq) FROM event WHERE run_id = ? AND type = 'stall.detected'),"
+        " (SELECT MAX(seq) FROM event WHERE run_id = ? AND ("
+        "   type = 'finding.recorded'"
+        "   OR (type = 'item.state_changed' AND data LIKE '%\"to\": \"done\"%')))",
+        (run_id, run_id),
+    ).fetchone()
+    stall_seq, result_seq = row
+    return stall_seq is not None and (result_seq is None or result_seq < stall_seq)
+
+
 def _header(run: sqlite3.Row, root: str | None, now: float) -> list[str]:
     lines = [f"run {run['id']} ({run['mode']})", f"goal: {run['goal']}"]
     lines.append(f"started: {_fmt_ts(run['started_at'])}")
@@ -269,7 +350,7 @@ def _render_closed(
     alive: bool | None = None,
 ) -> str:
     run_id = run["id"]
-    lines = _header(run, git_root, now)
+    lines = _alarms(conn, run, alive) + _header(run, git_root, now)
     lines.append("")
 
     items = _rows(
@@ -347,7 +428,7 @@ def _render_open(
     # No done/total, no percentage, no estimate anywhere in this rendering:
     # the denominator is invented by the thing being measured (SPEC §7).
     run_id = run["id"]
-    lines = _header(run, root, now)
+    lines = _alarms(conn, run, alive) + _header(run, root, now)
     lines.append("")
 
     # Superseded findings are excluded from both lists rather than rendered

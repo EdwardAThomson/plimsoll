@@ -28,7 +28,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 STATE_DIR = ".plimsoll"
 # Run roots created before the tool was named carry `.harness/`. They are read
@@ -213,6 +213,12 @@ EVENT_TYPES: tuple[str, ...] = (
     "scope.exceeded",
     "pricing.unknown_model",
     "verify.suspect",
+    # v12. A run whose every remaining item waits on a blocked one has nothing
+    # runnable and never will, unaided. The loop already detected this and
+    # returned "blocked", but said so only to its caller: nothing reached the
+    # run row, the event stream or the operator. Run r_f6dca96683df died that
+    # way on 2026-08-01 and read as merely quiet for nine and a half hours.
+    "run.exhausted",
 )
 
 _EVENT_TYPE_SQL = ", ".join(f"'{t}'" for t in EVENT_TYPES)
@@ -457,6 +463,10 @@ _DDL_V11 = """
 ALTER TABLE finding ADD COLUMN supersedes TEXT REFERENCES finding(id);
 """
 
+# Schema v12: the registry admits ``run.exhausted``, so the event table needs
+# v5's rebuild for the CHECK to accept it. Same shape as v8 and v9.
+_DDL_V12 = _DDL_V8
+
 _MIGRATIONS: dict[int, str] = {
     1: _DDL_V1,
     2: _DDL_V2,
@@ -469,6 +479,7 @@ _MIGRATIONS: dict[int, str] = {
     9: _DDL_V9,
     10: _DDL_V10,
     11: _DDL_V11,
+    12: _DDL_V12,
 }
 
 TABLES = (

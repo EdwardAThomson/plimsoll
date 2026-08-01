@@ -221,7 +221,7 @@ def record_finding(
     return fid
 
 
-def _fence_for(value: str) -> str:
+def fence_for(value: str) -> str:
     """A fence longer than the longest backtick run in ``value`` (CommonMark).
 
     Without this, evidence that itself contains a fenced block closes ours
@@ -245,7 +245,7 @@ def _field(name: str, value: str) -> list[str]:
     """
     if "\n" not in value:
         return [f"- {name}: {value}"]
-    fence = _fence_for(value)
+    fence = fence_for(value)
     # Indent only non-empty lines. Indenting a blank one would write two
     # spaces of literal content inside the fence, and rstripping instead
     # would silently edit trailing whitespace out of the evidence — both are

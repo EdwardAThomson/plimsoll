@@ -1,0 +1,148 @@
+"""``BLOCKED.md`` — what a run is owed when it runs out of runnable work.
+
+SPEC.md §3's bounds table ends every retry ladder with "2 attempts, then
+BLOCKED.md", and ``lifecycle.run_loop`` has always had the exit that means it:
+nothing is ready, not everything is done, so blocked items hold the queue and
+the driver returns. What it did not have was any way of *saying so*. The
+return value went to the caller and nowhere else: no run row, no event, no
+file. ``audit.run_audit`` appends to BLOCKED.md, but only at ``goal_verified``,
+which is precisely the ending an exhausted run never reaches.
+
+Run ``r_f6dca96683df`` died into that silence on 2026-08-01. One item's frozen
+verify was unsatisfiable, every remaining item depended on it, and the loop
+exhausted the queue thirty-five minutes in. The process exited, the run row
+kept ``ended_at IS NULL``, and for nine and a half hours the only trace was a
+``progress`` report that looked quiet rather than dead.
+
+The rendering is the FINDINGS.md discipline (SCHEMA.md §2): stamped,
+regenerated whole from the item table, and refusing to overwrite an unstamped
+file, because a hand-written BLOCKED.md is an operator's note and not ours to
+destroy. Timestamps are parameters, never clocked here.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+from plimsoll.findings import fence_for
+from plimsoll.interpret import RefusingHumanOverwrite, render_stamp
+from plimsoll.survey import parse_stamp
+
+BLOCKED_FILENAME = "BLOCKED.md"
+
+
+def _rows(conn: sqlite3.Connection, sql: str, params: tuple) -> list[sqlite3.Row]:
+    """Row access by name, whatever the caller's connection was configured for.
+
+    `lifecycle` and the e2e drivers do not all hand in a `Row` connection, and
+    a renderer that reads `item['ordinal']` on a plain tuple fails at the one
+    moment it exists for: the run has just died and this is the report.
+    """
+    cur = conn.cursor()
+    cur.row_factory = sqlite3.Row
+    return cur.execute(sql, params).fetchall()
+
+
+def blocked_items(conn: sqlite3.Connection, run_id: str) -> list[sqlite3.Row]:
+    """Every parked item, in checklist order, with what parked it."""
+    return _rows(
+        conn,
+        "SELECT ordinal, id, statement, state, block_kind, block_reason,"
+        " consecutive_failures FROM item"
+        " WHERE run_id = ? AND state IN ('blocked', 'failed')"
+        " ORDER BY ordinal",
+        (run_id,),
+    )
+
+
+def waiting_on_blocked(conn: sqlite3.Connection, run_id: str) -> list[sqlite3.Row]:
+    """Items that will never run while the parked ones stay parked.
+
+    This is the part an operator cannot see from the item states alone. One
+    blocked item reads as one problem; the dependents are what turn it into a
+    dead run, and naming them is the difference between "fix this when you get
+    to it" and "nothing else can happen until you do".
+    """
+    return _rows(
+        conn,
+        "SELECT DISTINCT i.ordinal, i.id, i.statement FROM item i"
+        " JOIN item_dep d ON d.item_id = i.id"
+        " JOIN item b ON b.id = d.depends_on"
+        " WHERE i.run_id = ? AND i.state NOT IN ('done', 'abandoned')"
+        " AND b.state IN ('blocked', 'failed')"
+        " ORDER BY i.ordinal",
+        (run_id,),
+    )
+
+
+def render_blocked_body(conn: sqlite3.Connection, run_id: str) -> str:
+    parked = blocked_items(conn, run_id)
+    waiting = waiting_on_blocked(conn, run_id)
+
+    lines = ["# Blocked", ""]
+    if not parked:
+        # An empty ledger is a statement, the same way an empty findings
+        # section is: it says the queue emptied for some other reason.
+        lines += ["Nothing is parked.", ""]
+    else:
+        lines += ["## Parked", ""]
+        for item in parked:
+            lines.append(f"### #{item['ordinal']} {item['statement']}")
+            lines.append("")
+            lines.append(f"- item: {item['id']}")
+            lines.append(f"- state: {item['state']}")
+            if item["block_kind"]:
+                lines.append(f"- block_kind: {item['block_kind']}")
+            lines.append(f"- consecutive_failures: {item['consecutive_failures']}")
+            reason = (item["block_reason"] or "").strip()
+            if reason:
+                # Block reasons carry the failing verify verbatim, newlines and
+                # all. Contained for the same reason finding evidence is: a
+                # heredoc body in a reason must not become document structure.
+                fence = fence_for(reason)
+                lines += [
+                    "- reason:",
+                    "",
+                    f"  {fence}",
+                    *_indent(reason),
+                    f"  {fence}",
+                    "",
+                ]
+            else:
+                lines.append("")
+
+    lines += ["## Waiting on a parked item", ""]
+    if waiting:
+        for item in waiting:
+            lines.append(f"- #{item['ordinal']} {item['statement']} ({item['id']})")
+        lines.append("")
+    else:
+        lines += ["Nothing.", ""]
+
+    while lines and lines[-1] == "":
+        lines.pop()
+    return "\n".join(lines) + "\n"
+
+
+def _indent(text: str) -> list[str]:
+    return [f"  {line}" if line else "" for line in text.split("\n")]
+
+
+def write_blocked(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    root: str | Path,
+    generated_at: str,
+) -> Path:
+    """Regenerate ``<root>/BLOCKED.md`` whole, under the §2 stamp discipline."""
+    path = Path(root) / BLOCKED_FILENAME
+    if path.exists() and parse_stamp(path.read_text(encoding="utf-8")) is None:
+        raise RefusingHumanOverwrite(
+            f"{path} exists without a valid provenance stamp — human-authored,"
+            " read-only"
+        )
+    stamp = render_stamp(run_id, generated_at, regenerable=True)
+    path.write_text(stamp + "\n" + render_blocked_body(conn, run_id), encoding="utf-8")
+    return path

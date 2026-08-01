@@ -373,6 +373,7 @@ from "I stopped receiving" is the failure P6 names.
 | `finding.recorded` | status, claim, supersedes (when correcting) | established or ruled out |
 | `assumption.recorded` | ambiguity, choice, reversal_cost | a decision was made for you |
 | `stall.detected` | window, items_since_result, tried | §3's stall signal |
+| `run.exhausted` | items_done, items_total, blocked, waiting_on_blocked | the queue has nothing runnable and will not, unaided |
 | `ceiling.alert` | unit, value, multiple | at each multiple, not once |
 | `transport.retry` | condition, action, model_before, model_after | rate limit, overflow, failover |
 | `pricing.unknown_model` | model, prompt_tokens, completion_tokens | metering backend, model absent from its price table; cost stays NULL |

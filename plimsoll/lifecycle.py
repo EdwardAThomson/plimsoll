@@ -41,9 +41,10 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from plimsoll import audit, bounds, loop, presets, queue, stall
+from plimsoll import audit, blocked, bounds, loop, presets, queue, stall
 from plimsoll.db import ensure_state_dir, state_dir
 from plimsoll.events import append_event
+from plimsoll.interpret import RefusingHumanOverwrite
 from plimsoll.turn import Backend
 
 if TYPE_CHECKING:
@@ -138,6 +139,56 @@ def _run_row(conn: sqlite3.Connection, run_id: str) -> tuple:
     if row is None:
         raise UnknownRun(f"no run {run_id!r}")
     return row
+
+
+def _record_exhausted(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    run_id: str,
+    root: str | Path,
+    now: float,
+) -> None:
+    """Say, three ways, that the queue has nothing runnable left.
+
+    Three because the operator may be reading any one of them and none is a
+    superset of the others: the event stream is what a watcher tails, the run
+    row is what `progress` reads, and BLOCKED.md is the only one that survives
+    the database being unreadable and the only one that says *what is owed*.
+
+    Writing BLOCKED.md must never be what stops this being recorded, so a
+    refusal to overwrite an operator's own file is caught: the event is the
+    durable record and the file is a rendering of it.
+    """
+    parked = blocked.blocked_items(conn, run_id)
+    waiting = blocked.waiting_on_blocked(conn, run_id)
+    done, total = _item_counts(conn, run_id)
+    append_event(
+        conn,
+        path,
+        run_id,
+        "run.exhausted",
+        data={
+            "items_done": done,
+            "items_total": total,
+            "blocked": [f"#{item['ordinal']} {item['id']}" for item in parked],
+            "waiting_on_blocked": len(waiting),
+        },
+    )
+    try:
+        blocked.write_blocked(
+            conn,
+            run_id,
+            root=root,
+            generated_at=_stamp_time(now),
+        )
+    except RefusingHumanOverwrite:
+        pass
+
+
+def _stamp_time(now: float) -> str:
+    from datetime import UTC, datetime
+
+    return datetime.fromtimestamp(now, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _item_counts(conn: sqlite3.Connection, run_id: str) -> tuple[int, int]:
@@ -357,7 +408,18 @@ def run_loop(
                 end_run(conn, path, run_id, end_reason="goal_verified", now=tick())
                 return "goal_verified"
             # Nothing ready and not everything done: blocked items hold the
-            # queue. The run stays open — BLOCKED.md names what is owed.
+            # queue. The run stays open, because a parked item can be
+            # unparked and the work resumed; what must not stay quiet is that
+            # nothing further will happen unaided.
+            #
+            # This exit used to say so only through its return value, which
+            # reached the caller and stopped there. Run r_f6dca96683df exited
+            # here thirty-five minutes in and read as a healthy quiet run for
+            # nine and a half hours: the process was gone, `ended_at` was
+            # NULL, and no event, file or report distinguished "finished
+            # early" from "cannot continue". Now the fact is written three
+            # times over, because the operator may be reading any one of them.
+            _record_exhausted(conn, path, run_id, root, tick())
             return "blocked"
         if not preset.auto_continue and items_this_call:
             # One item per go-ahead: work remains, but the boundary belongs
