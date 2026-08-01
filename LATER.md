@@ -12,13 +12,13 @@ was noticed under and where it should land instead of the 1a diff.
 - **Startup validation: a cost cap set below the observed median is a
   configuration error** (SPEC.md §3/§5, "the harness says so at startup").
   There is no startup surface in 1a until the run driver exists; wire it where
-  `harness start` (#16b/#19) assembles the run, using
+  `plimsoll start` (#16b/#19) assembles the run, using
   `bounds.item_cost_cap()` against the configured value.
 - **Run-driver config for ladder rungs 3–4.** 1b-14 ships the mechanism —
   `LoopExecutor(rotate=..., fallback=...)`, both optional, exercised in
   `tests/test_response_ladder.py` — but no 1b item gives the operator a
   config surface (credential list, fallback model) that populates them at
-  `harness start`. SPEC.md §4 notes fallback "is a config list rather than
+  `plimsoll start`. SPEC.md §4 notes fallback "is a config list rather than
   an integration"; wire it where the run driver assembles the executor.
 - **Config-driven git execution vectors on agent-writable repos.** Item 18
   closed the hook vector on the mechanical commit (`core.hooksPath=/dev/null`
@@ -45,7 +45,7 @@ was noticed under and where it should land instead of the 1a diff.
 
 ## Memory invalidation is not built (SPEC.md §6) — the largest known gap
 
-There is no `build_harness/memory.py`. The durable/volatile split, the probe
+There is no `plimsoll/memory.py`. The durable/volatile split, the probe
 command carried by every volatile entry, and the re-probe at the first step of
 every run are all specified in §6 and absent from 1a and 1b.
 
@@ -93,7 +93,7 @@ it has either happened or it has not.
 
 The obvious repair is to commit `SPEC.md` and `ASSUMPTIONS.md` as soon as
 INTERPRET returns rather than waiting for `_commit_preamble` after PLAN, and
-to let `harness run --run-id <existing>` resume from whichever preamble stage
+to let `plimsoll run --run-id <existing>` resume from whichever preamble stage
 last completed. That saves the INTERPRET call and, more importantly, saves the
 *interpretation* — the artifact SPEC.md §1 asks the operator to read before
 anything else. Re-running INTERPRET does not reproduce it, it produces a new
@@ -113,7 +113,7 @@ correctly, covered by passing tests, and reachable by nothing.
   could not be paused by the operator it was built for.
 - `findings.record_finding` had a table, a renderer, a `progress` section and
   a `stall` check reading its event. Its only caller was the e2e driver.
-- After `harness finding` shipped, no run used it, because
+- After `plimsoll finding` shipped, no run used it, because
   `StepPayload.render` never told the agent it existed.
 - `toolchain.required_binaries` was fixed three times for three different
   parse bugs, each of which had passing unit tests over the function and no
@@ -201,7 +201,7 @@ Read them there rather than trusting this summary.
 
 ## A frozen verify that is wrong has no correction path
 
-Found 2026-07-29 on the first real `harness run`. PLAN authored a verify
+Found 2026-07-29 on the first real `plimsoll run`. PLAN authored a verify
 asserting a hand-computed character count of `(4, 6, 33)`; the true count is
 29. The delegate built the item correctly, the verify failed twice, and the
 item blocked at the retry limit. The code was right and the test was wrong.

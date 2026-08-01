@@ -12,7 +12,7 @@ checkpoint system.
 |        | knows.                                                              |
 | kill   | immediate. The claim expires and is reclaimed on next start (§3).   |
 
-The cooperative half is a control file, ``.harness/control``, holding one verb
+The cooperative half is a control file, ``.plimsoll/control``, holding one verb
 — file-based so it works unchanged once the loop is detached from any terminal
 (core-plan #16b) and an operator's ``stop`` needs no pipe to the process.
 ``kill`` deliberately has no request function: kill IS process death, and its
@@ -41,13 +41,13 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from build_harness import audit, bounds, loop, presets, queue, stall
-from build_harness.db import HARNESS_DIR, ensure_state_dir
-from build_harness.events import append_event
-from build_harness.turn import Backend
+from plimsoll import audit, bounds, loop, presets, queue, stall
+from plimsoll.db import ensure_state_dir, state_dir
+from plimsoll.events import append_event
+from plimsoll.turn import Backend
 
 if TYPE_CHECKING:
-    from build_harness.executor import Executor
+    from plimsoll.executor import Executor
 
 CONTROL_FILENAME = "control"
 CONTROL_VERBS = ("stop", "pause")
@@ -84,7 +84,7 @@ class UnknownControlVerb(LifecycleError):
 
 def control_path(root: str | Path) -> Path:
     """The control file for the state dir rooted at ``root``."""
-    return Path(root) / HARNESS_DIR / CONTROL_FILENAME
+    return state_dir(root) / CONTROL_FILENAME
 
 
 def _write_control(root: str | Path, verb: str) -> None:
@@ -269,7 +269,7 @@ def run_loop(
     supervisor's call (§7), and the abandoned attempt's worktree survives
     untouched for it.
 
-    ``control_root`` is where ``.harness/control`` lives — defaults to
+    ``control_root`` is where ``.plimsoll/control`` lives — defaults to
     ``root``, the production layout; tests keep state beside the worktree.
 
     ``executor`` (SPEC.md §16) is forwarded to every ``run_item``; ``None``

@@ -46,14 +46,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from build_harness.interpret import (
+from plimsoll.interpret import (
     InterpretResult,
     RefusingHumanOverwrite,
     render_stamp,
 )
-from build_harness.presets import AutonomyRefused, Preset
-from build_harness.survey import parse_stamp
-from build_harness.turn import Backend, Turn, Usage
+from plimsoll.presets import AutonomyRefused, Preset
+from plimsoll.survey import parse_stamp
+from plimsoll.turn import Backend, Turn, Usage
 
 CHECKLIST_FILENAME = "checklist.yaml"
 

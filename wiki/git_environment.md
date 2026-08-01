@@ -1,6 +1,6 @@
 ---
 name: git_environment
-desc: Machine git config gotchas that break test fixtures, and how build-harness commits are immune.
+desc: Machine git config gotchas that break test fixtures, and how plimsoll commits are immune.
 tags: [environment, git, testing]
 sources: []
 created: 2026-07-29T03:10:00Z
@@ -17,8 +17,8 @@ Re-probe rather than assume — but as of this writing, every tmp-repo fixture
 that makes an initial commit needs the opt-out.
 
 The upside: this config is a live negative control for the harness's own
-commit rules. `build_harness.loop.commit_item` is immune by construction —
-it pins `GIT_AUTHOR_*`/`GIT_COMMITTER_*` to `build-harness <noreply>` and
+commit rules. `plimsoll.loop.commit_item` is immune by construction —
+it pins `GIT_AUTHOR_*`/`GIT_COMMITTER_*` to `plimsoll <noreply>` and
 passes `--no-gpg-sign` on every commit (SPEC.md §9: an agent commit signed
 with an operator key misattributes authorship, so agent commits are never
 signed). `tests/test_commit.py` asserts this against a deliberately hostile
@@ -30,7 +30,7 @@ because `.git/hooks` is agent-writable — a hook would be agent code running
 in the harness environment, and a broken one would crash the mechanical
 commit. All harness-side git subprocesses (`loop._git`,
 `receipts.worktree_sha`, `progress`) additionally take their environment
-from `build_harness.safety.agent_env`, so `SSH_AUTH_SOCK` never reaches git
+from `plimsoll.safety.agent_env`, so `SSH_AUTH_SOCK` never reaches git
 or anything git spawns. Deeper config-driven vectors (`core.fsmonitor` on
 `git add`, etc.) are recorded in `LATER.md`, not closed.
 
@@ -40,16 +40,16 @@ the environment instead: `GIT_CONFIG_COUNT=2` with
 `GIT_CONFIG_KEY_0=commit.gpgsign`/`VALUE_0=false` and
 `GIT_CONFIG_KEY_1=core.hooksPath`/`VALUE_1=/dev/null`. `GIT_CONFIG_*` env
 vars outrank repo and user config for the child and everything it spawns —
-see `build_harness.safety.delegate_env`.
+see `plimsoll.safety.delegate_env`.
 
 A subtler porcelain gotcha: with git's default `core.quotepath=true`, any
 `git diff --name-only` / `status --porcelain` style output octal-escapes and
 double-quotes non-ASCII paths (`nótes.txt` → `"n\303\263tes.txt"`). Code that
 compares such output against real path strings must pass `-z` (raw
 NUL-separated names, never quoted) and split on `\0` — the scope-diff capture
-in `build_harness.loop.run_item` does exactly this.
+in `plimsoll.loop.run_item` does exactly this.
 
-Related: the harness state dir `.harness/` self-ignores via a `.gitignore`
-containing `*` (written by `build_harness.db.ensure_state_dir`), so
+Related: the harness state dir `.plimsoll/` self-ignores via a `.gitignore`
+containing `*` (written by `plimsoll.db.ensure_state_dir`), so
 `git add -A` inside a run's worktree never sweeps harness state into an item
 commit.

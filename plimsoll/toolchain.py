@@ -34,7 +34,7 @@ import shutil
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
-from build_harness import safety
+from plimsoll import safety
 
 # Tokens after which the next word is a command head again.
 _CONNECTORS = frozenset({"&&", "||", "|", ";", "&", "(", ";;", "|&"})

@@ -17,12 +17,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from build_harness import loop
-from build_harness.db import _MIGRATIONS, EVENT_TYPES, SCHEMA_VERSION, db_path, open_db
-from build_harness.events import events_path, read_events
-from build_harness.executor import DelegateExecutor
-from build_harness.faux_backend import FauxBackend, text_response, tool_call_response
-from build_harness.live_backend import PRICES_PER_MTOK, _response_from
+from plimsoll import loop
+from plimsoll.db import _MIGRATIONS, EVENT_TYPES, SCHEMA_VERSION, db_path, open_db
+from plimsoll.events import events_path, read_events
+from plimsoll.executor import DelegateExecutor
+from plimsoll.faux_backend import FauxBackend, text_response, tool_call_response
+from plimsoll.live_backend import PRICES_PER_MTOK, _response_from
 
 RUN_ID = "r_1234567890ab"
 ITEM = "i_aaaaaaaaaaaa"

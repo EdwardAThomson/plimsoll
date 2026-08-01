@@ -1,4 +1,4 @@
-"""Event stream: SCHEMA.md §3 — ``.harness/events.jsonl`` and the ``event`` table.
+"""Event stream: SCHEMA.md §3 — ``.plimsoll/events.jsonl`` and the ``event`` table.
 
 The table is the source of truth; the file is the tail-able projection so
 ``progress`` and the watcher need no database handle. Both carry the same
@@ -28,7 +28,13 @@ import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
-from build_harness.db import EVENT_TYPES, HARNESS_DIR, ensure_state_dir
+from plimsoll.db import (
+    EVENT_TYPES,
+    LEGACY_STATE_DIR,
+    STATE_DIR,
+    ensure_state_dir,
+    state_dir,
+)
 
 __all__ = [
     "EVENT_TYPES",
@@ -60,7 +66,7 @@ class CorruptStream(Exception):
 
 def events_path(root: str | Path) -> Path:
     """The events file path for a run rooted at ``root``."""
-    return Path(root) / HARNESS_DIR / EVENTS_FILENAME
+    return state_dir(root) / EVENTS_FILENAME
 
 
 def _now_iso() -> str:
@@ -94,7 +100,7 @@ def append_event(
     payload = data if data is not None else {}
     ts = _now_iso()
     path = Path(path)
-    if path.parent.name == HARNESS_DIR:
+    if path.parent.name in (STATE_DIR, LEGACY_STATE_DIR):
         # Same self-ignoring rule as open_db: harness state never gets swept
         # into an item commit by the loop's ``git add -A``.
         ensure_state_dir(path.parent)

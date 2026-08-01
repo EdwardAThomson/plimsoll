@@ -11,13 +11,13 @@ updated: 2026-07-29T12:00:00Z
 
 Facts about running the Claude CLI non-interactively (`claude -p`) on this
 machine, established by a live smoke run (`scripts/smoke_delegate.sh` in the
-build-harness repo — a real `claude -p` edits a scratch worktree and the
+plimsoll repo — a real `claude -p` edits a scratch worktree and the
 harness inspects the tree itself).
 
 - **Headless `-p` denies all file edits by default.** There is no user to
   grant tool permissions, so every Edit/Write is silently refused — the run
   still exits 0 and reports a plausible "done" result having written nothing.
-  Pass `--permission-mode bypassPermissions` (build-harness's
+  Pass `--permission-mode bypassPermissions` (plimsoll's
   `DelegateExecutor` does; SPEC.md §16 concedes the permission gate along
   with the tool loop, keeping worktree isolation, a key-stripped env, and
   harness-side verify as the walls). Never trust the self-report; check the
@@ -43,7 +43,7 @@ harness inspects the tree itself).
 
 ## Proving a delegated run end to end
 
-Patterns established by build-harness's full closed-run e2e on the delegate
+Patterns established by plimsoll's full closed-run e2e on the delegate
 (`scripts/e2e_closed_delegate.sh` — real `claude -p` owns each step's tool
 loop, the harness keeps commits, verify, and the walls):
 

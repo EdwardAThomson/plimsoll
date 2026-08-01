@@ -3,7 +3,7 @@
 The watcher is the harness's monitor, not a participant: it holds no database
 handle (SCHEMA.md §3 — the events file exists precisely so consumers need
 none) and never writes run state. Everything it reports derives from
-``.harness/events.jsonl``, including BLOCKED(sticky), which is reconstructed
+``.plimsoll/events.jsonl``, including BLOCKED(sticky), which is reconstructed
 as ``blocked.raised`` with ``data.block_kind == "sticky"`` minus a later
 ``blocked.cleared`` for the same item — a field match, per §3 rule 3, never a
 comparison against a rendered status string.
@@ -22,7 +22,7 @@ The watcher emits its own liveness proof so something can watch the watcher.
 It cannot use ``append_event`` (that needs the database connection it is
 forbidden, and a second writer on the run's seq counter is exactly the
 interleaving the run lock exists to prevent), so it appends
-``watcher.heartbeat`` envelopes to its own stream, ``.harness/watcher.jsonl``
+``watcher.heartbeat`` envelopes to its own stream, ``.plimsoll/watcher.jsonl``
 — same envelope shape, stream id ``watcher``, its own contiguous ``seq`` from
 0, readable and validated by the same ``read_events``. Absence or staleness
 of that file is itself an alerting condition for whoever supervises the
@@ -45,8 +45,8 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from build_harness.db import HARNESS_DIR, ensure_state_dir
-from build_harness.events import CorruptStream, events_path, read_events
+from plimsoll.db import ensure_state_dir, state_dir
+from plimsoll.events import CorruptStream, events_path, read_events
 
 __all__ = [
     "ALERT_KINDS",
@@ -67,7 +67,7 @@ WATCHER_STREAM_ID = "watcher"
 
 def watcher_path(root: str | Path) -> Path:
     """The watcher's own heartbeat stream for a worktree rooted at ``root``."""
-    return Path(root) / HARNESS_DIR / WATCHER_FILENAME
+    return state_dir(root) / WATCHER_FILENAME
 
 
 def _iso(now: float) -> str:
@@ -322,8 +322,8 @@ def main(argv: list[str] | None = None) -> int:
     the watch. The process boundary is where wall-clock time is read;
     ``scan`` itself stays parameterized on ``now``.
     """
-    parser = argparse.ArgumentParser(prog="python -m build_harness.watcher")
-    parser.add_argument("root", help="worktree root whose .harness/ to watch")
+    parser = argparse.ArgumentParser(prog="python -m plimsoll.watcher")
+    parser.add_argument("root", help="worktree root whose .plimsoll/ to watch")
     parser.add_argument("--run-id", default=None, help="watch one run only")
     parser.add_argument(
         "--notify-cmd",

@@ -27,11 +27,11 @@ from pathlib import Path
 
 import pytest
 
-from build_harness import loop
-from build_harness.db import open_db
-from build_harness.events import events_path
-from build_harness.executor import DelegateExecutor, Executor
-from build_harness.loop import PinnedContext, assemble_payload
+from plimsoll import loop
+from plimsoll.db import open_db
+from plimsoll.events import events_path
+from plimsoll.executor import DelegateExecutor, Executor
+from plimsoll.loop import PinnedContext, assemble_payload
 
 RUN_ID = "r_1234567890ab"
 ITEM = "i_aaaaaaaaaaaa"

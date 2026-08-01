@@ -9,12 +9,12 @@ from pathlib import Path
 
 import pytest
 
-from build_harness.survey import SurveyEntry, parse_stamp, survey
+from plimsoll.survey import SurveyEntry, parse_stamp, survey
 
 STAMP = """\
 ---
 harness:
-  generated_by: build-harness/0.1
+  generated_by: plimsoll/0.1
   run_id: r_9f3c1a7b22de
   generated_at: 2026-07-29T09:14:02Z
   regenerable: true
@@ -48,7 +48,7 @@ def test_stamped_file_is_generated_with_fields_surfaced(tree: Path):
     assert entry.provenance == "generated"
     assert not entry.read_only
     assert entry.stamp == {
-        "generated_by": "build-harness/0.1",
+        "generated_by": "plimsoll/0.1",
         "run_id": "r_9f3c1a7b22de",
         "generated_at": "2026-07-29T09:14:02Z",
         "regenerable": True,

@@ -1,7 +1,7 @@
-"""`harness run` — the front door: one prompt in, a built project out.
+"""`plimsoll run` — the front door: one prompt in, a built project out.
 
 Everything before this assembled runs programmatically (the e2e drivers) or
-drove a run that already existed (`build_harness.detached`, which needs a
+drove a run that already existed (`plimsoll.detached`, which needs a
 ``--run-id`` and a frozen checklist). This is the piece that turns a prompt
 into that run: git init, SURVEY, INTERPRET, PLAN, freeze, first commit, then
 hand off to the loop.
@@ -13,7 +13,7 @@ it reaches `claude -p --model`, which takes an alias (`opus`, `sonnet`,
 inherited whatever the CLI was configured to, so a run's model was neither
 chosen nor recorded.
 
-`harness finding` is here for the same reason `pause`/`stop`/`resume` are:
+`plimsoll finding` is here for the same reason `pause`/`stop`/`resume` are:
 `findings.record_finding` existed, with a table, a renderer and a stall check
 built on top of it, and nothing outside the e2e driver could call it. An open
 run's whole currency is findings (SPEC.md §7), so with no way in, `progress`
@@ -36,17 +36,17 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from build_harness import detached, lifecycle, loop, safety
-from build_harness import environment as env_probe
-from build_harness.db import open_db
-from build_harness.events import events_path
-from build_harness.executor import DelegateExecutor
-from build_harness.findings import FINDINGS_FILENAME, FindingError, record_finding
-from build_harness.interpret import RefusingHumanOverwrite, interpret
-from build_harness.lifecycle import run_loop
-from build_harness.plan import plan
-from build_harness.presets import Preset
-from build_harness.survey import survey
+from plimsoll import detached, lifecycle, loop, safety
+from plimsoll import environment as env_probe
+from plimsoll.db import open_db
+from plimsoll.events import events_path
+from plimsoll.executor import DelegateExecutor
+from plimsoll.findings import FINDINGS_FILENAME, FindingError, record_finding
+from plimsoll.interpret import RefusingHumanOverwrite, interpret
+from plimsoll.lifecycle import run_loop
+from plimsoll.plan import plan
+from plimsoll.presets import Preset
+from plimsoll.survey import survey
 
 DEFAULT_DELEGATE_MODEL = "opus"
 DEFAULT_LOOP_MODEL = "claude-opus-5"
@@ -163,7 +163,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     generated_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     if executor_kind == "delegate":
-        from build_harness.delegate_backend import DelegateBackend
+        from plimsoll.delegate_backend import DelegateBackend
 
         # INTERPRET and PLAN validate a tool call, so they need a Backend even
         # on the delegate path — §16 assumed str -> str was enough and it was
@@ -171,7 +171,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         backend = DelegateBackend(model=model, cwd=root)
         executor = DelegateExecutor(model=model)
     else:
-        from build_harness.live_backend import LiveBackend
+        from plimsoll.live_backend import LiveBackend
 
         backend = LiveBackend(model=model)
         executor = None  # run_item builds the default LoopExecutor
@@ -249,7 +249,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 model=model,
                 executor=executor_kind,
             )
-            print(f"detached, pid {pid}. Follow with: harness progress {root}")
+            print(f"detached, pid {pid}. Follow with: plimsoll progress {root}")
             return 0
 
         status = run_loop(
@@ -285,8 +285,8 @@ def _latest_open_run(conn: sqlite3.Connection) -> sqlite3.Row:
 
 
 def _require_state(root: Path) -> None:
-    if not (root / ".harness" / "state.db").exists():
-        raise CliError(f"no state database at {root}/.harness/state.db")
+    if not (root / ".plimsoll" / "state.db").exists():
+        raise CliError(f"no state database at {root}/.plimsoll/state.db")
 
 
 def cmd_control(args: argparse.Namespace) -> int:
@@ -313,7 +313,7 @@ def cmd_control(args: argparse.Namespace) -> int:
         print(
             f"{verb} recorded, but no loop is running here, so nothing will"
             " act on it yet.\n  It will be consumed the moment a run"
-            f" resumes — clear it with: rm {root}/.harness/control",
+            f" resumes — clear it with: rm {root}/.plimsoll/control",
             file=sys.stderr,
         )
         return 0
@@ -321,7 +321,7 @@ def cmd_control(args: argparse.Namespace) -> int:
     tail = "finish the current item, commit it, and end the run" if verb == "stop" \
         else "abandon the in-flight step, release its claim, and exit"
     print(f"{verb} requested of pid {pid}. The loop will {tail}.")
-    print(f"Watch it land with: harness progress {root}")
+    print(f"Watch it land with: plimsoll progress {root}")
     return 0
 
 
@@ -374,7 +374,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
     )
     print(
         f"resumed {run['id']}  executor={executor_kind}  model={model}\n"
-        f"detached, pid {pid}. Follow with: harness progress {root}"
+        f"detached, pid {pid}. Follow with: plimsoll progress {root}"
     )
     return 0
 
@@ -461,7 +461,7 @@ def cmd_finding(args: argparse.Namespace) -> int:
         conn.close()
 
     print(f"recorded {fid} ({args.status}) against run {run_id}")
-    print(f"{root / FINDINGS_FILENAME} regenerated; see: harness progress {root}")
+    print(f"{root / FINDINGS_FILENAME} regenerated; see: plimsoll progress {root}")
     return 0
 
 
@@ -476,14 +476,14 @@ def cmd_progress(args: argparse.Namespace) -> int:
     every invocation raised — the operator's only view of a detached run,
     broken in the one command that has no test.
     """
-    from build_harness import progress
+    from plimsoll import progress
 
     root = Path(args.directory).expanduser().resolve()
     return progress.main([str(root)])
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="harness")
+    parser = argparse.ArgumentParser(prog="plimsoll")
     sub = parser.add_subparsers(dest="command", required=True)
 
     run = sub.add_parser("run", help="build a project from one prompt")
@@ -526,7 +526,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="record what an open run established, or ruled out",
         description="Record one finding against this directory's latest run."
         " Open runs only: a finding is the open-mode unit of result (SPEC.md"
-        " §7), and it is what `harness progress` renders and what the stall"
+        " §7), and it is what `plimsoll progress` renders and what the stall"
         " check counts as progress. Every finding carries its evidence and the"
         " route that obtained it; a ruled-out one also carries the obstruction"
         " that closed the route.",

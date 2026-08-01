@@ -19,10 +19,10 @@ import sqlite3
 
 import pytest
 
-from build_harness import queue
-from build_harness.db import _MIGRATIONS, SCHEMA_VERSION, db_path, open_db
-from build_harness.events import events_path, read_events
-from build_harness.queue import (
+from plimsoll import queue
+from plimsoll.db import _MIGRATIONS, SCHEMA_VERSION, db_path, open_db
+from plimsoll.events import events_path, read_events
+from plimsoll.queue import (
     AttemptAlreadyEnded,
     AttemptStillOpen,
     ClaimMismatch,

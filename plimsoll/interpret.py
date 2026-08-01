@@ -36,11 +36,11 @@ from dataclasses import dataclass
 from pathlib import Path, PurePath
 from typing import Any
 
-from build_harness.presets import AutonomyRefused, Preset
-from build_harness.survey import SurveyEntry, parse_stamp
-from build_harness.turn import Backend, Turn, Usage
+from plimsoll.presets import AutonomyRefused, Preset
+from plimsoll.survey import SurveyEntry, parse_stamp
+from plimsoll.turn import Backend, Turn, Usage
 
-GENERATED_BY = "build-harness/0.1"
+GENERATED_BY = "plimsoll/0.1"
 
 # SCHEMA.md §2: stamp, then these sections, in this order.
 SPEC_SECTIONS = ("Goal", "Mode", "Acceptance", "Scope", "Out of scope", "Environment")

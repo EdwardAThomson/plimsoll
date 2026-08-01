@@ -6,9 +6,9 @@ from __future__ import annotations
 
 import pytest
 
-from build_harness.db import open_db
-from build_harness.events import events_path, read_events
-from build_harness.findings import (
+from plimsoll.db import open_db
+from plimsoll.events import events_path, read_events
+from plimsoll.findings import (
     EmptyFindingField,
     MissingObstruction,
     UnexpectedObstruction,
@@ -16,8 +16,8 @@ from build_harness.findings import (
     record_finding,
     render_findings_body,
 )
-from build_harness.interpret import RefusingHumanOverwrite
-from build_harness.survey import parse_stamp
+from plimsoll.interpret import RefusingHumanOverwrite
+from plimsoll.survey import parse_stamp
 
 RUN_ID = "r_1234567890ab"
 NOW = 1_753_747_200

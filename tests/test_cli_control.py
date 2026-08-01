@@ -1,10 +1,10 @@
-"""`harness pause` / `stop` / `resume` — the operator's hands on a live run.
+"""`plimsoll pause` / `stop` / `resume` — the operator's hands on a live run.
 
 `lifecycle` has had `request_pause`, `request_stop` and `resume` since #16,
 and `run_loop` polls the control file between steps. None of it was reachable:
 `harness` exposed only `run` and `progress`, so pausing meant hand-writing
-`.harness/control` and resuming meant reconstructing a
-`python -m build_harness.detached` invocation with the right `--run-id`,
+`.plimsoll/control` and resuming meant reconstructing a
+`python -m plimsoll.detached` invocation with the right `--run-id`,
 `--executor` and `--model`. A capability that exists and cannot be invoked is
 not a capability, and this is the third entry-point gap in a module whose
 internals were fully tested.
@@ -20,9 +20,9 @@ import time
 
 import pytest
 
-from build_harness import detached, lifecycle
-from build_harness.cli import main
-from build_harness.db import open_db
+from plimsoll import detached, lifecycle
+from plimsoll.cli import main
+from plimsoll.db import open_db
 
 RUN_ID = "r_1234567890ab"
 NOW = 1_753_747_200
@@ -54,16 +54,16 @@ def _mk_run(root, *, executor="delegate", model="opus", ended=False):
 def _live_pid(root) -> int:
     """A real, live process recorded as this run's loop."""
     proc = subprocess.Popen(["sleep", "60"])
-    (root / ".harness").mkdir(parents=True, exist_ok=True)
-    (root / ".harness" / "run.pid").write_text(f"{proc.pid}\n", encoding="utf-8")
+    (root / ".plimsoll").mkdir(parents=True, exist_ok=True)
+    (root / ".plimsoll" / "run.pid").write_text(f"{proc.pid}\n", encoding="utf-8")
     return proc.pid
 
 
 def _dead_pid(root) -> int:
     proc = subprocess.Popen(["true"])
     proc.wait()
-    (root / ".harness").mkdir(parents=True, exist_ok=True)
-    (root / ".harness" / "run.pid").write_text(f"{proc.pid}\n", encoding="utf-8")
+    (root / ".plimsoll").mkdir(parents=True, exist_ok=True)
+    (root / ".plimsoll" / "run.pid").write_text(f"{proc.pid}\n", encoding="utf-8")
     return proc.pid
 
 
@@ -181,7 +181,7 @@ def test_a_real_loop_pauses_and_resumes(tmp_path, monkeypatch):
     queue all agree across a stop and a restart. The faux backend keeps it
     cheap; what is under test is the plumbing, not the model.
     """
-    from build_harness.events import events_path
+    from plimsoll.events import events_path
 
     root = tmp_path / "run"
     root.mkdir()
@@ -227,7 +227,7 @@ def test_a_real_loop_pauses_and_resumes(tmp_path, monkeypatch):
 
     # Both runs wrote to the same stream, and it is still gap-free: the
     # resumed child continued the run rather than starting a parallel one.
-    from build_harness.events import read_events
+    from plimsoll.events import read_events
 
     events = read_events(events_path(root))
     seqs = [e["seq"] for e in events if e["run_id"] == RUN_ID]

@@ -22,8 +22,8 @@ from pathlib import Path
 
 import pytest
 
-from build_harness import detached, safety
-from build_harness.loop import _run_shell, commit_item
+from plimsoll import detached, safety
+from plimsoll.loop import _run_shell, commit_item
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SENTINEL = "s3cr3t-canary-1a"
@@ -62,7 +62,7 @@ class TestNoRemoteWritePath:
         """SPEC.md §8: not gated, not allowlisted — absent. Strictest form:
         the substring appears nowhere in shipped code, comments included."""
         tracked = subprocess.run(
-            ["git", "-C", str(REPO_ROOT), "ls-files", "build_harness", "scripts"],
+            ["git", "-C", str(REPO_ROOT), "ls-files", "plimsoll", "scripts"],
             capture_output=True,
             text=True,
             check=True,

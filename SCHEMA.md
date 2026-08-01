@@ -12,7 +12,7 @@ the hardest thing to change once anything reads them.
 
 ## 1. Data model
 
-SQLite, at `.harness/state.db` in the run's worktree. Chosen because fractal
+SQLite, at `.plimsoll/state.db` in the run's worktree. Chosen because fractal
 survived restarts by keeping state out of the process and `[Hermes]` does the
 same; the durable queue is also what makes `resume` nearly free (§7).
 
@@ -264,7 +264,7 @@ Every file the harness writes begins with YAML frontmatter:
 ```yaml
 ---
 harness:
-  generated_by: build-harness/0.1
+  generated_by: plimsoll/0.1
   run_id: r_9f3c1a7b22de
   generated_at: 2026-07-29T09:14:02Z
   regenerable: true
@@ -297,7 +297,7 @@ cannot fail is not a spec.
 
 ```yaml
 ---
-harness: { generated_by: build-harness/0.1, run_id: r_9f3c1a7b22de, regenerable: false }
+harness: { generated_by: plimsoll/0.1, run_id: r_9f3c1a7b22de, regenerable: false }
 ---
 mode: closed
 items:
@@ -307,7 +307,7 @@ items:
     owner: agent
     bears_on: "nothing else can be built until tool calling exists"
     deps: []
-    scope: ["build_harness/turn.py", "tests/test_turn.py"]   # optional
+    scope: ["plimsoll/turn.py", "tests/test_turn.py"]   # optional
     verify:
       - command: "python -m pytest tests/test_turn.py -q"
         negative_control: "python -m pytest tests/test_turn_broken.py -q"
@@ -342,7 +342,7 @@ order.
 
 ## 3. Event stream
 
-`.harness/events.jsonl`, one JSON object per line, append-only, never rewritten.
+`.plimsoll/events.jsonl`, one JSON object per line, append-only, never rewritten.
 The `event` table carries the same records; the file is the tail-able projection
 so `progress` and the watcher need no database handle and no scraping.
 

@@ -4,7 +4,7 @@ import sqlite3
 
 import pytest
 
-from build_harness.db import SCHEMA_VERSION, TABLES, db_path, open_db
+from plimsoll.db import SCHEMA_VERSION, TABLES, db_path, open_db
 
 
 def _insert_run(conn, run_id="r_000000000001", **overrides):
@@ -68,7 +68,7 @@ def test_creates_harness_dir_and_db_file(tmp_path):
     conn = open_db(tmp_path)
     conn.close()
     assert db_path(tmp_path).is_file()
-    assert db_path(tmp_path) == tmp_path / ".harness" / "state.db"
+    assert db_path(tmp_path) == tmp_path / ".plimsoll" / "state.db"
 
 
 def test_end_reason_rejects_third_value(conn):

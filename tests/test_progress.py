@@ -14,8 +14,8 @@ import sqlite3
 
 import pytest
 
-from build_harness.db import open_db
-from build_harness.progress import main, render_progress
+from plimsoll.db import open_db
+from plimsoll.progress import main, render_progress
 
 RUN_ID = "r_1234567890ab"
 NOW = 1_753_747_200
@@ -302,7 +302,7 @@ class TestCommand:
 
 def _detach(root, pid: int) -> None:
     """Write the pid file `start` writes, without starting anything."""
-    harness = root / ".harness"
+    harness = root / ".plimsoll"
     harness.mkdir(parents=True, exist_ok=True)
     (harness / "run.pid").write_text(f"{pid}\n", encoding="utf-8")
 
@@ -326,7 +326,7 @@ def _beat(root, at: float, seq: int = 0) -> None:
     import os
     from datetime import UTC, datetime
 
-    from build_harness.events import events_path
+    from plimsoll.events import events_path
 
     envelope = {
         "ts": datetime.fromtimestamp(at, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -398,7 +398,7 @@ def test_live_pid_with_an_old_heartbeat_reads_as_hung(running_run):
     """Alive and stuck is a third state, distinct from dead and from working."""
     import os
 
-    from build_harness.progress import HEARTBEAT_TTL_S
+    from plimsoll.progress import HEARTBEAT_TTL_S
 
     conn, root = running_run
     _detach(root, os.getpid())
@@ -436,7 +436,7 @@ def test_a_long_delegate_step_is_not_hung(running_run):
     """
     import os
 
-    from build_harness.progress import HEARTBEAT_TTL_S
+    from plimsoll.progress import HEARTBEAT_TTL_S
 
     conn, root = running_run
     _set_executor(conn, "delegate")
@@ -456,7 +456,7 @@ def test_a_delegate_past_its_own_step_timeout_still_reads_as_hung(running_run):
     """
     import os
 
-    from build_harness.progress import DELEGATE_HEARTBEAT_TTL_S
+    from plimsoll.progress import DELEGATE_HEARTBEAT_TTL_S
 
     conn, root = running_run
     _set_executor(conn, "delegate")
@@ -474,8 +474,8 @@ def test_delegate_budget_outlasts_the_delegate_step_timeout():
     If someone raises `DELEGATE_STEP_TIMEOUT_S`, a monitor that kept the old
     number would call every long step hung; this is what catches that.
     """
-    from build_harness.executor import DELEGATE_STEP_TIMEOUT_S
-    from build_harness.progress import DELEGATE_HEARTBEAT_TTL_S
+    from plimsoll.executor import DELEGATE_STEP_TIMEOUT_S
+    from plimsoll.progress import DELEGATE_HEARTBEAT_TTL_S
 
     assert DELEGATE_HEARTBEAT_TTL_S > DELEGATE_STEP_TIMEOUT_S
 
@@ -484,7 +484,7 @@ def test_a_hung_loop_executor_is_still_caught_at_the_shorter_budget(running_run)
     """The two budgets are not one budget: the loop path keeps the tighter one."""
     import os
 
-    from build_harness.progress import DELEGATE_HEARTBEAT_TTL_S, HEARTBEAT_TTL_S
+    from plimsoll.progress import DELEGATE_HEARTBEAT_TTL_S, HEARTBEAT_TTL_S
 
     conn, root = running_run
     _set_executor(conn, "loop")
@@ -505,7 +505,7 @@ def test_a_run_row_without_an_executor_takes_the_tighter_budget(running_run):
     The monitor must neither crash on it nor quietly grant it an hour of
     silence.
     """
-    from build_harness.progress import HEARTBEAT_TTL_S, heartbeat_ttl, run_executor
+    from plimsoll.progress import HEARTBEAT_TTL_S, heartbeat_ttl, run_executor
 
     conn, _ = running_run
     cur = conn.cursor()

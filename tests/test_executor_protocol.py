@@ -23,11 +23,11 @@ import json
 import subprocess
 from pathlib import Path
 
-from build_harness import e2e_closed, loop
-from build_harness.events import events_path
-from build_harness.executor import Executor, LoopExecutor
-from build_harness.faux_backend import FauxBackend, text_response, tool_call_response
-from build_harness.loop import PinnedContext, assemble_payload
+from plimsoll import e2e_closed, loop
+from plimsoll.events import events_path
+from plimsoll.executor import Executor, LoopExecutor
+from plimsoll.faux_backend import FauxBackend, text_response, tool_call_response
+from plimsoll.loop import PinnedContext, assemble_payload
 
 ITEM = "i_aaaaaaaaaaaa"
 

@@ -6,7 +6,7 @@ only the mapping it is handed; schema v7 records the choice on ``run`` with
 default ``'loop'`` — truthful for every pre-seam row — and a CHECK the
 database enforces; ``run.started`` carries the recorded executor; and the
 ``--executor`` flag reaches the run row through the real
-``build_harness.detached`` entry, with auto-selection from the environment
+``plimsoll.detached`` entry, with auto-selection from the environment
 when the flag is absent. Once ``run.started`` has been emitted, the row is
 pinned: a resume under a different flag must not contradict the stream.
 """
@@ -20,11 +20,11 @@ import sys
 
 import pytest
 
-from build_harness import detached
-from build_harness.db import _MIGRATIONS, SCHEMA_VERSION, db_path, open_db
-from build_harness.events import append_event, events_path, read_events
-from build_harness.executor import API_KEY_ENV_VARS, select_executor
-from build_harness.lifecycle import run_loop
+from plimsoll import detached
+from plimsoll.db import _MIGRATIONS, SCHEMA_VERSION, db_path, open_db
+from plimsoll.events import append_event, events_path, read_events
+from plimsoll.executor import API_KEY_ENV_VARS, select_executor
+from plimsoll.lifecycle import run_loop
 
 RUN_ID = "r_000000000001"
 NOW = 1_753_747_200
@@ -318,7 +318,7 @@ class TestDetachedEntry:
 class TestChildArgv:
     def test_flag_is_forwarded_when_given(self, tmp_path):
         argv = detached.child_argv(tmp_path, RUN_ID, executor="delegate")
-        assert argv[:3] == [sys.executable, "-m", "build_harness.detached"]
+        assert argv[:3] == [sys.executable, "-m", "plimsoll.detached"]
         index = argv.index("--executor")
         assert argv[index + 1] == "delegate"
 

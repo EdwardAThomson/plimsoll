@@ -18,8 +18,8 @@ import sqlite3
 
 import pytest
 
-from build_harness.cli import _BACKEND_ID, _insert_run_row
-from build_harness.db import open_db
+from plimsoll.cli import _BACKEND_ID, _insert_run_row
+from plimsoll.db import open_db
 
 RUN_ID = "r_1234567890ab"
 NOW = 1_753_747_200
@@ -108,14 +108,14 @@ def test_executor_check_constraint_still_bites(conn):
 
 
 def test_harness_progress_renders_instead_of_raising(tmp_path, capsys):
-    """`harness progress` is the operator's only view of a detached run (§7).
+    """`plimsoll progress` is the operator's only view of a detached run (§7).
 
     It called a `progress.render` that does not exist and passed a `run_id`
     the renderer has no parameter for, so every invocation raised — broken in
     the one command with no test. A detached run was therefore unobservable,
     which is the failure SPEC.md §7 is named after.
     """
-    from build_harness.cli import main
+    from plimsoll.cli import main
 
     conn = open_db(tmp_path)
     try:
@@ -134,7 +134,7 @@ def test_harness_progress_fails_loudly_with_no_state(tmp_path, capsys):
     failure §7 calls out, so absence has to be an error with a message, not
     an empty report and exit 0.
     """
-    from build_harness.cli import main
+    from plimsoll.cli import main
 
     assert main(["progress", str(tmp_path / "never-ran")]) == 1
     assert "FAIL" in capsys.readouterr().err

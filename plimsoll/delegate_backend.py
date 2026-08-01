@@ -29,9 +29,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from build_harness import safety
-from build_harness.executor import DELEGATE_STEP_TIMEOUT_S
-from build_harness.turn import Response, ToolCall, Usage
+from plimsoll import safety
+from plimsoll.executor import DELEGATE_STEP_TIMEOUT_S
+from plimsoll.turn import Response, ToolCall, Usage
 
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
 
@@ -197,7 +197,7 @@ class DelegateBackend:
         in `result` alone.
         """
         root = Path(self.cwd) if self.cwd is not None else Path.cwd()
-        target = root / ".harness" / f"delegate-raw-{tool_name}.txt"
+        target = root / ".plimsoll" / f"delegate-raw-{tool_name}.txt"
         target.parent.mkdir(parents=True, exist_ok=True)
         blocks = []
         for label, report in (("first", first), ("requery", second)):

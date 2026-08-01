@@ -4,16 +4,16 @@ The loop's whole purpose is to be left alone: ``start`` returns immediately
 and the run survives the invoking terminal, SSH session, or parent process
 dying. Detachment is ``start_new_session=True`` (a new session with no
 controlling terminal, so the parent's SIGHUP never reaches the child) with
-stdio redirected to ``.harness/run.log``.
+stdio redirected to ``.plimsoll/run.log``.
 
-Mutual exclusion is an ``fcntl.flock`` on ``.harness/run.lock``, acquired by
+Mutual exclusion is an ``fcntl.flock`` on ``.plimsoll/run.lock``, acquired by
 ``start`` and inherited by the child via ``pass_fds``. A flock lives on the
 open file description: the parent closes its copy after the spawn, the
 child's inherited fd keeps the lock held for exactly the child's lifetime,
 and any death — including SIGKILL — releases it. So ``start``'s own
 acquisition is the refusal check: no pid-file staleness heuristics, no
 probe-then-spawn race, and a second ``start`` against a live run raises
-``AlreadyRunning``. ``.harness/run.pid`` is informational only — for
+``AlreadyRunning``. ``.plimsoll/run.pid`` is informational only — for
 ``attach``, the watcher, and humans — never the mutual-exclusion mechanism.
 
 The loop writes ``loop.heartbeat`` to the event stream (emitted in
@@ -21,7 +21,7 @@ The loop writes ``loop.heartbeat`` to the event stream (emitted in
 watcher (#17) read to tell "working" from "dead" — a killed loop reads as
 *stale*, never as quiet.
 
-The child entry is ``python -m build_harness.detached`` — ``sys.executable``
+The child entry is ``python -m plimsoll.detached`` — ``sys.executable``
 is absolute, per the core-plan #16b supervisor lesson (a unit that resolves
 binaries against a login PATH reports active while finding nothing). The
 process boundary is the one place wall-clock time is legitimately read;
@@ -41,12 +41,12 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from build_harness import inhibit, lifecycle, safety
-from build_harness.db import HARNESS_DIR, ensure_state_dir, open_db
-from build_harness.events import events_path, read_events
-from build_harness.executor import DelegateExecutor, select_executor
-from build_harness.faux_backend import FauxResponse, text_response, tool_call_response
-from build_harness.turn import Backend
+from plimsoll import inhibit, lifecycle, safety
+from plimsoll.db import ensure_state_dir, open_db, state_dir
+from plimsoll.events import events_path, read_events
+from plimsoll.executor import DelegateExecutor, select_executor
+from plimsoll.faux_backend import FauxResponse, text_response, tool_call_response
+from plimsoll.turn import Backend
 
 PID_FILENAME = "run.pid"
 LOCK_FILENAME = "run.lock"
@@ -60,17 +60,17 @@ class AlreadyRunning(lifecycle.LifecycleError):
 
 def pid_path(root: str | Path) -> Path:
     """Where the last-started loop's pid is recorded (informational)."""
-    return Path(root) / HARNESS_DIR / PID_FILENAME
+    return state_dir(root) / PID_FILENAME
 
 
 def lock_path(root: str | Path) -> Path:
     """The run lock file; its flock is the one mutual-exclusion mechanism."""
-    return Path(root) / HARNESS_DIR / LOCK_FILENAME
+    return state_dir(root) / LOCK_FILENAME
 
 
 def log_path(root: str | Path) -> Path:
     """The detached loop's stdout/stderr, appended across restarts."""
-    return Path(root) / HARNESS_DIR / LOG_FILENAME
+    return state_dir(root) / LOG_FILENAME
 
 
 # --- start ------------------------------------------------------------------
@@ -94,7 +94,7 @@ def child_argv(
     argv = [
         sys.executable,
         "-m",
-        "build_harness.detached",
+        "plimsoll.detached",
         str(Path(root).resolve()),
         "--run-id",
         run_id,
@@ -129,7 +129,7 @@ def start(
     Acquires the run lock (raising ``AlreadyRunning`` if a live run holds
     it), spawns the child in a new session with stdio appended to
     ``run.log``, hands the lock fd to the child, writes ``run.pid``, and
-    returns. ``argv`` defaults to the real ``-m build_harness.detached``
+    returns. ``argv`` defaults to the real ``-m plimsoll.detached``
     entry built from ``run_id`` (required in that case); tests may pass a
     stub argv to exercise the detachment mechanics in isolation.
 
@@ -141,7 +141,7 @@ def start(
     root = Path(root)
     safety.assert_not_main_checkout(root)
     env = safety.agent_env(env)
-    ensure_state_dir(root / HARNESS_DIR)
+    ensure_state_dir(state_dir(root))
     if argv is None:
         if run_id is None:
             raise ValueError("start needs run_id to build the default child argv")
@@ -316,11 +316,11 @@ def _build_backend(kind: str, script: str | None, model: str) -> Backend:
     if kind == "faux":
         if script is None:
             raise ValueError("--backend faux needs --script")
-        from build_harness.faux_backend import FauxBackend
+        from plimsoll.faux_backend import FauxBackend
 
         return FauxBackend(script=load_faux_script(script), model=model)
     # Imported lazily: the live adapter needs a key only when actually used.
-    from build_harness.live_backend import LiveBackend
+    from plimsoll.live_backend import LiveBackend
 
     return LiveBackend(model=model)
 
@@ -348,13 +348,13 @@ def _record_executor(conn, run_id: str, executor: str) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     """The detached child: open the state, build the backend, drive the run."""
-    parser = argparse.ArgumentParser(prog="python -m build_harness.detached")
+    parser = argparse.ArgumentParser(prog="python -m plimsoll.detached")
     parser.add_argument("root", help="worktree root the run builds in")
     parser.add_argument("--run-id", required=True)
     parser.add_argument(
         "--state-root",
         default=None,
-        help="where .harness/ lives (default: the worktree root)",
+        help="where .plimsoll/ lives (default: the worktree root)",
     )
     parser.add_argument("--backend", choices=("faux", "live"), default="faux")
     parser.add_argument("--script", default=None, help="faux backend: JSON response script")

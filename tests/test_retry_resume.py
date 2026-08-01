@@ -20,12 +20,12 @@ from typing import Any
 
 import pytest
 
-from build_harness import bounds, lifecycle, loop, queue
-from build_harness.db import open_db
-from build_harness.events import events_path
-from build_harness.faux_backend import FauxBackend, text_response, tool_call_response
-from build_harness.loop import StepPayload, StepResult
-from build_harness.turn import TransientBackendError
+from plimsoll import bounds, lifecycle, loop, queue
+from plimsoll.db import open_db
+from plimsoll.events import events_path
+from plimsoll.faux_backend import FauxBackend, text_response, tool_call_response
+from plimsoll.loop import StepPayload, StepResult
+from plimsoll.turn import TransientBackendError
 
 RUN_ID = "r_1234567890ab"
 ITEM = "i_aaaaaaaaaaaa"

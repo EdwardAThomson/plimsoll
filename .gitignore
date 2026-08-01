@@ -18,5 +18,6 @@ build/
 # Harness run artifacts: transcripts, event streams, per-run state. These are
 # outputs, not source — regenerated on every run and often large.
 runs/
+.plimsoll/
 .harness/
 *.jsonl

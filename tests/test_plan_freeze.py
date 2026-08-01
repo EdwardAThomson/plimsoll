@@ -16,10 +16,10 @@ import sqlite3
 
 import pytest
 
-from build_harness.db import open_db
-from build_harness.faux_backend import FauxBackend, text_response, tool_call_response
-from build_harness.interpret import AcceptanceEntry, InterpretResult
-from build_harness.plan import (
+from plimsoll.db import open_db
+from plimsoll.faux_backend import FauxBackend, text_response, tool_call_response
+from plimsoll.interpret import AcceptanceEntry, InterpretResult
+from plimsoll.plan import (
     Checklist,
     ChecklistItem,
     DanglingDependency,
@@ -38,8 +38,8 @@ from build_harness.plan import (
     plan,
     validate_checklist,
 )
-from build_harness.survey import parse_stamp
-from build_harness.turn import Usage
+from plimsoll.survey import parse_stamp
+from plimsoll.turn import Usage
 
 RUN_ID = "r_9f3c1a7b22de"
 GENERATED_AT = "2026-07-29T00:00:00Z"
@@ -331,7 +331,7 @@ def test_plan_happy_path_writes_stamped_yaml_and_frozen_rows(tmp_path):
     assert f"id: {item_id(RUN_ID, 0)}" in text
     assert 'assertion_regex: "(\\\\d+) passed"' in text
 
-    conn = sqlite3.connect(tmp_path / ".harness" / "state.db")
+    conn = sqlite3.connect(tmp_path / ".plimsoll" / "state.db")
     items = conn.execute(
         "SELECT id, ordinal, state, frozen FROM item ORDER BY ordinal"
     ).fetchall()
@@ -407,7 +407,7 @@ def test_plan_refuses_human_checklist_and_loads_nothing(tmp_path):
             tmp_path, [tool_call_response([("emit_checklist", GOOD_ITEMS)])]
         )
     assert "hand-written" in (tmp_path / "checklist.yaml").read_text(encoding="utf-8")
-    conn = sqlite3.connect(tmp_path / ".harness" / "state.db")
+    conn = sqlite3.connect(tmp_path / ".plimsoll" / "state.db")
     (count,) = conn.execute("SELECT COUNT(*) FROM item").fetchone()
     assert count == 0, "a refused write must leave no rows behind"
     conn.close()

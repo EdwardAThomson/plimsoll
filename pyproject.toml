@@ -1,5 +1,5 @@
 [project]
-name = "build-harness"
+name = "plimsoll"
 version = "0.1.0"
 description = "A loop that takes one prompt, writes its own spec and checklist, and works unattended until the goal verifies or the operator stops it."
 requires-python = ">=3.12"
@@ -10,7 +10,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["build_harness"]
+packages = ["plimsoll"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -24,4 +24,4 @@ extend-exclude = ["wiki", "notes", ".fractal"]
 select = ["E", "F", "W", "I", "B", "UP"]
 
 [project.scripts]
-harness = "build_harness.cli:main"
+plimsoll = "plimsoll.cli:main"

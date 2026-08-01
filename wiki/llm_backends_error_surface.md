@@ -30,5 +30,5 @@ on top of it:
 - **CLI backends cannot carry tool calls or usage.** The three CLI-driven
   backends return plain text only — no structured tool-call round-trips, no
   token accounting. Anything needing an agentic tool loop over a CLI must
-  own that loop itself or delegate it wholesale (build-harness records this
+  own that loop itself or delegate it wholesale (plimsoll records this
   boundary in SPEC.md §16).

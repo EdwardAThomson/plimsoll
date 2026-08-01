@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import pytest
 
-from build_harness.db import open_db
-from build_harness.events import append_event, events_path, read_events
-from build_harness.stall import check_stall
+from plimsoll.db import open_db
+from plimsoll.events import append_event, events_path, read_events
+from plimsoll.stall import check_stall
 
 RUN_ID = "r_1234567890ab"
 NOW = 1_753_747_200

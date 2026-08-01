@@ -32,7 +32,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-from build_harness.events import append_event
+from plimsoll.events import append_event
 
 # SPEC.md §3 leaves N to the loop; three dry attempts is the smallest window
 # that cannot be a single unlucky probe plus its retry.

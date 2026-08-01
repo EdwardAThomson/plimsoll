@@ -20,8 +20,8 @@ import subprocess
 
 import pytest
 
-from build_harness import detached, inhibit
-from build_harness.db import open_db
+from plimsoll import detached, inhibit
+from plimsoll.db import open_db
 
 RUN_ID = "r_000000000001"
 NOW = 1_753_747_200
@@ -99,7 +99,7 @@ class TestInhibitArgv:
         assert argv[0] == "systemd-inhibit"
         assert "--mode=block" in argv
         assert "--what=sleep:idle" in argv
-        assert "--who=build-harness" in argv
+        assert "--who=plimsoll" in argv
         # the run id is visible in `systemd-inhibit --list` output.
         assert any(RUN_ID in arg for arg in argv if arg.startswith("--why="))
         # the holder body keeps the lock alive and does nothing else.

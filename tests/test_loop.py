@@ -14,11 +14,11 @@ import subprocess
 
 import pytest
 
-from build_harness import loop, queue
-from build_harness.db import open_db
-from build_harness.events import events_path, read_events
-from build_harness.faux_backend import FauxBackend, text_response, tool_call_response
-from build_harness.loop import (
+from plimsoll import loop, queue
+from plimsoll.db import open_db
+from plimsoll.events import events_path, read_events
+from plimsoll.faux_backend import FauxBackend, text_response, tool_call_response
+from plimsoll.loop import (
     BlockedEntry,
     NotReady,
     PathEscapesRoot,
@@ -410,7 +410,7 @@ def test_success_attempt_records_summed_usage(repo, db):
 
 # --- the open-run findings instruction ---------------------------------------
 #
-# `harness finding` made recording reachable; this is what makes it happen.
+# `plimsoll finding` made recording reachable; this is what makes it happen.
 # The step prompt is the only text the working agent sees on either executor
 # (DelegateExecutor.run_step feeds exactly this string to `claude -p`), and it
 # said nothing about findings. A live open run therefore reported "established:
@@ -418,7 +418,7 @@ def test_success_attempt_records_summed_usage(repo, db):
 
 
 def _pinned_ctx(**over):
-    from build_harness.loop import PinnedContext
+    from plimsoll.loop import PinnedContext
 
     base = dict(
         goal="find out whether X",
@@ -433,12 +433,12 @@ def _pinned_ctx(**over):
 
 
 def test_an_open_run_is_told_how_to_record_a_finding():
-    from build_harness.loop import assemble_payload
+    from plimsoll.loop import assemble_payload
 
     text = assemble_payload(
         "EXECUTE", _pinned_ctx(mode="open", run_root="/runs/audit")
     ).render()
-    assert "harness finding /runs/audit --established" in text
+    assert "plimsoll finding /runs/audit --established" in text
     assert "--ruled-out" in text
     # The reason, not just the command: an agent that does not know the
     # recording is load-bearing will treat it as bookkeeping and skip it.
@@ -453,7 +453,7 @@ def test_an_open_run_is_told_how_to_correct_itself():
     agent's alternative — recording the right claim beside the wrong one —
     looks like it worked and leaves the report contradicting itself.
     """
-    from build_harness.loop import assemble_payload
+    from plimsoll.loop import assemble_payload
 
     text = assemble_payload(
         "EXECUTE", _pinned_ctx(mode="open", run_root="/runs/audit")
@@ -472,17 +472,17 @@ def test_a_closed_run_is_told_nothing_about_findings():
     weaker record of the same thing, and every token of pinned context is
     re-billed on every step of every item (SPEC.md §4).
     """
-    from build_harness.loop import assemble_payload
+    from plimsoll.loop import assemble_payload
 
     text = assemble_payload("EXECUTE", _pinned_ctx(mode="closed")).render()
-    assert "harness finding" not in text
+    assert "plimsoll finding" not in text
     assert "--established" not in text
 
 
 def test_the_pinned_context_carries_the_run_mode(tmp_path):
     """`_pinned` must read mode off the run row, or the block never renders."""
-    from build_harness.db import open_db
-    from build_harness.loop import _pinned
+    from plimsoll.db import open_db
+    from plimsoll.loop import _pinned
 
     conn = open_db(tmp_path)
     try:
@@ -503,8 +503,8 @@ def test_the_pinned_context_carries_the_run_mode(tmp_path):
         assert pinned.run_root == str(tmp_path)
         # And it reaches the rendered prompt, which is the only thing the
         # working agent ever sees.
-        from build_harness.loop import assemble_payload
+        from plimsoll.loop import assemble_payload
 
-        assert "harness finding" in assemble_payload("EXECUTE", pinned).render()
+        assert "plimsoll finding" in assemble_payload("EXECUTE", pinned).render()
     finally:
         conn.close()

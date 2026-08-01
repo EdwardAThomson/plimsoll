@@ -21,10 +21,10 @@ from typing import Any
 
 import pytest
 
-from build_harness import bounds, lifecycle, queue
-from build_harness.db import open_db
-from build_harness.events import events_path, read_events
-from build_harness.faux_backend import FauxBackend, text_response, tool_call_response
+from plimsoll import bounds, lifecycle, queue
+from plimsoll.db import open_db
+from plimsoll.events import events_path, read_events
+from plimsoll.faux_backend import FauxBackend, text_response, tool_call_response
 
 RUN_ID = "r_1234567890ab"
 NOW = 1_753_747_200

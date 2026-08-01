@@ -12,7 +12,7 @@ updated: 2026-07-29T13:50:00Z
 SPEC.md §8 says the harness has no remote-write path: not gated, not
 allowlisted — *absent*. `tests/test_safety.py::TestNoRemoteWritePath`
 enforces the strictest readable form of that: it scans every tracked `.py`
-and `.sh` file under `build_harness/` and `scripts/` for the raw substring
+and `.sh` file under `plimsoll/` and `scripts/` for the raw substring
 `"pu" + "sh"` (assembled that way in the test so the test file itself
 passes) and fails if it appears **anywhere — code, comments, docstrings,
 prose included**.
@@ -25,7 +25,7 @@ reword (e.g. "carry", "force", "send").
 
 Practical rules for anyone touching shipped code in this repo:
 
-- Before committing a new or edited file under `build_harness/` or
+- Before committing a new or edited file under `plimsoll/` or
   `scripts/`, avoid the verb entirely — in identifiers, strings, comments,
   and prose. Synonyms are always available.
 - Files outside those two directories (tests, docs, wiki, plans, memory) are
@@ -36,6 +36,6 @@ Practical rules for anyone touching shipped code in this repo:
   invocation), and SPEC.md §8 owns the decision.
 - The rename extends to identifiers taken from the contract documents: the
   SPEC names its fifth autonomy flag with the banned verb, so the shipped
-  dataclass field is `auto_remote_write` (`build_harness/presets.py`).
+  dataclass field is `auto_remote_write` (`plimsoll/presets.py`).
   When SPEC vocabulary collides with the scan, rename in shipped code and
   keep the SPEC spelling only in unscanned files (tests may quote it).

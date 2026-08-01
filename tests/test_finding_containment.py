@@ -21,9 +21,9 @@ from __future__ import annotations
 
 import pytest
 
-from build_harness.db import open_db
-from build_harness.events import events_path, read_events
-from build_harness.findings import (
+from plimsoll.db import open_db
+from plimsoll.events import events_path, read_events
+from plimsoll.findings import (
     AlreadySuperseded,
     MultilineClaim,
     UnknownSupersededFinding,
@@ -71,12 +71,12 @@ def _record(conn, path, root, run_id=RUN_ID, **overrides):
 # blockquote, a fenced code block of its own, and a bare list.
 D_BLOCK = """## D1: the run ceiling is never set and ceiling.alert is never emitted
 - Section: SPEC.md § 5. Bounds
-- Implementation: build_harness/lifecycle.py:134
+- Implementation: plimsoll/lifecycle.py:134
 - Spec clause:
 > The ceiling is what makes an unbounded open run safe to walk away from.
 - Command:
 ```
-grep -rn "ceiling.alert" build_harness/
+grep -rn "ceiling.alert" plimsoll/
 ```
 - Observed output: (no output)
 - Exit status: 1"""

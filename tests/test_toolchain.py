@@ -15,11 +15,11 @@ import subprocess
 
 import pytest
 
-from build_harness import safety
-from build_harness.db import open_db
-from build_harness.events import events_path, read_events
-from build_harness.loop import StepResult, run_item
-from build_harness.toolchain import (
+from plimsoll import safety
+from plimsoll.db import open_db
+from plimsoll.events import events_path, read_events
+from plimsoll.loop import StepResult, run_item
+from plimsoll.toolchain import (
     discharge_command,
     missing_binaries,
     required_binaries,

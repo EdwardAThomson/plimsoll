@@ -27,7 +27,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from build_harness.turn import (
+from plimsoll.turn import (
     AuthFailure,
     ContextOverflow,
     RateLimited,

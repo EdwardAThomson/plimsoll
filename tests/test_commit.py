@@ -5,7 +5,7 @@ The fixture repo is deliberately hostile: the operator's ``user.name`` /
 points at a key that does not exist — so a commit that forgot ``--no-gpg-sign``
 or inherited the operator identity fails these tests loudly rather than
 passing by luck of the machine's git config (SPEC.md §9: agent commits are
-``build-harness <noreply>``, never signed).
+``plimsoll <noreply>``, never signed).
 """
 
 from __future__ import annotations
@@ -14,9 +14,9 @@ import subprocess
 
 import pytest
 
-from build_harness.db import open_db
-from build_harness.events import append_event, events_path
-from build_harness.loop import (
+from plimsoll.db import open_db
+from plimsoll.events import append_event, events_path
+from plimsoll.loop import (
     HARNESS_AUTHOR_EMAIL,
     HARNESS_AUTHOR_NAME,
     commit_item,
@@ -85,10 +85,10 @@ def test_unsigned_despite_gpgsign_true(repo):
 def test_harness_state_never_staged(repo):
     conn = open_db(repo)
     conn.close()
-    assert (repo / ".harness" / ".gitignore").read_text(encoding="utf-8") == "*\n"
+    assert (repo / ".plimsoll" / ".gitignore").read_text(encoding="utf-8") == "*\n"
     (repo / "out.txt").write_text("built\n", encoding="utf-8")
     files, insertions, _ = stage_all(repo)
-    assert (files, insertions) == (1, 1)  # out.txt only, nothing under .harness/
+    assert (files, insertions) == (1, 1)  # out.txt only, nothing under .plimsoll/
     info = commit_item(repo, ITEM, "do the thing")
     committed = _git(
         repo, "diff-tree", "--no-commit-id", "--name-only", "--root", "-r", info.sha
@@ -100,7 +100,7 @@ def test_harness_state_never_staged(repo):
 def test_gitignore_added_to_preexisting_state_dir(repo):
     # Upgrade path: a state dir created before the self-ignore rule existed
     # gains the .gitignore on the next open_db, so its contents stay unswept.
-    state = repo / ".harness"
+    state = repo / ".plimsoll"
     state.mkdir()
     (state / "stray.txt").write_text("pre-existing state\n", encoding="utf-8")
     conn = open_db(repo)
@@ -117,10 +117,10 @@ def test_append_event_restores_self_ignore(repo):
         " 'faux', 'faux-1', 0)"
     )
     conn.commit()
-    (repo / ".harness" / ".gitignore").unlink()
+    (repo / ".plimsoll" / ".gitignore").unlink()
     append_event(conn, events_path(repo), "r_000000000001", "run.started")
     conn.close()
-    assert (repo / ".harness" / ".gitignore").read_text(encoding="utf-8") == "*\n"
+    assert (repo / ".plimsoll" / ".gitignore").read_text(encoding="utf-8") == "*\n"
     assert stage_all(repo) == (0, 0, 0)
 
 

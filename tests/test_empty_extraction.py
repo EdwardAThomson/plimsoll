@@ -19,17 +19,17 @@ import subprocess
 
 import pytest
 
-from build_harness import loop
-from build_harness.db import open_db
-from build_harness.events import events_path, read_events
-from build_harness.faux_backend import (
+from plimsoll import loop
+from plimsoll.db import open_db
+from plimsoll.events import events_path, read_events
+from plimsoll.faux_backend import (
     FauxBackend,
     FauxResponse,
     FauxUsage,
     text_response,
     tool_call_response,
 )
-from build_harness.loop import EmptyExtraction, PinnedContext, assemble_payload
+from plimsoll.loop import EmptyExtraction, PinnedContext, assemble_payload
 
 RUN_ID = "r_1234567890ab"
 ITEM = "i_aaaaaaaaaaaa"

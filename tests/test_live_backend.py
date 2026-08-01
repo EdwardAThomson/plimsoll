@@ -11,7 +11,7 @@ import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
-from build_harness.live_backend import _response_from, _to_anthropic_messages
+from plimsoll.live_backend import _response_from, _to_anthropic_messages
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 

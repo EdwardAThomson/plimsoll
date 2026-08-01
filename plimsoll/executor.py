@@ -31,9 +31,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from build_harness import bounds, loop, safety
-from build_harness.loop import StepPayload, StepResult
-from build_harness.turn import Backend, Usage
+from plimsoll import bounds, loop, safety
+from plimsoll.loop import StepPayload, StepResult
+from plimsoll.turn import Backend, Usage
 
 __all__ = [
     "API_KEY_ENV_VARS",

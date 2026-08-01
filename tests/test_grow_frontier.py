@@ -8,9 +8,9 @@ import sqlite3
 
 import pytest
 
-from build_harness.db import open_db
-from build_harness.events import events_path
-from build_harness.plan import (
+from plimsoll.db import open_db
+from plimsoll.events import events_path
+from plimsoll.plan import (
     Checklist,
     ChecklistItem,
     ClosedRunGrowth,
@@ -25,7 +25,7 @@ from build_harness.plan import (
     item_id,
     load_checklist,
 )
-from build_harness.survey import parse_stamp
+from plimsoll.survey import parse_stamp
 
 RUN_ID = "r_1234567890ab"
 NOW = 1_753_747_200

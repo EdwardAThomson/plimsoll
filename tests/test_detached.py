@@ -7,7 +7,7 @@ leaves a stale heartbeat the watcher reports rather than reads as quiet.
 
 Stub-child tests use a plain sleeper argv so the detachment mechanics are
 exercised in isolation; the end-to-end test drives the real
-``python -m build_harness.detached`` entry over a faux script. Every spawned
+``python -m plimsoll.detached`` entry over a faux script. Every spawned
 process is SIGKILLed in a finally — a detached straggler outliving the test
 run is exactly the hazard this module exists to manage.
 """
@@ -26,11 +26,11 @@ from pathlib import Path
 
 import pytest
 
-from build_harness import detached
-from build_harness.db import open_db
-from build_harness.events import CorruptStream, append_event, events_path, read_events
-from build_harness.faux_backend import FauxBackend
-from build_harness.lifecycle import run_loop
+from plimsoll import detached
+from plimsoll.db import open_db
+from plimsoll.events import CorruptStream, append_event, events_path, read_events
+from plimsoll.faux_backend import FauxBackend
+from plimsoll.lifecycle import run_loop
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 RUN_ID = "r_1234567890ab"
@@ -122,7 +122,7 @@ class TestStart:
         code = (
             "import os, signal, sys\n"
             f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
-            "from build_harness import detached\n"
+            "from plimsoll import detached\n"
             f"pid = detached.start({str(tmp_path)!r},"
             f" [sys.executable, '-c', {sleeper_src!r}])\n"
             "print(pid, flush=True)\n"
@@ -232,7 +232,7 @@ class TestHeartbeat:
 
 
 def _faux_item_script():
-    from build_harness.faux_backend import text_response, tool_call_response
+    from plimsoll.faux_backend import text_response, tool_call_response
 
     return [
         text_response("plan: write out1.txt"),
@@ -251,7 +251,7 @@ def _faux_item_script():
 
 class TestRealChild:
     def test_end_to_end_detached_run(self, tmp_path):
-        """The real ``-m build_harness.detached`` entry: seeded worktree +
+        """The real ``-m plimsoll.detached`` entry: seeded worktree +
         faux script, started detached, drives the run to goal_verified."""
         root = tmp_path / "repo"
         root.mkdir()
@@ -263,7 +263,7 @@ class TestRealChild:
         _git(root, "add", "-A")
         _git(root, "commit", "-q", "--no-gpg-sign", "-m", "initial")
 
-        conn = open_db(root)  # production layout: .harness inside the worktree
+        conn = open_db(root)  # production layout: .plimsoll inside the worktree
         _insert_run(conn, started_at=int(time.time()))
         _insert_item(conn, "i_aaaaaaaaaaaa", verify=("test -f out1.txt",))
         conn.close()

@@ -5,7 +5,10 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-REPO_VENV_PY="/home/edward/Projects/build-harness/.venv/bin/python"
+# Derived from this script, not hardcoded: the absolute path silently
+# stopped resolving when the project was renamed, and the fallback to system
+# python3 turned that into a missing-dependency error three layers down.
+REPO_VENV_PY="$SCRIPT_DIR/../.venv/bin/python"
 if [[ -x "$REPO_VENV_PY" ]]; then
     PY="$REPO_VENV_PY"
 else
@@ -13,4 +16,4 @@ else
 fi
 
 cd "$SCRIPT_DIR/.."
-exec "$PY" -m build_harness.e2e_closed_delegate "$@"
+exec "$PY" -m plimsoll.e2e_closed_delegate "$@"

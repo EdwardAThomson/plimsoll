@@ -24,13 +24,13 @@ from typing import Any
 
 import pytest
 
-from build_harness import live_backend, loop
-from build_harness.db import open_db
-from build_harness.events import events_path, read_events
-from build_harness.executor import LoopExecutor
-from build_harness.faux_backend import FauxBackend, text_response, tool_call_response
-from build_harness.loop import PinnedContext, assemble_payload
-from build_harness.turn import (
+from plimsoll import live_backend, loop
+from plimsoll.db import open_db
+from plimsoll.events import events_path, read_events
+from plimsoll.executor import LoopExecutor
+from plimsoll.faux_backend import FauxBackend, text_response, tool_call_response
+from plimsoll.loop import PinnedContext, assemble_payload
+from plimsoll.turn import (
     AuthFailure,
     ContextOverflow,
     RateLimited,

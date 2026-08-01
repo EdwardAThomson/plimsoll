@@ -35,7 +35,7 @@ import re
 import sqlite3
 from pathlib import Path
 
-from build_harness.events import append_event
+from plimsoll.events import append_event
 
 # SPEC.md §3 bounds table: "attempts per item | 2, then BLOCKED.md". The run
 # table has no retry column; this is the "run config" that item.max_retries

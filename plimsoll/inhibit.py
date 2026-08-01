@@ -14,7 +14,7 @@ make ``run.pid`` record the wrapper and carry the inherited lock fd through
 an extra exec — both load-bearing detachment mechanisms (see
 ``detached.py``). Instead the loop child itself spawns
 
-    systemd-inhibit --what=sleep:idle --who=build-harness \\
+    systemd-inhibit --what=sleep:idle --who=plimsoll \\
         --why=<run id> --mode=block sleep infinity
 
 and terminates it in a ``finally``. The inhibitor lock lives on the holder's
@@ -64,7 +64,7 @@ def inhibit_argv(run_id: str) -> list[str]:
     return [
         INHIBIT_BINARY,
         "--what=sleep:idle",
-        "--who=build-harness",
+        "--who=plimsoll",
         f"--why=run {run_id}",
         "--mode=block",
         "sleep",

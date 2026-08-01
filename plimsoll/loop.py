@@ -15,7 +15,7 @@ outcome only.
 
 No REVIEW step: PLAN.md §5 ships three steps in 1a, deliberately. The COMMIT
 session summarizes for the commit body; the git commit itself is made
-mechanically by the harness, citing the item id, as ``build-harness <noreply>``
+mechanically by the harness, citing the item id, as ``plimsoll <noreply>``
 and never signed (SPEC.md §9, core-plan #13).
 
 Bounds (core-plan #14, SPEC.md §3 table + §5) are enforced here at their
@@ -41,7 +41,7 @@ failed" — while ``PathEscapesRoot`` stays a hard raise: that is the §8
 safety envelope, not model garbage.
 
 Ticks are receipt-gated (core-plan #12): every verify execution writes a
-receipt (``build_harness.receipts``), and ``_tick`` runs only behind a
+receipt (``plimsoll.receipts``), and ``_tick`` runs only behind a
 ``check_gate`` verdict of ``ok`` — exit 0 with a current ``tree_sha`` and,
 where defined, a failing negative control. Exit 2 routes to
 ``blocked(sticky)`` without failing (SPEC.md §3 on-verify rule 1); an
@@ -63,9 +63,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from build_harness import audit, bounds, queue, receipts, safety, scope, toolchain
-from build_harness.events import append_event
-from build_harness.turn import (
+from plimsoll import audit, bounds, queue, receipts, safety, scope, toolchain
+from plimsoll.events import append_event
+from plimsoll.turn import (
     AuthFailure,
     Backend,
     ContextOverflow,
@@ -76,7 +76,7 @@ from build_harness.turn import (
 )
 
 if TYPE_CHECKING:
-    from build_harness.executor import Executor
+    from plimsoll.executor import Executor
 
 STEPS = ("PREPARE", "EXECUTE", "COMMIT")
 
@@ -210,12 +210,12 @@ class StepPayload:
             "findings and nothing else, so an unrecorded result reads as no "
             "progress at all.\n"
             "When you settle something, record it before finishing the step:\n"
-            f"  harness finding {root} --established --claim '<what is now "
+            f"  plimsoll finding {root} --established --claim '<what is now "
             "known>' --evidence '<the output or artefact that carries it>' "
             "--obtained-by '<the command or method that produced it>'\n"
             "When you close off a route, record that too. A ruled-out claim "
             "is a real result and stops the ground being covered twice:\n"
-            f"  harness finding {root} --ruled-out --claim '<what is not so>' "
+            f"  plimsoll finding {root} --ruled-out --claim '<what is not so>' "
             "--evidence '<what showed it>' --obtained-by '<how>' "
             "--obstruction '<what blocks this route>'\n"
             "Record each finding once, as you establish it, not in a batch at "
@@ -224,7 +224,7 @@ class StepPayload:
             "just record the right version: nothing links the two, so both "
             "read as current and the report contradicts itself. Record the "
             "correction against the id the earlier call printed:\n"
-            f"  harness finding {root} --established --claim '<the corrected "
+            f"  plimsoll finding {root} --established --claim '<the corrected "
             "claim>' --evidence '<...>' --obtained-by '<...>' --supersedes "
             "<the f_... id of the finding this replaces>\n"
             "The superseded finding is kept, not deleted. Being wrong and "
@@ -593,14 +593,14 @@ def run_step(
 # --- git mechanics ----------------------------------------------------------
 
 
-# SPEC.md §9: agent commits are made as ``build-harness <noreply>`` and never
+# SPEC.md §9: agent commits are made as ``plimsoll <noreply>`` and never
 # signed — a signature would misattribute agent output to the keyholder. The
 # env overrides beat any repo/global user.* config; --no-gpg-sign beats any
 # commit.gpgsign=true the operator has set. Hooks are disabled outright:
 # ``.git/hooks`` is agent-writable, so a hook would be agent code running in
 # the harness environment — outside the safety envelope — and a broken one
 # would crash the mechanical commit besides.
-HARNESS_AUTHOR_NAME = "build-harness"
+HARNESS_AUTHOR_NAME = "plimsoll"
 HARNESS_AUTHOR_EMAIL = "noreply"
 _COMMIT_ENV = {
     "GIT_AUTHOR_NAME": HARNESS_AUTHOR_NAME,
@@ -980,7 +980,7 @@ def run_item(
     if executor is None:
         # Imported here, not at module top: executor.py wraps this module's
         # run_step, so a top-level import would be circular.
-        from build_harness.executor import LoopExecutor
+        from plimsoll.executor import LoopExecutor
 
         executor = LoopExecutor(backend=backend, model=model, sleep=sleep)
     row = conn.execute(

@@ -7,8 +7,8 @@ import sqlite3
 
 import pytest
 
-from build_harness.db import open_db
-from build_harness.events import (
+from plimsoll.db import open_db
+from plimsoll.events import (
     EVENT_TYPES,
     CorruptStream,
     append_event,

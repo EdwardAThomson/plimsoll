@@ -23,11 +23,11 @@ from pathlib import Path
 
 import pytest
 
-from build_harness import loop, scope
-from build_harness.db import open_db
-from build_harness.events import events_path, read_events
-from build_harness.loop import StepResult
-from build_harness.plan import (
+from plimsoll import loop, scope
+from plimsoll.db import open_db
+from plimsoll.events import events_path, read_events
+from plimsoll.loop import StepResult
+from plimsoll.plan import (
     Checklist,
     ChecklistItem,
     VerifySpec,
@@ -44,8 +44,8 @@ NOW = 1_753_747_200
 
 
 def test_glob_pattern_matches():
-    assert scope.in_scope("build_harness/scope.py", ("build_harness/*.py",))
-    assert not scope.in_scope("tests/test_scope.py", ("build_harness/*.py",))
+    assert scope.in_scope("plimsoll/scope.py", ("plimsoll/*.py",))
+    assert not scope.in_scope("tests/test_scope.py", ("plimsoll/*.py",))
 
 
 def test_exact_path_matches():

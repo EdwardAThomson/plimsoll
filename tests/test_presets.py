@@ -23,14 +23,14 @@ from typing import Any
 
 import pytest
 
-from build_harness import lifecycle
-from build_harness.db import open_db
-from build_harness.events import events_path, read_events
-from build_harness.faux_backend import FauxBackend, text_response, tool_call_response
-from build_harness.interpret import interpret
-from build_harness.plan import Checklist, ChecklistItem, VerifySpec, grow_frontier, load_checklist
-from build_harness.plan import item_id as plan_item_id
-from build_harness.presets import (
+from plimsoll import lifecycle
+from plimsoll.db import open_db
+from plimsoll.events import events_path, read_events
+from plimsoll.faux_backend import FauxBackend, text_response, tool_call_response
+from plimsoll.interpret import interpret
+from plimsoll.plan import Checklist, ChecklistItem, VerifySpec, grow_frontier, load_checklist
+from plimsoll.plan import item_id as plan_item_id
+from plimsoll.presets import (
     DEFAULT_PRESET,
     PRESETS,
     AutonomyRefused,

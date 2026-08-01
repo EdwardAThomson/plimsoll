@@ -36,8 +36,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from build_harness.events import append_event
-from build_harness.turn import Backend, Turn
+from plimsoll.events import append_event
+from plimsoll.turn import Backend, Turn
 
 DEVLOG = "DEVLOG.md"
 BLOCKED_FILE = "BLOCKED.md"

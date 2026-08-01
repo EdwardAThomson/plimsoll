@@ -1,4 +1,4 @@
-# build-harness
+# plimsoll
 
 An autonomous build loop: takes **one prompt**, writes its own spec and
 checklist, and builds it unattended — committing per item, stopping cleanly when

@@ -53,9 +53,9 @@ import hashlib
 import sqlite3
 from pathlib import Path
 
-from build_harness.events import append_event
-from build_harness.interpret import RefusingHumanOverwrite, render_stamp
-from build_harness.survey import parse_stamp
+from plimsoll.events import append_event
+from plimsoll.interpret import RefusingHumanOverwrite, render_stamp
+from plimsoll.survey import parse_stamp
 
 FINDINGS_FILENAME = "FINDINGS.md"
 

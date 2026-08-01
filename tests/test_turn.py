@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import pytest
 
-from build_harness.faux_backend import (
+from plimsoll.faux_backend import (
     FauxBackend,
     FauxScriptExhausted,
     text_response,
     tool_call_response,
 )
-from build_harness.turn import Response, ToolCall, Turn, Usage
+from plimsoll.turn import Response, ToolCall, Turn, Usage
 
 READ_FILE_TOOL = {
     "name": "read_file",
@@ -46,7 +46,7 @@ def test_tool_call_round_trips_through_history() -> None:
     assert call.name == "read_file"
     assert call.arguments == {"path": "pyproject.toml"}
 
-    turn.add_tool_result(call.id, "[project]\nname = 'build-harness'")
+    turn.add_tool_result(call.id, "[project]\nname = 'plimsoll'")
     second = turn.send()
     assert second.finish_reason == "stop"
     assert second.text == "done"
@@ -65,7 +65,7 @@ def test_tool_call_round_trips_through_history() -> None:
         {
             "role": "tool",
             "tool_call_id": call.id,
-            "content": "[project]\nname = 'build-harness'",
+            "content": "[project]\nname = 'plimsoll'",
         }
     ]
 

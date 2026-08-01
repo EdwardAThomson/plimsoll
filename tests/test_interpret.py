@@ -10,8 +10,8 @@ import re
 
 import pytest
 
-from build_harness.faux_backend import FauxBackend, text_response, tool_call_response
-from build_harness.interpret import (
+from plimsoll.faux_backend import FauxBackend, text_response, tool_call_response
+from plimsoll.interpret import (
     SPEC_SECTIONS,
     MalformedSpecCall,
     MissingToolCall,
@@ -21,7 +21,7 @@ from build_harness.interpret import (
     interpret,
     render_stamp,
 )
-from build_harness.survey import SurveyEntry, parse_stamp, survey
+from plimsoll.survey import SurveyEntry, parse_stamp, survey
 
 RUN_ID = "r_9f3c1a7b22de"
 GENERATED_AT = "2026-07-29T09:14:02Z"
@@ -100,7 +100,7 @@ def test_stamp_round_trips_through_survey_parse_stamp(tmp_path):
 
 def test_render_stamp_unit_round_trip():
     assert parse_stamp(render_stamp(RUN_ID, GENERATED_AT)) == {
-        "generated_by": "build-harness/0.1",
+        "generated_by": "plimsoll/0.1",
         "run_id": RUN_ID,
         "generated_at": GENERATED_AT,
         "regenerable": True,
@@ -168,7 +168,7 @@ def test_classify_decision_over_synthetic_inventories():
         path="SPEC.md",
         provenance="generated",
         stamp={
-            "generated_by": "build-harness/0.1",
+            "generated_by": "plimsoll/0.1",
             "run_id": "r_0",
             "generated_at": "t",
             "regenerable": True,

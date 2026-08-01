@@ -17,7 +17,7 @@ import json
 
 import pytest
 
-from build_harness.delegate_backend import (
+from plimsoll.delegate_backend import (
     _REQUERY,
     DelegateBackend,
     DelegateBackendError,
@@ -98,7 +98,7 @@ def test_two_bad_replies_raise_with_both_on_record(tmp_path):
     with pytest.raises(DelegateBackendError) as caught:
         backend.complete(MESSAGES, [TOOL])
 
-    recorded = tmp_path / ".harness" / "delegate-raw-emit_checklist.txt"
+    recorded = tmp_path / ".plimsoll" / "delegate-raw-emit_checklist.txt"
     assert recorded.exists()
     body = recorded.read_text()
     # Both replies, and the CLI's own verdict on how each turn ended — a reply

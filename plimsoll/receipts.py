@@ -31,8 +31,8 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from build_harness import safety
-from build_harness.events import append_event
+from plimsoll import safety
+from plimsoll.events import append_event
 
 __all__ = [
     "GateVerdict",

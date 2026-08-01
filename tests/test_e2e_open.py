@@ -7,7 +7,7 @@ driver keeps the *assembly* green — the same code path
 
 from __future__ import annotations
 
-from build_harness.e2e_open import main
+from plimsoll.e2e_open import main
 
 
 def test_e2e_open_run_passes(capsys):

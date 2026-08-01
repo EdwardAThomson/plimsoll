@@ -1,8 +1,8 @@
-"""SQLite data model: SCHEMA.md §1 at ``.harness/state.db``.
+"""SQLite data model: SCHEMA.md §1 at ``.plimsoll/state.db``.
 
 Schema v1 is the eight §1 tables — run, item, item_dep, verify_cmd, attempt,
 receipt, finding, assumption. Schema v2 adds the ``event`` table for the event
-stream (SCHEMA.md §3); its writer and reader live in ``build_harness.events``.
+stream (SCHEMA.md §3); its writer and reader live in ``plimsoll.events``.
 Schema v3 adds the freeze triggers: the §1 invariant that on a closed run,
 once ``frozen=1``, no item row may be inserted or deleted and no
 ``statement``/``ordinal``/verify may change, enforced by the storage layer.
@@ -30,8 +30,29 @@ from pathlib import Path
 
 SCHEMA_VERSION = 11
 
-HARNESS_DIR = ".harness"
+STATE_DIR = ".plimsoll"
+# Run roots created before the tool was named carry `.harness/`. They are read
+# in place and never migrated: the preserved runs are evidence, and silently
+# renaming a directory inside one edits the thing being cited. A root with
+# both is a root someone has already started migrating by hand, so the current
+# name wins and the legacy dir is left alone rather than merged.
+LEGACY_STATE_DIR = ".harness"
 DB_FILENAME = "state.db"
+
+
+def state_dir(root: str | Path) -> Path:
+    """Where this run root keeps its state: ``.plimsoll``, or the legacy dir.
+
+    Every path helper in the package routes through here — the database, the
+    event stream, the pid and lock files, the control file, the watcher
+    heartbeat — so the fallback is decided once rather than in six places that
+    could disagree about which run roots are readable.
+    """
+    root = Path(root)
+    current = root / STATE_DIR
+    if not current.exists() and (root / LEGACY_STATE_DIR).exists():
+        return root / LEGACY_STATE_DIR
+    return current
 
 # SCHEMA.md §1 verbatim, plus one structural addition: the §1 invariant
 # "state='running' implies claim_id AND heartbeat_at NOT NULL" is enforced as
@@ -464,7 +485,7 @@ TABLES = (
 
 def db_path(root: str | Path) -> Path:
     """The state database path for a run rooted at ``root``."""
-    return Path(root) / HARNESS_DIR / DB_FILENAME
+    return state_dir(root) / DB_FILENAME
 
 
 def ensure_state_dir(state_dir: str | Path) -> Path:
@@ -498,7 +519,7 @@ def _live_foreign_loop(root: str | Path) -> int | None:
     recorded pid and must be able to migrate its own database at startup;
     everything else that opens the file while it runs must not.
     """
-    from build_harness import detached
+    from plimsoll import detached
 
     pid = detached.recorded_pid(root)
     if pid is None or pid == os.getpid():
@@ -509,7 +530,7 @@ def _live_foreign_loop(root: str | Path) -> int | None:
 def open_db(root: str | Path) -> sqlite3.Connection:
     """Open (creating and migrating as needed) the state db under ``root``.
 
-    Creates ``<root>/.harness/`` (self-ignoring) if absent, enables foreign
+    Creates ``<root>/.plimsoll/`` (self-ignoring) if absent, enables foreign
     keys and WAL, and applies migrations up to ``SCHEMA_VERSION`` idempotently.
 
     **A pending migration is refused while another process is running the
@@ -547,7 +568,7 @@ def open_db(root: str | Path) -> sqlite3.Connection:
                 f" v{SCHEMA_VERSION}, but pid {pid} is running the loop."
                 " Migrating under a live run can rewrite tables it is writing"
                 " to, and leaves it executing code that predates the new"
-                " schema. Stop it first: harness stop "
+                " schema. Stop it first: plimsoll stop "
                 f"{Path(root)}"
             )
     _migrate(conn)

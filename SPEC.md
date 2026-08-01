@@ -835,7 +835,7 @@ exits at once, so nothing depends on an SSH connection.
 
 - detach via `setsid` with redirected stdio, or host in tmux. Either satisfies
   the requirement; tmux additionally gives `attach` for free.
-- **A run lock, and it is the part worth being careful about.** `.harness/run.pid`
+- **A run lock, and it is the part worth being careful about.** `.plimsoll/run.pid`
   plus a lock on the worktree. `start` against a worktree that already has a
   live run **refuses**. Two loops sharing one queue and one tree would interleave
   claims and commits, and the damage would look like a model failure rather than
@@ -991,7 +991,7 @@ misattribution of exactly the claim signatures exist to make trustworthy.
 
 | commit | identity | signed |
 | --- | --- | --- |
-| agent, per item, on its own branch | distinct (`build-harness <noreply>`) | **no** |
+| agent, per item, on its own branch | distinct (`plimsoll <noreply>`) | **no** |
 | the human merge to `main` | the human | **yes** |
 
 The signature lands where a person actually made a decision — reviewing and
@@ -1367,7 +1367,7 @@ harness diffs the tree against the item's declared scope and emits
 
 ### What this improves
 
-Phase 2's comparison becomes like-for-like. build-harness and fractal both
+Phase 2's comparison becomes like-for-like. plimsoll and fractal both
 delegate to `claude -p` on the same model, differing only in the discipline
 layer — so the experiment isolates the actual question (does receipts plus
 queue plus observability beat a ten-step loop?) instead of confounding it with

@@ -24,8 +24,8 @@ import subprocess
 
 import pytest
 
-from build_harness import environment as env
-from build_harness.environment import Fact, _is_volatile, _tool_fact, render
+from plimsoll import environment as env
+from plimsoll.environment import Fact, _is_volatile, _tool_fact, render
 
 
 def _run(command: str) -> subprocess.CompletedProcess:

@@ -9,9 +9,9 @@ updated: 2026-07-29T04:45:00Z
 
 # event_registry
 
-SCHEMA.md §3 defines the complete registry of event types for `build-harness`,
+SCHEMA.md §3 defines the complete registry of event types for `plimsoll`,
 and the contract is to build to it exactly. The registry is mirrored in
-`build_harness/db.py` as `EVENT_TYPES` and enforced by a SQL `CHECK`
+`plimsoll/db.py` as `EVENT_TYPES` and enforced by a SQL `CHECK`
 constraint on the `event` table: appending an event with an unlisted type is
 a hard database error, not a soft warning.
 
@@ -35,7 +35,7 @@ Practical consequences when designing a feature that "should emit an event":
   no database handle, so it cannot use `append_event` (which allocates `seq`
   inside a DB transaction), and a second writer on a run's seq counter is
   exactly the interleaving the run lock exists to prevent. It appends its
-  heartbeats to a separate stream, `.harness/watcher.jsonl`, under stream id
+  heartbeats to a separate stream, `.plimsoll/watcher.jsonl`, under stream id
   `watcher` with its own contiguous `seq` from 0 — same envelope, validated
   by the same `read_events`. Consumers of the run stream must not wait for
   `watcher.heartbeat` there; watch-the-watcher goes through

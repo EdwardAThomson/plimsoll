@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from build_harness import e2e_closed_delegate
+from plimsoll import e2e_closed_delegate
 
 pytestmark = pytest.mark.skipif(
     shutil.which("git") is None, reason="git required"

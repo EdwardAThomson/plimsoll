@@ -1,4 +1,4 @@
-"""`harness finding`: the edge that was missing from the open-run feature.
+"""`plimsoll finding`: the edge that was missing from the open-run feature.
 
 `findings.record_finding` had a table under it, `FINDINGS.md` and the open
 `progress` rendering over it, and `stall` reading the event it emits. Nothing
@@ -21,9 +21,9 @@ import json
 
 import pytest
 
-from build_harness.cli import main
-from build_harness.db import open_db
-from build_harness.progress import render_progress
+from plimsoll.cli import main
+from plimsoll.db import open_db
+from plimsoll.progress import render_progress
 
 RUN_ID = "r_1234567890ab"
 ITEM_ID = "i_00000000000a"

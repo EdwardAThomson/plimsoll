@@ -52,9 +52,9 @@ def main() -> int:
         )
         return 2
 
-    from build_harness import safety
-    from build_harness.executor import DelegateExecutor
-    from build_harness.loop import PinnedContext, StepPayload
+    from plimsoll import safety
+    from plimsoll.executor import DelegateExecutor
+    from plimsoll.loop import PinnedContext, StepPayload
 
     with tempfile.TemporaryDirectory(prefix="smoke-delegate-") as tmp:
         root = Path(tmp)

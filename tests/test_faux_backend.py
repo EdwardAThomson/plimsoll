@@ -1,6 +1,6 @@
 import pytest
 
-from build_harness.faux_backend import (
+from plimsoll.faux_backend import (
     FauxBackend,
     FauxScriptExhausted,
     text_response,

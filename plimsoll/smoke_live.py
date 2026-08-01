@@ -20,8 +20,8 @@ def main() -> int:
         )
         return 2
 
-    from build_harness.live_backend import LiveBackend
-    from build_harness.turn import Turn
+    from plimsoll.live_backend import LiveBackend
+    from plimsoll.turn import Turn
 
     tools = [
         {

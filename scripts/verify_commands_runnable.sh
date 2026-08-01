@@ -22,7 +22,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from build_harness import toolchain
+from plimsoll import toolchain
 
 BARE_PATH = "/usr/local/bin:/usr/bin:/bin"
 ROOT = Path.cwd()

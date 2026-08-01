@@ -32,10 +32,10 @@ import sys
 import time
 from datetime import UTC, datetime
 
-from build_harness import detached, safety
-from build_harness.db import db_path, open_db
-from build_harness.events import events_path
-from build_harness.executor import DELEGATE_STEP_TIMEOUT_S
+from plimsoll import detached, safety
+from plimsoll.db import db_path, open_db
+from plimsoll.events import events_path
+from plimsoll.executor import DELEGATE_STEP_TIMEOUT_S
 
 # Attempt costs are NULL on subscription backends (SCHEMA.md §1); a NULL cost
 # renders as this marker, never as $0 — zero is a claim, absence is not.
@@ -178,7 +178,7 @@ def loop_liveness(run: sqlite3.Row, root: str, now: float) -> tuple[bool, str]:
         # No pid file: an in-process run, or a detached one that never got
         # far enough to record. Either way we do not know, and guessing
         # "running" here is the failure this function exists to prevent.
-        return False, "unknown — no pid recorded in .harness/run.pid"
+        return False, "unknown — no pid recorded in .plimsoll/run.pid"
     if not detached.pid_alive(pid):
         if ended:
             return False, f"not running (run ended; pid {pid} gone)"
@@ -466,7 +466,7 @@ def render_progress(
     ``now`` is injectable for window arithmetic in tests; ``git_root=None``
     omits the last-commit *and* the liveness line rather than probing a repo
     or a pid file that may not exist. It is the run root either way — the
-    same directory holds ``.git`` and ``.harness``.
+    same directory holds ``.git`` and ``.plimsoll``.
     """
     if now is None:
         now = time.time()
@@ -480,7 +480,7 @@ def render_progress(
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) != 1:
-        print("usage: python -m build_harness.progress <root>", file=sys.stderr)
+        print("usage: python -m plimsoll.progress <root>", file=sys.stderr)
         return 1
     root = argv[0]
     path = db_path(root)

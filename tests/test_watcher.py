@@ -22,9 +22,9 @@ from pathlib import Path
 
 import pytest
 
-from build_harness import watcher
-from build_harness.db import open_db
-from build_harness.events import CorruptStream, append_event, events_path, read_events
+from plimsoll import watcher
+from plimsoll.db import open_db
+from plimsoll.events import CorruptStream, append_event, events_path, read_events
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 RUN_ID = "r_1234567890ab"
@@ -284,7 +284,7 @@ class TestAlertSet:
 
 def _cli(root, *extra):
     return subprocess.run(
-        [sys.executable, "-m", "build_harness.watcher", str(root), "--once", *extra],
+        [sys.executable, "-m", "plimsoll.watcher", str(root), "--once", *extra],
         capture_output=True,
         text=True,
         cwd=REPO_ROOT,

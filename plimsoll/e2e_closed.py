@@ -25,14 +25,14 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from build_harness.db import open_db
-from build_harness.events import events_path
-from build_harness.faux_backend import FauxBackend, text_response, tool_call_response
-from build_harness.interpret import interpret
-from build_harness.lifecycle import run_loop
-from build_harness.plan import plan
-from build_harness.progress import render_progress
-from build_harness.survey import parse_stamp, survey
+from plimsoll.db import open_db
+from plimsoll.events import events_path
+from plimsoll.faux_backend import FauxBackend, text_response, tool_call_response
+from plimsoll.interpret import interpret
+from plimsoll.lifecycle import run_loop
+from plimsoll.plan import plan
+from plimsoll.progress import render_progress
+from plimsoll.survey import parse_stamp, survey
 
 RUN_ID = "r_e2ec105ed001"
 NOW = 1_753_747_200
@@ -232,7 +232,7 @@ def _run(project: Path, make_executor: Callable[[FauxBackend], Any] | None = Non
 
     # The item text names the ``progress`` command — assert the real CLI too.
     cli = subprocess.run(
-        [sys.executable, "-m", "build_harness.progress", str(project)],
+        [sys.executable, "-m", "plimsoll.progress", str(project)],
         capture_output=True, text=True, cwd=_REPO_ROOT,
     )
     _check(cli.returncode == 0, f"progress CLI exited {cli.returncode}: {cli.stderr}")

@@ -16,10 +16,10 @@ from __future__ import annotations
 
 import pytest
 
-from build_harness.db import SCHEMA_VERSION, open_db
-from build_harness.loop import _served_model
-from build_harness.queue import end_attempt, start_attempt
-from build_harness.turn import Usage
+from plimsoll.db import SCHEMA_VERSION, open_db
+from plimsoll.loop import _served_model
+from plimsoll.queue import end_attempt, start_attempt
+from plimsoll.turn import Usage
 
 RUN_ID = "r_1234567890ab"
 ITEM = "i_aaaaaaaaaaaa"
@@ -42,11 +42,11 @@ def db(tmp_path):
             " VALUES (?, ?, 0, 'do it', 'build', 'agent', 'ready', 0, 1, ?)",
             (ITEM, RUN_ID, NOW),
         )
-    from build_harness.events import events_path
+    from plimsoll.events import events_path
 
     # Attempts start while running, and a running item must hold a claim
     # (db.py enforces it), so claim the item before any test opens one.
-    from build_harness.queue import claim
+    from plimsoll.queue import claim
 
     claim(conn, events_path(tmp_path), ITEM, claim_id='c_0', now=NOW)
     yield conn, events_path(tmp_path)

@@ -1,7 +1,7 @@
 """A pending migration is refused while another process runs the loop.
 
 Every process that opens the state database migrates it, and more of them do
-so than is obvious: the working agent shells out to `harness finding` several
+so than is obvious: the working agent shells out to `plimsoll finding` several
 times per item, and each call opens the database. So editing db.py during a
 live run migrates that run's schema underneath it, with code the running loop
 has not imported. That happened, with v10, and only got away with it because
@@ -20,8 +20,8 @@ import subprocess
 
 import pytest
 
-from build_harness import db
-from build_harness.db import SCHEMA_VERSION, MigrationWhileRunning, open_db
+from plimsoll import db
+from plimsoll.db import SCHEMA_VERSION, MigrationWhileRunning, open_db
 
 
 def _at_version(root, version: int) -> None:
@@ -46,7 +46,7 @@ def _at_version(root, version: int) -> None:
 
 
 def _record_pid(root, pid: int) -> None:
-    harness = root / ".harness"
+    harness = root / ".plimsoll"
     harness.mkdir(parents=True, exist_ok=True)
     (harness / "run.pid").write_text(f"{pid}\n", encoding="utf-8")
 
@@ -69,7 +69,7 @@ def test_a_pending_migration_is_refused_while_a_loop_runs(tmp_path, live_pid):
     # and the command that resolves it.
     assert str(live_pid) in message
     assert f"v{SCHEMA_VERSION}" in message
-    assert "harness stop" in message
+    assert "plimsoll stop" in message
 
 
 def test_the_database_is_left_unmigrated_after_a_refusal(tmp_path, live_pid):
@@ -132,7 +132,7 @@ def test_an_up_to_date_database_opens_fine_beside_a_live_loop(tmp_path, live_pid
     """The negative control, and the common case by a wide margin.
 
     Nothing is pending almost always, so a live run must keep serving
-    `harness progress` and the agent's own `harness finding` calls. A guard
+    `plimsoll progress` and the agent's own `plimsoll finding` calls. A guard
     that fired whenever a loop was running would break every open run.
     """
     open_db(tmp_path).close()  # brings it to SCHEMA_VERSION

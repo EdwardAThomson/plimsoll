@@ -19,7 +19,7 @@ Ordering is load-bearing. Do not start an item whose dependencies are unticked.
 ## Phase 0 — Foundations
 
 - [x] **1. Project skeleton**
-  `pyproject.toml`, package `build_harness/`, pytest and ruff configured, one
+  `pyproject.toml`, package `plimsoll/`, pytest and ruff configured, one
   trivial passing test. Python, per `SPEC.md` §13 Q1.
   *verify:* `scripts/py.sh -m pytest -q && scripts/py.sh -m ruff check .`
   *deps:* none
@@ -32,7 +32,7 @@ Ordering is load-bearing. Do not start an item whose dependencies are unticked.
   *deps:* 1
 
 - [x] **3. Data model**
-  `SCHEMA.md` §1 as SQLite DDL at `.harness/state.db`: all eight tables,
+  `SCHEMA.md` §1 as SQLite DDL at `.plimsoll/state.db`: all eight tables,
   constraints, indices, open/create/migrate.
   *verify:* `scripts/py.sh -m pytest tests/test_schema.py -q` — asserts every table
   exists, that `run.end_reason` rejects a third value, and that
@@ -40,7 +40,7 @@ Ordering is load-bearing. Do not start an item whose dependencies are unticked.
   *deps:* 1
 
 - [x] **4. Event stream**
-  Writer for `.harness/events.jsonl` and the `event` table, common envelope,
+  Writer for `.plimsoll/events.jsonl` and the `event` table, common envelope,
   monotonic gap-free `seq`, append-only. All 18 types from `SCHEMA.md` §3.
   *verify:* `scripts/py.sh -m pytest tests/test_events.py -q` — asserts file lines
   equal table rows, `seq` gap-free under concurrent writes, and that a
@@ -153,13 +153,13 @@ Ordering is load-bearing. Do not start an item whose dependencies are unticked.
 - [x] **16b. Detached operation**
   *Added 2026-07-29, after the run started — numbering is non-contiguous so
   that existing commit references stay valid.*
-  `harness start` must **return immediately and keep running after the invoking
+  `plimsoll start` must **return immediately and keep running after the invoking
   terminal, SSH session or laptop goes away**. This is a requirement, not a
   convenience: the loop's whole purpose is to be left alone, and every other
   item assumes something keeps the process alive.
   - detach with `setsid` + redirected stdio, or host in tmux as fractal does;
     either way `start` exits 0 without waiting
-  - write `.harness/run.pid` and a **run lock**. `start` against a worktree that
+  - write `.plimsoll/run.pid` and a **run lock**. `start` against a worktree that
     already has a live run must refuse, not launch a second loop — two loops on
     one worktree would corrupt the queue and the tree
   - the loop writes its own heartbeat to the event stream; a stale heartbeat is
