@@ -34,6 +34,7 @@ Timestamps are parameters, never clocked here (project convention).
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import threading
@@ -361,6 +362,61 @@ def _emit_run_started_once(
 # --- the run driver ---------------------------------------------------------
 
 
+def check_run_ceiling(
+    conn: sqlite3.Connection, path: str | Path, run_id: str, *, now: int
+) -> dict | None:
+    """Emit ``ceiling.alert`` if the run has reached a new multiple (SPEC.md §5).
+
+    Returns the event's data when it fired, else ``None``. It never ends a run,
+    parks an item or raises: §5's two levels are the item cap, which "aborts
+    *that item* immediately", and the run ceiling, which "alerts loudly ... and
+    **the run continues**". The return value exists for tests and for a caller
+    that wants to say so twice; the loop ignores it.
+
+    "At each multiple, not once" (SCHEMA.md §3) is enforced against the stream
+    rather than in memory, the way ``_emit_run_started_once`` decides its
+    question: the highest multiple already alerted is read back from prior
+    ``ceiling.alert`` events, so a resumed run does not re-alert multiples its
+    predecessor already announced, and a step that jumps two multiples emits
+    one alert naming the highest reached rather than one per multiple crossed.
+
+    A run with no ceiling (both columns NULL — every run before this one, and
+    every run whose operator named neither flag) returns ``None`` immediately:
+    §5's ceiling has no default, and the absence of one is not a ceiling of
+    zero.
+    """
+    ceiling = bounds.run_ceiling(conn, run_id)
+    if ceiling is None:
+        return None
+    observed = bounds.ceiling_observed(conn, run_id, ceiling.unit, now=now)
+    multiple = ceiling.multiple_reached(observed)
+    if multiple < 1:
+        return None
+    alerted = max(
+        (
+            json.loads(data).get("multiple") or 0
+            for (data,) in conn.execute(
+                "SELECT data FROM event WHERE run_id = ? AND type = 'ceiling.alert'",
+                (run_id,),
+            )
+        ),
+        default=0,
+    )
+    if multiple <= alerted:
+        return None
+    data = {
+        "unit": ceiling.unit,
+        "value": ceiling.value,
+        "multiple": multiple,
+        # Beyond SCHEMA.md §3's three fields, and deliberately: an alert that
+        # says "the third multiple" without saying of what leaves the operator
+        # to recompute the run's own total before they can judge it.
+        "observed": observed,
+    }
+    append_event(conn, path, run_id, "ceiling.alert", data=data)
+    return data
+
+
 def _beat(conn: sqlite3.Connection, path: str | Path, run_id: str) -> None:
     """``loop.heartbeat`` (core-plan #16b): the loop's own liveness signal.
 
@@ -483,6 +539,15 @@ def run_loop(
         # Every control poll beats: polling IS the loop's proof of life.
         with beat_lock:
             _beat(conn, path, run_id)
+            # The §5 run ceiling is checked wherever the loop already proves it
+            # is alive, which is both the item boundary and the per-step hook
+            # inside a long item. The boundary alone would not do: wall-clock
+            # is the ceiling's unit on a subscription backend, and a run whose
+            # single item takes sixty hours reaches no boundary at all — "a
+            # single alert at hour two of a sixty-hour run is indistinguishable
+            # from no alert" cuts both ways. Inside the lock for the same
+            # reason the beat is: one connection, and workers poll too.
+            check_run_ceiling(conn, path, run_id, now=tick())
         return read_control(control_root)
 
     while True:

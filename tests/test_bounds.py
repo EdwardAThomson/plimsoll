@@ -668,3 +668,151 @@ def test_persistent_rate_limit_abandons_cleanly_after_bounded_retries(repo, db):
     assert len(rows) == 1
     assert rows[0][0] == "abandoned"
     assert rows[0][1].startswith(loop.TRANSPORT_EXHAUSTED)
+
+
+# --- the run ceiling: §5's second level, which alerts and never stops ---------
+#
+# The item cap above aborts an item. This one cannot stop anything: the
+# arithmetic lives here, the single `ceiling.alert` write is
+# `lifecycle.check_run_ceiling`, and these cases pin the unit rule and the
+# multiple counter that decide when it fires.
+
+
+def _ceiling_db(tmp_path, *, backend="faux", unit=None, value=None, started_at=NOW):
+    """A run row with (or deliberately without) a ceiling on it."""
+    conn = open_db(tmp_path / "ceiling-state")
+    with conn:
+        conn.execute(
+            "INSERT INTO run (id, prompt, mode, goal, disposition, backend, model,"
+            " preset, started_at, ceiling_unit, ceiling_value) VALUES (?, 'p',"
+            " 'open', 'build the thing', 'create', ?, 'faux-1', 'full', ?, ?, ?)",
+            (RUN_ID, backend, started_at, unit, value),
+        )
+    return conn
+
+
+def _attempt(conn, seq: int, cost_usd: float | None):
+    with conn:
+        conn.execute(
+            "INSERT INTO attempt (id, item_id, seq, started_at, cost_usd)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (f"at_{seq}", ITEM, seq, NOW, cost_usd),
+        )
+
+
+def test_run_ceiling_unit_is_usd_on_a_metered_backend(tmp_path):
+    """SPEC.md §5's table, read through the one authority on the currency."""
+    assert bounds.ceiling_units_for("api") == ("usd",)
+    # The accept case: a matching unit passes silently. Without it, a
+    # check_ceiling_unit that refused everything would pass every refusal test.
+    assert bounds.check_ceiling_unit("usd", "api") is None
+    with pytest.raises(bounds.CeilingUnitMismatch):
+        bounds.check_ceiling_unit("hours", "api")
+
+
+def test_run_ceiling_unit_is_hours_or_iterations_on_a_subscription_backend():
+    for backend in CLI_BACKENDS:
+        assert bounds.ceiling_units_for(backend) == ("hours", "iterations")
+        assert bounds.check_ceiling_unit("hours", backend) is None
+        assert bounds.check_ceiling_unit("iterations", backend) is None
+
+
+def test_ceiling_unit_mismatch_names_both_the_supplied_and_the_backend_unit():
+    """The refusal has to be actionable: which unit was asked for, and which
+    one this backend charges in. A bare 'invalid' leaves the operator to read
+    §5's table to find out what to type instead."""
+    with pytest.raises(bounds.CeilingUnitMismatch) as exc:
+        bounds.check_ceiling_unit("usd", "claude-cli")
+    message = str(exc.value)
+    assert "'usd'" in message
+    assert "'claude-cli'" in message
+    assert "'hours'" in message and "'iterations'" in message
+
+
+def test_an_unknown_ceiling_unit_is_refused_before_the_backend_is_consulted():
+    """Not in SCHEMA.md §1's CHECK, so it cannot reach the column — and it is
+    refused on both kinds of backend, never accepted by the one whose list it
+    happens not to be in."""
+    for backend in ("api", "claude-cli"):
+        with pytest.raises(bounds.CeilingUnitMismatch) as exc:
+            bounds.check_ceiling_unit("euros", backend)
+        assert "euros" in str(exc.value)
+
+
+def test_ceiling_multiple_counts_each_whole_multiple_reached():
+    ceiling = bounds.RunCeiling(unit="usd", value=50.0)
+    assert ceiling.multiple_reached(50.0) == 1
+    assert ceiling.multiple_reached(99.99) == 1
+    assert ceiling.multiple_reached(100.0) == 2
+    # A jump of two multiples in one step reports the highest reached, not two
+    # separate crossings: this run's recorded assumption.
+    assert ceiling.multiple_reached(160.0) == 3
+
+
+def test_no_ceiling_multiple_below_the_first_multiple():
+    """The negative control for every alert below: nothing has been reached."""
+    ceiling = bounds.RunCeiling(unit="hours", value=2.0)
+    assert ceiling.multiple_reached(0.0) == 0
+    assert ceiling.multiple_reached(1.999) == 0
+
+
+def test_ceiling_multiple_is_not_lost_to_float_division():
+    """0.3 / 0.1 is 2.9999999999999996 in binary floating point. Without the
+    epsilon the third multiple of a 0.1 ceiling would never be announced."""
+    ceiling = bounds.RunCeiling(unit="usd", value=0.1)
+    assert ceiling.multiple_reached(0.1 + 0.1 + 0.1) == 3
+
+
+def test_usd_ceiling_multiple_is_zero_when_every_recorded_cost_is_null(tmp_path):
+    """SCHEMA.md §1 makes cost_usd nullable and `progress` renders NULL as
+    UNMETERED. A run of NULLs has not spent zero — it has recorded nothing —
+    so a dollar ceiling over it must stay silent rather than alert at $0."""
+    conn = _ceiling_db(tmp_path, unit="usd", value=10.0)
+    _mk_item(conn)
+    _attempt(conn, 0, None)
+    _attempt(conn, 1, None)
+    try:
+        assert bounds.run_spend_usd(conn, RUN_ID) is None
+        ceiling = bounds.run_ceiling(conn, RUN_ID)
+        assert ceiling.multiple_reached(bounds.ceiling_observed(
+            conn, RUN_ID, "usd", now=NOW
+        )) == 0
+    finally:
+        conn.close()
+
+
+def test_ceiling_observed_counts_usd_hours_and_iterations_in_their_own_units(tmp_path):
+    conn = _ceiling_db(tmp_path, unit="iterations", value=2.0, started_at=NOW)
+    _mk_item(conn)
+    _attempt(conn, 0, 1.25)
+    _attempt(conn, 1, 2.75)
+    try:
+        assert bounds.ceiling_observed(conn, RUN_ID, "usd", now=NOW) == 4.0
+        assert bounds.ceiling_observed(conn, RUN_ID, "iterations", now=NOW) == 2.0
+        # Wall-clock reads the caller's live clock against the run row, which
+        # is why `now` is a parameter and never the run's frozen timestamp.
+        assert bounds.ceiling_observed(
+            conn, RUN_ID, "hours", now=NOW + 5400
+        ) == pytest.approx(1.5)
+    finally:
+        conn.close()
+
+
+def test_no_default_run_ceiling_when_the_operator_named_neither_flag(tmp_path):
+    """Both columns NULL is the whole of "no default": None, not $50, and not
+    a ceiling of zero that every run is already past."""
+    conn = _ceiling_db(tmp_path)
+    try:
+        assert bounds.run_ceiling(conn, RUN_ID) is None
+    finally:
+        conn.close()
+
+
+def test_half_a_run_ceiling_is_no_ceiling_at_all_no_default(tmp_path):
+    """A value with no unit cannot be counted in anything. The CLI refuses this
+    pair outright; the reader must not invent a unit for a row that has one."""
+    conn = _ceiling_db(tmp_path, value=10.0)
+    try:
+        assert bounds.run_ceiling(conn, RUN_ID) is None
+    finally:
+        conn.close()

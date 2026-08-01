@@ -29,6 +29,12 @@ The item ceiling is backend-aware (§5): on a metered backend it is dollars,
 on a subscription backend it is wall-clock, because there the dollars the
 transport reports are notional. ``item_ceiling`` is the one constructor;
 ``item_cost_cap`` stays the pure USD computation underneath it.
+
+The *run* ceiling (§5's second level) lives here too, and is a different thing
+from all of the above: it alerts and the run continues. ``run_ceiling`` reads
+what the operator set, ``ceiling_observed`` counts the run so far in that
+unit, and ``RunCeiling.multiple_reached`` does the arithmetic — no write, no
+stop. ``lifecycle.check_run_ceiling`` owns the ``ceiling.alert`` it produces.
 """
 
 from __future__ import annotations
@@ -247,4 +253,148 @@ def item_ceiling(conn: sqlite3.Connection, run_id: str) -> ItemCeiling:
     cost_usd = item_cost_cap(conn, run_id) if is_metered(backend) else None
     return ItemCeiling(
         backend=backend, cost_usd=cost_usd, wall_clock_s=MAX_ITEM_WALL_CLOCK_S
+    )
+
+
+# --- the run ceiling (SPEC.md §5) --------------------------------------------
+#
+# A different mechanism from the item cap above, and conflating the two is what
+# §5 opens by warning against: the item cap aborts that item, the run ceiling
+# "alerts loudly in `progress` and the event stream; **the run continues**".
+# Nothing below can stop anything — the arithmetic is here, the one write
+# (`ceiling.alert`) is `lifecycle.check_run_ceiling`, per this module's
+# pure-reader rule.
+
+# SCHEMA.md §1's CHECK on `run.ceiling_unit` — the vocabulary, not a default.
+CEILING_UNITS = ("usd", "hours", "iterations")
+
+# A quotient a hair under a whole number is float division, not an operator who
+# set the ceiling a cent high: 3 × 0.1 is 0.30000000000000004 and 0.3 / 0.1 is
+# 2.9999999999999996, which would silently defer the third alert forever.
+_MULTIPLE_EPSILON = 1e-9
+
+
+class CeilingUnitMismatch(BoundsError):
+    """The operator's ceiling unit is not what this backend charges in."""
+
+
+def ceiling_units_for(backend: str | None) -> tuple[str, ...]:
+    """The units that mean anything on this backend — SPEC.md §5's table.
+
+    API/metered charges in dollars; a CLI on a subscription charges in neither,
+    so §5 substitutes wall-clock hours and iterations. Read off ``is_metered``
+    so there is one authority on the currency question and not two.
+    """
+    return ("usd",) if is_metered(backend) else ("hours", "iterations")
+
+
+def check_ceiling_unit(unit: str, backend: str | None) -> None:
+    """Raise unless ``unit`` is what ``backend`` actually charges in.
+
+    Called at run creation, before anything is written. §5's reason for the
+    refusal is its own: "a dollar ceiling that can never trip is a control that
+    silently does not exist". Coercing the unit to the backend's would hand the
+    operator a ceiling they did not ask for and did not see, so the harness
+    says which unit it got and which one this backend charges in, and stops.
+    """
+    if unit not in CEILING_UNITS:
+        raise CeilingUnitMismatch(
+            f"unknown ceiling unit {unit!r}; SCHEMA.md §1 admits"
+            f" {', '.join(CEILING_UNITS)}"
+        )
+    allowed = ceiling_units_for(backend)
+    if unit not in allowed:
+        raise CeilingUnitMismatch(
+            f"ceiling unit {unit!r} does not match backend {backend!r}, which"
+            f" charges in {' or '.join(repr(u) for u in allowed)} (SPEC.md §5):"
+            " a ceiling in the wrong unit measures nothing"
+        )
+
+
+@dataclass(frozen=True)
+class RunCeiling:
+    """SPEC.md §5's run ceiling: a unit, a value, and no power to stop a run.
+
+    Both fields come from the operator (this run's recorded assumption: no
+    default, supplied together or not at all), so a ``RunCeiling`` only exists
+    where somebody chose one. A run without one is ``None``, not a ceiling of
+    infinity, because the two want different code at the call site: nothing to
+    check versus something that can never trip.
+    """
+
+    unit: str
+    value: float
+
+    def multiple_reached(self, observed: float | None) -> int:
+        """How many whole multiples of the ceiling ``observed`` has reached.
+
+        ``0`` means below the first multiple, and ``None`` observed — a usd
+        ceiling on a run whose attempts all recorded NULL cost — is also 0
+        rather than an alert at zero: SCHEMA.md §1 makes ``cost_usd`` nullable
+        and ``progress`` renders NULL as ``UNMETERED``, so a NULL is "not
+        counted", never "spent nothing".
+        """
+        if observed is None or self.value <= 0:
+            return 0
+        return int(math.floor(observed / self.value + _MULTIPLE_EPSILON))
+
+
+def run_ceiling(conn: sqlite3.Connection, run_id: str) -> RunCeiling | None:
+    """The run's ceiling as the operator set it, or ``None`` if they set none."""
+    row = conn.execute(
+        "SELECT ceiling_unit, ceiling_value FROM run WHERE id = ?", (run_id,)
+    ).fetchone()
+    if row is None or row[0] is None or row[1] is None:
+        return None
+    return RunCeiling(unit=row[0], value=float(row[1]))
+
+
+def run_spend_usd(conn: sqlite3.Connection, run_id: str) -> float | None:
+    """The run's metered spend, or ``None`` when nothing metered was recorded.
+
+    ``None`` and ``0.0`` are different answers and the difference is the whole
+    point: SUM over an all-NULL column is NULL, and a subscription run's
+    attempts are exactly that. Returning zero there would make a $50 ceiling
+    read as "spent nothing" on a run that has spent all day.
+    """
+    (total,) = conn.execute(
+        "SELECT SUM(a.cost_usd) FROM attempt a JOIN item i ON i.id = a.item_id"
+        " WHERE i.run_id = ? AND a.cost_usd IS NOT NULL",
+        (run_id,),
+    ).fetchone()
+    return None if total is None else float(total)
+
+
+def run_elapsed_hours(
+    conn: sqlite3.Connection, run_id: str, *, now: int
+) -> float | None:
+    """Wall-clock hours since the run row was written, or ``None`` if unknown.
+
+    ``now`` is the caller's live clock, never a run-long frozen timestamp:
+    ``lifecycle.run_loop`` documents why (two runs recorded
+    ``started_at == ended_at`` across 26 real minutes), and §5 makes wall-clock
+    the ceiling's unit on a subscription backend, so a frozen clock here is the
+    one control over an unbounded run measuring nothing.
+    """
+    row = conn.execute(
+        "SELECT started_at FROM run WHERE id = ?", (run_id,)
+    ).fetchone()
+    if row is None or row[0] is None:
+        return None
+    return max(0.0, (now - row[0]) / 3600.0)
+
+
+def ceiling_observed(
+    conn: sqlite3.Connection, run_id: str, unit: str, *, now: int
+) -> float | None:
+    """What the run has spent so far, counted in the ceiling's own unit."""
+    if unit == "usd":
+        return run_spend_usd(conn, run_id)
+    if unit == "hours":
+        return run_elapsed_hours(conn, run_id, now=now)
+    if unit == "iterations":
+        return float(iterations_used(conn, run_id))
+    raise CeilingUnitMismatch(
+        f"unknown ceiling unit {unit!r}; SCHEMA.md §1 admits"
+        f" {', '.join(CEILING_UNITS)}"
     )
