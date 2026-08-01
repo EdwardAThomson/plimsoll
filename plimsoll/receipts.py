@@ -110,6 +110,27 @@ def receipt_id(verify_cmd_id: str, attempt_id: str) -> str:
     return f"r_{digest[:12]}"
 
 
+OUTPUT_TAIL_CHARS = 8000
+
+
+def output_tail(output: str) -> tuple[str, bool]:
+    """The last of a verify's output, and whether anything was dropped.
+
+    The end is where a failure says what went wrong: pytest puts the summary
+    there, a shell puts the error there, a build puts the first fatal there
+    only if it stopped. Keeping the tail rather than the head is the bet that
+    the last 8000 characters answer "why did this fail" more often than the
+    first 8000 do.
+
+    `truncated` is returned rather than inferred, because a tail that reads
+    like a whole output is the same class of lie as a fabricated denominator:
+    the reader cannot tell a short output from a clipped one.
+    """
+    if len(output) <= OUTPUT_TAIL_CHARS:
+        return output, False
+    return output[-OUTPUT_TAIL_CHARS:], True
+
+
 def write_receipt(
     conn: sqlite3.Connection,
     path: str | Path,
@@ -126,6 +147,7 @@ def write_receipt(
     assertion_count: int | None,
     negative_control_exit: int | None,
     ran_at: int,
+    output: str = "",
 ) -> str:
     """Insert one receipt row; return its id.
 
@@ -135,11 +157,13 @@ def write_receipt(
     row, so it cannot be judged here.
     """
     rid = receipt_id(verify_cmd_id, attempt_id)
+    tail, truncated = output_tail(output)
     with conn:
         conn.execute(
             "INSERT INTO receipt (id, item_id, verify_cmd_id, attempt_id, command,"
             " exit_code, duration_ms, output_sha256, tree_sha, assertion_count,"
-            " negative_control_exit, ran_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " negative_control_exit, ran_at, output_tail, output_truncated)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 rid,
                 item_id,
@@ -153,6 +177,8 @@ def write_receipt(
                 assertion_count,
                 negative_control_exit,
                 ran_at,
+                tail,
+                int(truncated),
             ),
         )
     if exit_code == 0 and negative_control_exit != 0:

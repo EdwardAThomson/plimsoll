@@ -901,6 +901,9 @@ def run_verify(
             assertion_count=assertion_count,
             negative_control_exit=control_exit,
             ran_at=now,
+            # The output itself, not only its fingerprint. `output_sha256`
+            # still covers the whole stream; this is the part a human reads.
+            output=output,
         )
         append_event(
             conn,

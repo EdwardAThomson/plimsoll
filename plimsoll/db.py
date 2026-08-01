@@ -28,7 +28,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 STATE_DIR = ".plimsoll"
 # Run roots created before the tool was named carry `.harness/`. They are read
@@ -153,7 +153,7 @@ CREATE TABLE receipt (                   -- the tick is earned here, nowhere els
   tree_sha             TEXT NOT NULL,    -- worktree SHA at execution
   assertion_count      INTEGER,
   negative_control_exit INTEGER,         -- non-zero = the control proved it can fail
-  ran_at               INTEGER NOT NULL
+  ran_at               INTEGER NOT NULL   -- v15 adds output_tail, output_truncated
 );
 
 CREATE TABLE finding (                   -- open runs. FINDINGS.md is a rendering
@@ -544,6 +544,29 @@ _DDL_V14 = """
 ALTER TABLE item ADD COLUMN parallel INTEGER NOT NULL DEFAULT 0;
 """
 
+# Schema v15: a failed verify says why.
+#
+# `receipt` recorded `output_sha256` and never the output. That is enough to
+# prove two runs of a command produced identical text, and useless for the one
+# question an operator actually asks, which is what the failure said. Item
+# i_d425db3b8fee of run r_b2c588921361 failed its verify four times on
+# 2026-08-01 across three versions of the command; two hours of diagnosis
+# produced two confident wrong answers and no error message, because there was
+# no error message to read. For a project whose argument is that evidence must
+# be recorded rather than asserted, recording a fingerprint of the evidence and
+# discarding the evidence is the wrong half.
+#
+# A bounded tail rather than the whole stream: a full pytest run is megabytes,
+# and the informative part of a failure is the end. `output_sha256` stays and
+# still covers the *complete* output, so the hash remains the integrity claim
+# and the tail is only for reading. `output_truncated` says which one you have,
+# because a tail that silently looks like a whole output is the same class of
+# lie as a fabricated denominator.
+_DDL_V15 = """
+ALTER TABLE receipt ADD COLUMN output_tail TEXT;
+ALTER TABLE receipt ADD COLUMN output_truncated INTEGER NOT NULL DEFAULT 0;
+"""
+
 _MIGRATIONS: dict[int, str] = {
     1: _DDL_V1,
     2: _DDL_V2,
@@ -559,6 +582,7 @@ _MIGRATIONS: dict[int, str] = {
     12: _DDL_V12,
     13: _DDL_V13,
     14: _DDL_V14,
+    15: _DDL_V15,
 }
 
 TABLES = (

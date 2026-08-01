@@ -4,6 +4,7 @@ import json
 import multiprocessing
 import os
 import sqlite3
+import time
 
 import pytest
 
@@ -110,6 +111,7 @@ def _worker(root, run_id, n_events):
     conn = open_db(root)
     path = events_path(root)
     for _ in range(n_events):
+        attempt = 0
         while True:
             try:
                 append_event(
@@ -117,7 +119,21 @@ def _worker(root, run_id, n_events):
                 )
                 break
             except sqlite3.OperationalError:
-                continue  # database is locked past busy_timeout: retry, not sleep
+                # Database locked past busy_timeout. This used to spin with no
+                # backoff ("retry, not sleep"), which is self-defeating: four
+                # processes at full CPU contending for one write lock make the
+                # contention they are waiting on worse. Idle it finished in
+                # under a second; on a box also running a delegate session it
+                # exceeded the 120s join below, twice in a row, and blocked
+                # run r_b2c588921361 at the retry limit on 2026-08-01.
+                #
+                # The backoff is capped low on purpose. The invariant under
+                # test is that concurrent writers produce a gap-free seq, and
+                # that needs real contention — 4 workers x 25 events still
+                # collide constantly. What it no longer does is burn a core
+                # while colliding.
+                attempt += 1
+                time.sleep(min(0.001 * attempt, 0.05))
     conn.close()
 
 
@@ -135,6 +151,14 @@ def test_seq_gap_free_under_concurrent_writers(tmp_path):
         p.start()
     for p in procs:
         p.join(timeout=120)
+        # Distinguish "still running" from "exited non-zero". A bare
+        # `assert p.exitcode == 0` reports `None != 0` on a timeout, which
+        # reads like a crash and sent the first diagnosis of this failure
+        # looking for a bug in append_event.
+        assert not p.is_alive(), (
+            f"worker {p.pid} still running after 120s: the writers are"
+            " contending, not crashed"
+        )
         assert p.exitcode == 0
 
     total = workers * per_worker

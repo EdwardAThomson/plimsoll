@@ -265,4 +265,8 @@ class TestTheLedger:
         )
         body = blocked.render_blocked_body(conn, RUN_ID)
         headings = [ln for ln in body.split("\n") if ln.startswith("## ")]
-        assert headings == ["## Parked", "## Waiting on a parked item"]
+        assert headings == [
+            "## Parked",
+            "## What the verify said",
+            "## Waiting on a parked item",
+        ]
