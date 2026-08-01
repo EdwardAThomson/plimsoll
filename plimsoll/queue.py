@@ -35,6 +35,7 @@ import re
 import sqlite3
 from pathlib import Path
 
+from plimsoll.db import LIVE_VERIFY_SQL
 from plimsoll.events import append_event
 
 # SPEC.md §3 bounds table: "attempts per item | 2, then BLOCKED.md". The run
@@ -666,7 +667,8 @@ def _verify_looks_suspect(
     commands = [
         row[0]
         for row in conn.execute(
-            "SELECT command FROM verify_cmd WHERE item_id = ?", (item_id,)
+            f"SELECT command FROM verify_cmd WHERE item_id = ? AND {LIVE_VERIFY_SQL}",
+            (item_id, item_id),
         )
     ]
     # A literal comparison against a multi-digit number is the tell: len()

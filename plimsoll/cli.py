@@ -36,7 +36,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from plimsoll import detached, lifecycle, loop, safety
+from plimsoll import amend, detached, lifecycle, loop, safety
 from plimsoll import environment as env_probe
 from plimsoll.db import open_db
 from plimsoll.events import events_path
@@ -465,6 +465,63 @@ def cmd_finding(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_amend(args: argparse.Namespace) -> int:
+    """Replace a verify the run has proved wrong, and unpark what it blocked.
+
+    The counterpart to `plimsoll finding`, and reachable for the same reason:
+    the delegate executor owns its own tool loop and gets no tool definitions
+    from us, so a subcommand is the only channel both executors share. A
+    correction path that exists in the library and nowhere else is this
+    codebase's signature failure, and it has already cost two runs.
+
+    Validation belongs to `amend.amend_verify`, which owns the evidential
+    gate; its refusals are re-raised verbatim so the agent reads the sentence
+    the library raises rather than a second, drifting copy. What this owns is
+    which run, and that the run is still open: amending a finished run's
+    checklist edits history.
+    """
+    root = Path(args.directory).expanduser().resolve()
+    _require_state(root)
+    conn = open_db(root)
+    try:
+        run = _latest_open_run(conn)
+        if run["ended_at"] is not None:
+            raise CliError(
+                f"run {run['id']} already ended ({run['end_reason']}); a finished"
+                " run's checklist is history, not a place to write"
+            )
+        try:
+            new_id = amend.amend_verify(
+                conn,
+                events_path(root),
+                run["id"],
+                verify_cmd_id=args.verify,
+                command=args.command,
+                justified_by=args.justified_by,
+                negative_control=args.negative_control,
+                now=int(time.time()),
+            )
+        except amend.AmendError as exc:
+            raise CliError(str(exc)) from exc
+        item_id = conn.execute(
+            "SELECT item_id FROM verify_cmd WHERE id = ?", (new_id,)
+        ).fetchone()[0]
+        moved = amend.unpark(
+            conn, events_path(root), run["id"], item_id, now=int(time.time())
+        )
+        run_id = run["id"]
+    finally:
+        conn.close()
+
+    print(f"amended {args.verify} -> {new_id} on {item_id} (run {run_id})")
+    print(f"justified by {args.justified_by}; the superseded verify is kept")
+    if moved:
+        print(f"{item_id} returned to ready; resume with: plimsoll resume {root}")
+    else:
+        print(f"{item_id} was not parked; nothing to unblock")
+    return 0
+
+
 def cmd_progress(args: argparse.Namespace) -> int:
     """The operator's window on a detached run (SPEC.md §7).
 
@@ -581,6 +638,38 @@ def build_parser() -> argparse.ArgumentParser:
         " without this, a correction reads as a second, contradictory result",
     )
     find.set_defaults(func=cmd_finding)
+
+    amd = sub.add_parser(
+        "amend-verify",
+        help="replace a verify this run has proved wrong",
+        description="The one door in the frozen checklist (SPEC.md §1). A"
+        " verify is replaced, never edited: the old one and every receipt"
+        " earned against it are kept, and the new row records the finding that"
+        " justified it. That finding must be established, must belong to this"
+        " run, and must name the verify id, because the freeze is what makes"
+        " a completion count mean anything and evidence is the only thing"
+        " worth opening it for.",
+    )
+    amd.add_argument("directory", help="the run's root")
+    amd.add_argument(
+        "--verify", required=True, help="the v_... id of the verify to replace"
+    )
+    amd.add_argument(
+        "--command", required=True, help="the corrected verify command"
+    )
+    amd.add_argument(
+        "--justified-by",
+        required=True,
+        help="the f_... id of an established finding of this run that names"
+        " --verify and shows its premise false",
+    )
+    amd.add_argument(
+        "--negative-control",
+        default=None,
+        help="optional: a command that must exit non-zero, proving the new"
+        " verify can fail (SPEC.md §3)",
+    )
+    amd.set_defaults(func=cmd_amend)
 
     prog = sub.add_parser("progress", help="what a run has done")
     prog.add_argument("directory")

@@ -64,6 +64,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from plimsoll import audit, bounds, queue, receipts, safety, scope, toolchain
+from plimsoll.db import LIVE_VERIFY_SQL
 from plimsoll.events import append_event
 from plimsoll.turn import (
     AuthFailure,
@@ -233,6 +234,45 @@ class StepPayload:
             "summarising it. It is stored verbatim and rendered inside a code "
             "block, so it cannot disturb the structure of FINDINGS.md. The "
             "claim must be a single line.\n\n"
+            f"{self._amend_block()}"
+        )
+
+    def _amend_block(self) -> str:
+        """The one thing an agent may change about its own instructions.
+
+        Written into the prompt because a correction path nothing knows about
+        is the same as no correction path. A previous run wrote a verify whose
+        premise was false, *recorded a finding proving it false*, and then
+        failed against it twice and took the whole run down, because knowing a
+        rule is wrong and being allowed to change it are different things.
+
+        Deliberately framed as the narrow, expensive exception it is. The
+        temptation this must not create is an agent that treats a hard verify
+        as a wrong one.
+        """
+        if not self.pinned.verify_commands:
+            return ""
+        root = self.pinned.run_root or "<run root>"
+        return (
+            "## If a verify is wrong (rare, and evidence-gated)\n"
+            "Your verify commands are frozen and they decide whether this item "
+            "is done. Normally a failing verify means the work is not finished "
+            "and you should fix the work.\n"
+            "Occasionally a verify is itself wrong: it asserts a hand-computed "
+            "constant, or assumes a shape the world does not have, so no "
+            "correct work can ever satisfy it. That is not a reason to give "
+            "up, and it is not a reason to weaken the check. Establish it, "
+            "then correct it:\n"
+            f"  1. plimsoll finding {root} --established --claim '<why this "
+            "verify cannot be satisfied>' --evidence '<the output that shows "
+            "it>' --obtained-by '<how you ran it>' — the claim or evidence "
+            "MUST contain the verify's v_... id.\n"
+            f"  2. plimsoll amend-verify {root} --verify <v_...> --command "
+            "'<the corrected check>' --justified-by <the f_... id from step 1>\n"
+            "The replacement must test the same thing the original meant to "
+            "test. A weaker check that passes is worse than a blocked item, "
+            "because it reports success. The superseded verify is kept, and "
+            "the finding you cited travels with it permanently.\n\n"
         )
 
 
@@ -753,8 +793,9 @@ def run_verify(
     """
     rows = conn.execute(
         "SELECT id, command, timeout_s, negative_control, assertion_regex"
-        " FROM verify_cmd WHERE item_id = ? ORDER BY rowid",
-        (item_id,),
+        " FROM verify_cmd WHERE item_id = ?"
+        f" AND {LIVE_VERIFY_SQL} ORDER BY rowid",
+        (item_id, item_id),
     ).fetchall()
     command, exit_code = "", 0
     for vid, command, timeout_s, control, assertion_regex in rows:
@@ -882,8 +923,9 @@ def _pinned(
     commands = tuple(
         command
         for (command,) in conn.execute(
-            "SELECT command FROM verify_cmd WHERE item_id = ? ORDER BY rowid",
-            (item_id,),
+            "SELECT command FROM verify_cmd WHERE item_id = ?"
+            f" AND {LIVE_VERIFY_SQL} ORDER BY rowid",
+            (item_id, item_id),
         )
     )
     blocked = tuple(
@@ -1033,8 +1075,9 @@ def run_item(
     verify_commands = [
         c
         for (c,) in conn.execute(
-            "SELECT command FROM verify_cmd WHERE item_id = ? ORDER BY rowid",
-            (item_id,),
+            "SELECT command FROM verify_cmd WHERE item_id = ?"
+            f" AND {LIVE_VERIFY_SQL} ORDER BY rowid",
+            (item_id, item_id),
         )
     ]
     absent = toolchain.missing_binaries(verify_commands, root)

@@ -46,6 +46,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from plimsoll.db import LIVE_VERIFY_SQL
 from plimsoll.interpret import (
     InterpretResult,
     RefusingHumanOverwrite,
@@ -694,8 +695,8 @@ def _existing_checklist(conn: sqlite3.Connection, run_id: str, mode: str) -> Che
             )
             for command, negative_control, assertion_regex in conn.execute(
                 "SELECT command, negative_control, assertion_regex FROM verify_cmd"
-                " WHERE item_id = ? ORDER BY rowid",
-                (iid,),
+                f" WHERE item_id = ? AND {LIVE_VERIFY_SQL} ORDER BY rowid",
+                (iid, iid),
             )
         )
         scope = tuple(

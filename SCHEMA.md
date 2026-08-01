@@ -118,9 +118,32 @@ CREATE TABLE verify_cmd (
   command          TEXT NOT NULL,
   timeout_s        INTEGER NOT NULL DEFAULT 600,
   negative_control TEXT,                 -- must exit non-zero; NULL = not yet built
-  assertion_regex  TEXT                  -- extracts a count from stdout, if the runner emits one
+  assertion_regex  TEXT,                 -- extracts a count from stdout, if the runner emits one
+  supersedes       TEXT REFERENCES verify_cmd(id),  -- this verify replaces that one
+  justified_by     TEXT REFERENCES finding(id)      -- the finding that earned it
 );
 ```
+
+`supersedes` and `justified_by` are the one door in the freeze. The checklist
+is frozen at PLAN so a completion count means something, but that also made a
+*wrong* verify permanent: a test asserting a hand-computed constant, or a shape
+the world does not have, blocks correct work forever and no part of the run can
+touch it. Two runs died that way, the second having already recorded a finding
+proving its own verify's premise false.
+
+So a verify is never edited or deleted. A replacement is **inserted**, naming
+the row it supersedes and the finding that justifies it, and the storage layer
+enforces that shape: schema v13 rebuilds the frozen-insert trigger to admit a
+row carrying both links and nothing else. At most one heir per verify, chains
+allowed. Every reader of `verify_cmd` excludes superseded rows, or the
+correction would be cosmetic and the item still gated by the test it replaced.
+
+The evidential half of the rule is not in the database, because SQL cannot say
+why a refusal happened: the justifying finding must be `established` (a
+ruled-out one records "I could not make this work", not "this cannot work"),
+must belong to the same run, and must name the superseded verify's id in its
+claim or evidence. Without that last rule any finding would unlock any verify,
+and every run has findings.
 
 Exit-code contract, from fractal's `acceptance.sh`: **0 pass, 2 preconditions
 unmet, anything else fail.** A 2 is neither a tick nor a failure — it routes to
@@ -374,6 +397,7 @@ from "I stopped receiving" is the failure P6 names.
 | `assumption.recorded` | ambiguity, choice, reversal_cost | a decision was made for you |
 | `stall.detected` | window, items_since_result, tried | §3's stall signal |
 | `run.exhausted` | items_done, items_total, blocked, waiting_on_blocked | the queue has nothing runnable and will not, unaided |
+| `verify.amended` | verify_cmd_id, supersedes, justified_by, command | a verify the run proved wrong was replaced |
 | `ceiling.alert` | unit, value, multiple | at each multiple, not once |
 | `transport.retry` | condition, action, model_before, model_after | rate limit, overflow, failover |
 | `pricing.unknown_model` | model, prompt_tokens, completion_tokens | metering backend, model absent from its price table; cost stays NULL |

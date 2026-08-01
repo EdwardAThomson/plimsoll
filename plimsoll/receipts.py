@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from plimsoll import safety
+from plimsoll.db import LIVE_VERIFY_SQL
 from plimsoll.events import append_event
 
 __all__ = [
@@ -177,8 +178,8 @@ def check_gate(
     """SCHEMA.md §1's gate over every ``verify_cmd`` the item owns."""
     commands = conn.execute(
         "SELECT id, command, negative_control FROM verify_cmd WHERE item_id = ?"
-        " ORDER BY rowid",
-        (item_id,),
+        f" AND {LIVE_VERIFY_SQL} ORDER BY rowid",
+        (item_id, item_id),
     ).fetchall()
     for vid, command, control in commands:
         rows = conn.execute(

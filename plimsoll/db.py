@@ -28,7 +28,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 STATE_DIR = ".plimsoll"
 # Run roots created before the tool was named carry `.harness/`. They are read
@@ -38,6 +38,15 @@ STATE_DIR = ".plimsoll"
 # name wins and the legacy dir is left alone rather than merged.
 LEGACY_STATE_DIR = ".harness"
 DB_FILENAME = "state.db"
+
+# A verify replaced by an amendment (schema v13) must stop gating its item, or
+# the correction is cosmetic and the item is still held by the test that was
+# proved wrong. Every reader of `verify_cmd` filters on this; it takes the
+# item id a second time as a bound parameter.
+LIVE_VERIFY_SQL = (
+    "id NOT IN (SELECT supersedes FROM verify_cmd"
+    " WHERE item_id = ? AND supersedes IS NOT NULL)"
+)
 
 
 def state_dir(root: str | Path) -> Path:
@@ -112,6 +121,7 @@ CREATE TABLE verify_cmd (
   timeout_s        INTEGER NOT NULL DEFAULT 600,
   negative_control TEXT,                 -- must exit non-zero; NULL = not yet built
   assertion_regex  TEXT                  -- extracts a count from stdout
+                                         -- v13 adds supersedes, justified_by
 );
 
 CREATE TABLE attempt (                   -- append-only
@@ -219,6 +229,9 @@ EVENT_TYPES: tuple[str, ...] = (
     # run row, the event stream or the operator. Run r_f6dca96683df died that
     # way on 2026-08-01 and read as merely quiet for nine and a half hours.
     "run.exhausted",
+    # v13. The one door in the freeze: a verify replaced because the run
+    # proved its premise false, carrying the finding that proved it.
+    "verify.amended",
 )
 
 _EVENT_TYPE_SQL = ", ".join(f"'{t}'" for t in EVENT_TYPES)
@@ -467,6 +480,59 @@ ALTER TABLE finding ADD COLUMN supersedes TEXT REFERENCES finding(id);
 # v5's rebuild for the CHECK to accept it. Same shape as v8 and v9.
 _DDL_V12 = _DDL_V8
 
+# Schema v13: a wrong verify gets a correction path, and the database enforces
+# the shape of it.
+#
+# The freeze exists so "22 of 24 complete" means something: an agent that can
+# reword its own tests can always finish. But the freeze covered the tests as
+# well as the tasks, so a verify that was simply *wrong* could not be fixed by
+# anything. Two runs died on that. A closed run in July asserted a hand-counted
+# constant of 33 against a true value of 29 and blocked with the code correct
+# and the test wrong. Run r_f6dca96683df on 2026-08-01 wrote a verify that
+# counted agent names from the wrong directory level, recorded a finding
+# proving the premise false, and then walked into it anyway, because knowing a
+# rule is wrong and being allowed to change it are different things.
+#
+# So: an amendment is an INSERT of a new row, never an UPDATE, which keeps the
+# append-only discipline and means the superseded verify and every receipt
+# already earned against it survive untouched. `supersedes` names the row it
+# replaces and `justified_by` names the finding that earned the right. The
+# insert trigger is rebuilt to admit exactly one exception to the freeze: a row
+# carrying BOTH links. Everything else about verify_cmd stays as immutable as
+# it was, and the database refuses an unjustified amendment even if the Python
+# above it is wrong or bypassed.
+#
+# The database cannot check that the finding is established, belongs to this
+# run, or actually names this verify. That half is `amend.amend_verify`. The
+# split is deliberate: the structural rule belongs where it cannot be argued
+# with, the evidential rule belongs where it can produce a legible refusal.
+_DDL_V13 = f"""
+ALTER TABLE verify_cmd ADD COLUMN supersedes TEXT REFERENCES verify_cmd(id);
+ALTER TABLE verify_cmd ADD COLUMN justified_by TEXT REFERENCES finding(id);
+
+DROP TRIGGER trg_verify_cmd_frozen_no_insert;
+CREATE TRIGGER trg_verify_cmd_frozen_no_insert
+BEFORE INSERT ON verify_cmd
+WHEN EXISTS (SELECT 1 FROM item WHERE id = NEW.item_id AND frozen = 1)
+ AND (NEW.supersedes IS NULL OR NEW.justified_by IS NULL)
+BEGIN
+  SELECT RAISE(ABORT, 'frozen: a new verify must supersede one and cite a finding');
+END;
+
+CREATE TABLE event_new (
+  run_id  TEXT NOT NULL REFERENCES run(id),
+  seq     INTEGER NOT NULL,
+  ts      TEXT NOT NULL,
+  type    TEXT NOT NULL CHECK (type IN ({_EVENT_TYPE_SQL})),
+  item_id TEXT,
+  data    TEXT NOT NULL DEFAULT '{{}}',
+  PRIMARY KEY (run_id, seq)
+);
+INSERT INTO event_new SELECT run_id, seq, ts, type, item_id, data FROM event;
+DROP TABLE event;
+ALTER TABLE event_new RENAME TO event;
+"""
+
 _MIGRATIONS: dict[int, str] = {
     1: _DDL_V1,
     2: _DDL_V2,
@@ -480,6 +546,7 @@ _MIGRATIONS: dict[int, str] = {
     10: _DDL_V10,
     11: _DDL_V11,
     12: _DDL_V12,
+    13: _DDL_V13,
 }
 
 TABLES = (
