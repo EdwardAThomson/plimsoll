@@ -202,7 +202,7 @@ def required_binaries(command: str) -> tuple[str, ...]:
     # until heredocs did. Continuations are rejoined first: `foo \` + newline
     # is one command, not two.
     heads: list[str] = []
-    for line in re.sub(r"\\\n", " ", command).split("\n"):
+    for line in _unquoted_lines(re.sub(r"\\\n", " ", command)):
         heads.extend(_heads_in_line(line))
     # One head that cannot be a command name condemns all of them. It is
     # evidence about the *parse*, not about that head: if this string yielded
@@ -215,6 +215,54 @@ def required_binaries(command: str) -> tuple[str, ...]:
     if any(not _PLAUSIBLE_NAME.match(head) for head in heads):
         return ()
     return tuple(dict.fromkeys(heads))
+
+
+def _unquoted_lines(command: str) -> list[str]:
+    """Split on the newlines a shell would see, and not on the others.
+
+    A newline inside `'...'` or `"..."` is data, not a separator. Splitting on
+    it tears the quoted argument in half and hands each half to `shlex` with no
+    quote context, so the remains of somebody's program get read as shell.
+
+    This blocked item #7 of run `r_6323a6e98c87` on 2026-08-01. The verify was
+    an ordinary `python -c '...'` whose program spanned five lines, and the
+    parse claimed the item required binaries named `p`, `not` and `p+:+n` —
+    fragments of `for p,n in cites:` and `bad.append(p+":"+n)`. The item was
+    built correctly and parked anyway.
+
+    Fourth instance of this function inventing requirements from a string that
+    was never shell, and the second layer below did not catch it: `+` and `:`
+    are legal in a command name (`g++`), so `p+:+n` reads as plausible. That
+    layer was always a blast-radius limiter rather than a fix, and this is the
+    fix for this case.
+    """
+    lines: list[str] = []
+    current: list[str] = []
+    quote: str | None = None
+    escaped = False
+    for ch in command:
+        if escaped:
+            current.append(ch)
+            escaped = False
+            continue
+        # A backslash escapes inside double quotes and outside quotes; inside
+        # single quotes it is an ordinary character, which is why `'\n'` in a
+        # python program must not be read as an escape here.
+        if ch == "\\" and quote != "'":
+            current.append(ch)
+            escaped = True
+            continue
+        if quote is None and ch in "'\"":
+            quote = ch
+        elif ch == quote:
+            quote = None
+        if ch == "\n" and quote is None:
+            lines.append("".join(current))
+            current = []
+            continue
+        current.append(ch)
+    lines.append("".join(current))
+    return lines
 
 
 def _heads_in_line(command: str) -> tuple[str, ...]:
