@@ -171,3 +171,25 @@ Verify quality, stated plainly rather than left implicit: `v_05c777b354d2` on it
 
 No production code was touched. The suite was 684 passed at EXECUTE with nothing changed between then and the commit, so `parts/baseline/tests-collected.txt` is untouched.
 
+## 2026-08-01 — i_d425db3b8fee — D10: read attempt.transport_retries back and surface it in the progress rendering, labelled as transport retries and never as item failures (SPEC.md §4); add a test named so it matches -k 'transport_retr and (progress or render)' plus a negative-control test asserting no retry line is rendered when no retries were recorded; fill the D10 Decision cell in DIVERGENCES.md in prose; commit with 'D10:' in the message, naming any existing test changed because it encoded the old behaviour.
+
+Nothing to commit. Working tree clean at `f1a74d2`, no staged changes, and the item's work is already in history.
+
+---
+
+**COMMIT note for the next item**
+
+No commit created for `i_d425db3b8fee` (D10) — deliberately, not as a failure. The staged diff was empty because EXECUTE correctly made no changes: the implementation had already landed. An empty commit would have misreported this step as having changed something, and `v_31d5aabf5623` is satisfied without one.
+
+**State**
+
+- HEAD `f1a74d2`, tree clean, nothing staged or stashed.
+- D10's work is `e02b4c0` (progress.py read side + 4 tests + ledger row) and `f27db3c` (Status cell cites the fixing commit). Both match `--grep='D10:'` in the `0faf5df..HEAD` range.
+- All four verifies passed at exit 0. EXECUTE additionally proved the test selection is not vacuous with two complementary mutations: neutering both render call sites fails the two positive tests, and forcing the summary to print at zero fails the two negative controls.
+
+**Carry forward**
+
+The suite floor is now 707 collected, not the 684 in `parts/baseline/tests-collected.txt`. D10 added 4; the rest came from `d53cbd4` and the operator cherry-picks `5b9e75a`, `61d89a6`, `f1a74d2`. Future items should expect ≥707 and not read a rise above 684 as drift.
+
+Remaining per the DIVERGENCES.md ledger: D1, D2, D3, D5, D7, D8, D9, D11 open, and D6 **partly fixed** `d53cbd4` — D6 needs the exit-2 path and per-item attempt exhaustion added to what already exists, so its item should read the current `blocked.write_blocked` before planning rather than assume a greenfield writer.
+
