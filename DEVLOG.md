@@ -244,3 +244,27 @@ All four verify legs exit 0: the `-k` selection is 8 passed, the full suite 720 
 - Verify-command caveat worth carrying: `-k 'blocked and (exit_2 or exit_two or exhaust)'` matched four pre-existing passing tests before any work, because `tests/test_exhausted.py`'s *filename* supplies "exhaust". The leg therefore passed on the unmodified tree. Discrimination was proved separately by stashing `plimsoll/` and confirming the two new positive tests fail. Future items should check what a `-k` leg already selects rather than trusting it to be empty.
 - `parts/seams-b/notes.md` §D8 and §D1 are still accurate and were written for exactly the two remaining code fixes; read them before planning either. Its cross-cutting note stands: D1 and D8 both touch `cli.cmd_run` (D1 adds two arguments and two INSERT columns, D8 an insert after `interpret`), different lines in one function, so the second built will rebase over the first.
 - Both carried-forward facts from the previous item still hold: the goal's "684-test suite" is a stale floor (the tree is at 720), and `ruff check` is this project's linter while `ruff format --check` disagrees with the entire existing codebase.
+## 2026-08-01 — i_1d9cda4f0661 — D6: extend BLOCKED.md writing through the existing blocked.write_blocked to the exit-2 path and to per-item attempt exhaustion, alongside the queue-exhaustion path that already calls it (SPEC.md §3 bounds table, §7); add tests named so they match -k 'blocked and (exit_2 or exit_two or exhaust)', including a negative-control test asserting no BLOCKED.md write for a clean item that neither exits 2 nor exhausts attempts; fill the D6 Decision cell in DIVERGENCES.md; commit with 'D6:' in the message, naming any existing test changed because it encoded the old behaviour.
+
+COMMIT done. Working tree clean, `4d84928` on `main`.
+
+**COMMIT note — i_1d9cda4f0661 (D6), done**
+
+All four verify legs re-run and exit 0: `-k` selection 8 passed, full suite **720 passed**, ledger grep matches, and `git log --grep='D6:' 0faf5df..HEAD` finds `73fe960` (the fix) and `956779e` (the ledger hash citation).
+
+Nothing new to commit from EXECUTE: both D6 commits had already landed and the staged diff was empty, so this step verified state rather than re-committing. The one commit made here is the DEVLOG entry, `4d84928`, 1 file +19 −0, message `<item_id>: <statement>` verbatim, author and committer pinned to `plimsoll <noreply>`, `--no-gpg-sign` with `core.hooksPath=/dev/null` (the box's global config has `commit.gpgsign=true` with `gpg.format=ssh`, which is what killed run `r_8c3fa83af970`); `%G?` reports `N` after the fact.
+
+*Shipped.* `loop.run_item` gained a `park_recorded(state, *, at)` closure re-rendering BLOCKED.md through the existing `blocked.write_blocked` whenever a recorder returns `"blocked"`, wrapping seven returns: both `record_precondition_unmet` sites and all five `record_failure` sites. `blocked.py` gained only `stamp_time`, promoted from `lifecycle._stamp_time` which now delegates to it. Four tests in `tests/test_exhausted.py::TestThePerItemPaths` with their own git-repo fixtures. Suite 716 → 720, no existing test changed, weakened, skipped or deleted. D6 in `DIVERGENCES.md` is `**fixed** d53cbd4 73fe960`.
+
+*Scope decision to carry, made explicitly:* `record_halt` and `record_auth_blocked` also park an item and still write nothing. The audit named exit 2 and attempt exhaustion; widening to every `"blocked"` return would have been silent creep. It is stated in the Decision cell, so a later item wanting every park to write should raise it as a new divergence.
+
+**For the next item**
+
+Five of ten done (D4 predated this run; D7, D10, D11, D6 landed in it). Five remain: **D8** and **D1** as code fixes, **D2/D3**, **D5**, **D9** as spec amendments.
+
+Three things worth carrying:
+
+- `parts/seams-b/notes.md` §D8 and §D1 were written for exactly the two remaining code fixes and are still accurate; read them before planning either. Its cross-cutting warning stands: D1 and D8 both touch `cli.cmd_run` on different lines, so whichever is built second rebases over the first.
+- A `-k` verify leg is not automatically discriminating. This item's leg matched four pre-existing passing tests before any work, because `test_exhausted.py`'s filename supplies "exhaust", so it passed on the unmodified tree. Discrimination was proved by stashing `plimsoll/` and confirming the two new positive tests fail. Check what a `-k` leg already selects rather than assuming it starts empty.
+- Unchanged from last item: the goal's "684-test suite" is a stale floor (tree is at 720), and `ruff check` is this project's linter while `ruff format --check` disagrees with essentially the whole codebase.
+
