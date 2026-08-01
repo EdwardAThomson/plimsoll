@@ -30,6 +30,7 @@ import json
 import sqlite3
 import subprocess
 import sys
+import textwrap
 import time
 from datetime import UTC, datetime
 
@@ -291,6 +292,24 @@ STATEMENT_PREVIEW_CHARS = 110
 CLAIM_PREVIEW_CHARS = 160
 
 
+WRAP_COLS = 88
+
+
+def _wrap(text: str, indent: str, subsequent: str | None = None) -> list[str]:
+    """Wrap prose to a readable column, hanging continuation lines by default.
+
+    A 1,400-character single line is not a paragraph, it is a horizontal
+    scroll. And a continuation line at the same indent as its bullet reads as
+    a second bullet, so list items hang.
+    """
+    return textwrap.wrap(
+        " ".join(text.split()),
+        width=WRAP_COLS,
+        initial_indent=indent,
+        subsequent_indent=subsequent if subsequent is not None else indent,
+    ) or [indent.rstrip()]
+
+
 def _clip(text: str, limit: int, full: bool) -> str:
     """One line of it, or all of it under --full."""
     text = " ".join(text.split())
@@ -304,20 +323,24 @@ def _clip(text: str, limit: int, full: bool) -> str:
 RECENT_FINDINGS = 5
 
 
-def _tail(rows: list, full: bool, lines: list[str]) -> list:
-    """The last few rows, or all of them under --full.
+def _tail(rows: list, full: bool) -> tuple[list, str | None]:
+    """The last few rows and a note about what was dropped, or all of them.
 
-    Announces what it dropped. A silent cap reads as "that is everything",
-    which is the same class of lie as a fabricated denominator: the operator
-    cannot tell a short list from a truncated one.
+    The note is returned rather than printed, so the caller can place it after
+    the entries it summarises. It is never omitted: a silent cap reads as
+    "that is everything", which is the same class of lie as a fabricated
+    denominator, since the operator cannot tell a short list from a truncated
+    one.
     """
     if full or len(rows) <= RECENT_FINDINGS:
-        return rows
-    lines.append(f"  … {len(rows) - RECENT_FINDINGS} earlier (--full, or FINDINGS.md)")
-    return rows[-RECENT_FINDINGS:]
+        return rows, None
+    dropped = len(rows) - RECENT_FINDINGS
+    return rows[-RECENT_FINDINGS:], (
+        f"    … and {dropped} earlier (--full, or read FINDINGS.md)"
+    )
 
 
-def _goal_line(goal: str, full: bool) -> str:
+def _goal_line(goal: str, full: bool) -> tuple[str, str | None]:
     """The goal verbatim, or its first sentence-ish worth.
 
     An INTERPRET-written goal runs to a solid paragraph — the comparison run's
@@ -325,24 +348,41 @@ def _goal_line(goal: str, full: bool) -> str:
     full on every check it drives the two things that actually change, the
     finding count and the frontier, off the top of the terminal.
     """
-    goal = goal.strip()
+    goal = " ".join(goal.split())
     if full or len(goal) <= GOAL_PREVIEW_CHARS:
-        return f"goal: {goal}"
+        return goal, None
     cut = goal[:GOAL_PREVIEW_CHARS].rsplit(" ", 1)[0]
-    return f"goal: {cut}… (--full for all {len(goal)} chars)"
+    # The marker is its own line, not a tail on the prose: inline, the wrap
+    # could break "--full" from "for all", and a truncation notice that only
+    # survives at some terminal widths is not a notice.
+    return cut + "…", f"  (clipped; --full shows all {len(goal)} characters)"
 
 
 def _header(
     run: sqlite3.Row, root: str | None, now: float, full: bool = True
 ) -> list[str]:
-    lines = [f"run {run['id']} ({run['mode']})", _goal_line(run["goal"], full)]
-    lines.append(f"started: {_fmt_ts(run['started_at'])}")
+    """Run identity, then the goal under its own heading.
+
+    Headings are upper case and the body is indented under them, because the
+    old rendering was a wall of `label: value` at one indent level with the
+    1,400-character goal in the middle of it, and nothing on screen told the
+    eye where to land.
+    """
+    lines = [f"RUN {run['id']}  ({run['mode']} run)"]
+    age = _fmt_duration(now - run["started_at"])
+    lines.append(f"  started {_fmt_ts(run['started_at'])}, {age} ago")
     if run["ended_at"] is not None:
-        lines.append(f"ended: {_fmt_ts(run['ended_at'])} ({run['end_reason']})")
+        lines.append(f"  ended {_fmt_ts(run['ended_at'])} ({run['end_reason']})")
     if root is not None:
         # Omitted rather than guessed when there is no root to probe, the same
         # way the last-commit line is omitted without a repo.
-        lines.append(f"loop: {loop_liveness(run, root, now)[1]}")
+        lines.append(f"  loop: {loop_liveness(run, root, now)[1]}")
+    lines.append("")
+    lines.append("GOAL")
+    goal, clipped = _goal_line(run["goal"], full)
+    lines += _wrap(goal, "  ")
+    if clipped:
+        lines.append(clipped)
     return lines
 
 
@@ -381,6 +421,50 @@ def _last_verification_line(conn: sqlite3.Connection, run_id: str) -> str:
         f"last verification: exit {r['exit_code']} — `{r['command']}`"
         f" at {_fmt_ts(r['ran_at'])}"
     )
+
+
+def last_established(conn: sqlite3.Connection, run_id: str) -> float | None:
+    """When this run last established something, or None."""
+    row = conn.execute(
+        "SELECT MAX(recorded_at) FROM finding"
+        " WHERE run_id = ? AND status = 'established'",
+        (run_id,),
+    ).fetchone()
+    return row[0] if row else None
+
+
+def _item_tally(conn: sqlite3.Connection, run_id: str, mode: str) -> str:
+    """``5 of 10 checklist items done`` — for open runs too.
+
+    Withholding this from open runs was an over-reading of SPEC.md §7. What
+    §7 forbids is a fabricated *denominator for the goal*: an open run cannot
+    say how close it is to finding out, because the thing being measured
+    invents the measure. The checklist is a different object. It was frozen at
+    PLAN, it has a count, and "5 of 10 items done" is an observation about it,
+    not an estimate of the goal.
+
+    The distinction is kept visible rather than smoothed over: an open run's
+    frontier can grow, so the total is the checklist as it stands now, and
+    `distance to goal: unknown` still sits below with its reason attached.
+    """
+    rows = _rows(
+        conn,
+        "SELECT state FROM item WHERE run_id = ?",
+        (run_id,),
+    )
+    total = len(rows)
+    done = sum(1 for r in rows if r["state"] == "done")
+    running = sum(1 for r in rows if r["state"] in _LIVE_STATES)
+    parked = sum(1 for r in rows if r["state"] in ("blocked", "failed"))
+    parts = [f"{done} of {total} checklist items done"]
+    if running:
+        parts.append(f"{running} running")
+    if parked:
+        parts.append(f"{parked} parked")
+    line = ", ".join(parts)
+    if mode == "open":
+        line += " (an open run may still add items)"
+    return line
 
 
 def _stale_suffix(state: str, alive: bool | None) -> str:
@@ -479,7 +563,6 @@ def _render_open(
     # the denominator is invented by the thing being measured (SPEC §7).
     run_id = run["id"]
     lines = _alarms(conn, run, alive) + _header(run, root, now, full)
-    lines.append("")
 
     # Superseded findings are excluded from both lists rather than rendered
     # twice. The operator's window must show what the run currently holds
@@ -499,16 +582,6 @@ def _render_open(
         + " ORDER BY recorded_at, id",
         (run_id, run_id),
     )
-    if established:
-        lines.append(f"established: {len(established)}")
-        for f in _tail(established, full, lines):
-            lines.append(f"  - {_clip(f['claim'], CLAIM_PREVIEW_CHARS, full)}")
-            if full:
-                lines.append(f"    obtained by: {f['obtained_by']}")
-                lines.append(f"    evidence: {f['evidence']}")
-    else:
-        lines.append("established: nothing yet")
-
     ruled_out = _rows(
         conn,
         "SELECT claim, obstruction FROM finding"
@@ -517,23 +590,59 @@ def _render_open(
         + " ORDER BY recorded_at, id",
         (run_id, run_id),
     )
-    if ruled_out:
-        lines.append(f"ruled out: {len(ruled_out)}")
-        for f in _tail(ruled_out, full, lines):
-            lines.append(f"  - {_clip(f['claim'], CLAIM_PREVIEW_CHARS, full)}")
-            if full:
-                lines.append(f"    obstruction: {f['obstruction']}")
-    else:
-        lines.append("ruled out: nothing yet")
-
     (superseded,) = conn.execute(
         "SELECT COUNT(*) FROM finding WHERE run_id = ? AND supersedes IS NOT NULL",
         (run_id,),
     ).fetchone()
+    last_ts = last_established(conn, run_id)
+
+    lines.append("")
+    lines.append("PROGRESS")
+    lines.append(f"  {_item_tally(conn, run_id, 'open')}")
+    if last_ts is None:
+        lines.append("  nothing established yet")
+    else:
+        lines.append(f"  last result {_fmt_duration(now - last_ts)} ago")
+    lines.append("")
+
+    tallies = [f"{len(established)} established", f"{len(ruled_out)} ruled out"]
     if superseded:
-        lines.append(
-            f"superseded: {superseded} corrected above, kept in FINDINGS.md"
-        )
+        tallies.append(f"{superseded} superseded")
+    lines.append(f"FINDINGS  ({', '.join(tallies)})")
+    if established:
+        lines.append("  established:")
+        shown, dropped = _tail(established, full)
+        for f in shown:
+            lines += _wrap(
+                _clip(f["claim"], CLAIM_PREVIEW_CHARS, full), "    - ", "      "
+            )
+            if full:
+                lines += _wrap(
+                    f"obtained by: {f['obtained_by']}", "      ", "        "
+                )
+                lines += _wrap(f"evidence: {f['evidence']}", "      ", "        ")
+        if dropped:
+            lines.append(dropped)
+    else:
+        lines.append("  established: nothing yet")
+
+    if ruled_out:
+        lines.append("  ruled out:")
+        shown, dropped = _tail(ruled_out, full)
+        for f in shown:
+            lines += _wrap(
+                _clip(f["claim"], CLAIM_PREVIEW_CHARS, full), "    - ", "      "
+            )
+            if full:
+                lines += _wrap(
+                    f"obstruction: {f['obstruction']}", "      ", "        "
+                )
+        if dropped:
+            lines.append(dropped)
+    else:
+        lines.append("  ruled out: nothing yet")
+    if superseded:
+        lines.append(f"  superseded: {superseded} corrected above, kept in FINDINGS.md")
     lines.append("")
 
     placeholders = ", ".join("?" * len(_TERMINAL_STATES))
@@ -544,48 +653,43 @@ def _render_open(
         (run_id, *_TERMINAL_STATES),
     )
     if frontier:
-        lines.append(f"frontier: {len(frontier)}")
+        lines.append(f"FRONTIER  ({len(frontier)} not yet finished)")
         for i in frontier:
             statement = _clip(i["statement"], STATEMENT_PREVIEW_CHARS, full)
-            lines.append(
-                f"  - #{i['ordinal']} {statement}"
-                f"{_stale_suffix(i['state'], alive)}"
+            lines += _wrap(
+                f"#{i['ordinal']:<3}{statement}{_stale_suffix(i['state'], alive)}",
+                "  ",
+                "      ",
             )
             if full and i["bears_on"]:
-                lines.append(f"    bears on goal: {i['bears_on']}")
+                lines.append(f"      bears on goal: {i['bears_on']}")
     else:
-        lines.append("frontier: empty")
+        lines.append("FRONTIER  (empty)")
     lines.append("")
 
-    last = _rows(
-        conn,
-        "SELECT MAX(recorded_at) AS ts FROM finding"
-        " WHERE run_id = ? AND status = 'established'",
-        (run_id,),
-    )
-    last_ts = last[0]["ts"] if last else None
-    if last_ts is None:
-        lines.append("since last established: never — nothing established yet")
-    else:
-        lines.append(f"since last established: {_fmt_duration(now - last_ts)}")
-
+    lines.append("COST")
     attempts = _rows(
         conn,
         "SELECT a.cost_usd FROM attempt a JOIN item i ON i.id = a.item_id"
         " WHERE i.run_id = ?",
         (run_id,),
     )
-    lines.append(f"cost: {_cost_line(attempts)}")
-    if last_ts is not None:
+    lines.append(f"  total: {_cost_line(attempts)}")
+    if last_ts is None:
+        lines.append("  since last established: never — nothing established yet")
+    else:
         since = _rows(
             conn,
             "SELECT a.cost_usd FROM attempt a JOIN item i ON i.id = a.item_id"
             " WHERE i.run_id = ? AND a.started_at > ?",
             (run_id, last_ts),
         )
-        lines.append(f"cost since last established: {_cost_line(since)}")
-
-    lines.append("distance to goal: unknown")
+        lines.append(f"  since last established: {_cost_line(since)}")
+    lines.append("")
+    # The one number that stays absent, with its reason attached. The item
+    # tally above is an observation about a frozen checklist; this would be an
+    # estimate of an open question, invented by the thing being measured.
+    lines.append("DISTANCE TO GOAL  unknown (an open run has no denominator)")
     return "\n".join(lines) + "\n"
 
 

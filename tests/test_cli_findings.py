@@ -200,19 +200,19 @@ def test_a_recorded_finding_shows_up_in_progress(tmp_path):
     before = _progress(tmp_path)
     assert "established: nothing yet" in before
     assert CLAIM not in before
-    assert "since last established: never" in before
+    assert "nothing established yet" in before
 
     assert _established(tmp_path) == 0
 
     after = _progress(tmp_path)
     assert "established: nothing yet" not in after
-    assert f"  - {CLAIM}" in after
-    assert f"    evidence: {EVIDENCE}" in after
-    assert f"    obtained by: {OBTAINED_BY}" in after
+    assert f"    - {CLAIM}" in after
+    assert f"      evidence: {EVIDENCE}" in after
+    assert f"      obtained by: {OBTAINED_BY}" in after
     # The §7 window arithmetic keys off recorded_at, so it too was dead before
     # anything could be recorded.
-    assert "since last established: never" not in after
-    assert "cost since last established:" in after
+    assert "nothing established yet" not in after
+    assert "since last established:" in after
 
 
 def test_a_ruled_out_finding_renders_under_ruled_out_not_established(tmp_path):

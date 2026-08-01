@@ -391,13 +391,20 @@ def _run(project: Path) -> None:
             ESTABLISHED_CLAIM,
             "ruled out:",
             "obstruction:",
-            "frontier:",
+            "FRONTIER",
             "since last established:",
-            "distance to goal: unknown",
+            "DISTANCE TO GOAL  unknown",
         ):
             _check(needle in report, f"open progress lacks {needle!r}:\n{report}")
-        _check("done/total" not in report, "open progress must not carry a fraction")
+        # The checklist tally is an observation about a frozen list and is
+        # allowed; what stays forbidden is any estimate of the *goal*.
         _check("%" not in report, "open progress must not carry a percentage")
+        _check(
+            "distance to goal: " not in report.lower().replace(
+                "distance to goal  unknown", ""
+            ),
+            "open progress must not estimate distance to the goal",
+        )
     finally:
         conn.close()
 

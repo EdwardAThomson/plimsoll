@@ -172,8 +172,8 @@ def open_db_fixture(tmp_path):
 class TestClosedRendering:
     def test_done_total_current_next(self, closed_db):
         out = render_progress(closed_db, now=NOW)
-        assert "(closed)" in out
-        assert "goal: ship the widget" in out
+        assert "(closed run)" in out
+        assert "ship the widget" in out
         assert "2/5" in out
         assert "current: #3 do i_3 (running)" in out
         assert "next: #4 do i_4" in out
@@ -221,8 +221,8 @@ class TestOpenRendering:
         # --full: this asserts the whole ledger, which is what --full is for.
         # The compact default is covered by TestCompactRendering below.
         out = render_progress(open_db_fixture, now=NOW, full=True)
-        assert "(open)" in out
-        assert "goal: find why the bridge resonates" in out
+        assert "(open run)" in out
+        assert "find why the bridge resonates" in out
         assert "the two modes are coupled" in out
         assert "obtained by: pytest tests/test_modes.py" in out
         assert "wind alone drives it" in out
@@ -238,11 +238,11 @@ class TestOpenRendering:
 
     def test_distance_unknown_and_windows(self, open_db_fixture):
         out = render_progress(open_db_fixture, now=NOW)
-        assert "distance to goal: unknown" in out
+        assert "DISTANCE TO GOAL  unknown" in out
         # Last established at NOW-3600 with injected now=NOW.
-        assert "since last established: 1h 0m" in out
+        assert "last result 1h 0m ago" in out
         # Only a_2 started after the last established finding.
-        assert "cost since last established: $0.2500" in out
+        assert "since last established: $0.2500" in out
 
     def test_never_prints_completion_percentage(self, open_db_fixture):
         out = render_progress(open_db_fixture, now=NOW)
@@ -256,9 +256,9 @@ class TestOpenRendering:
             _mk_item(conn, "i_1", 1, state="ready")
         out = render_progress(conn, now=NOW)
         assert "established: nothing yet" in out
+        assert "nothing established yet" in out
         assert "since last established: never" in out
-        assert "cost since last established" not in out
-        assert "distance to goal: unknown" in out
+        assert "DISTANCE TO GOAL  unknown" in out
         assert not FRACTION.search(out), out
         assert not PERCENTAGE.search(out), out
         conn.close()
@@ -286,7 +286,7 @@ class TestCommand:
         conn.close()
         assert main([str(tmp_path)]) == 0
         out = capsys.readouterr().out
-        assert "goal: ship it" in out
+        assert "ship it" in out
         assert "1/1" in out
 
     def test_usage_error(self, capsys):
@@ -581,22 +581,22 @@ class TestCompactRendering:
     """
 
     def test_the_goal_is_clipped_but_says_so(self, open_db_fixture):
-        long_goal = "find why the bridge resonates " * 20
+        long_goal = "find why the bridge resonates and how far " * 20
         with open_db_fixture:
             open_db_fixture.execute(
                 "UPDATE run SET goal = ?", (long_goal,)
             )
         out = render_progress(open_db_fixture, now=NOW)
-        assert "--full for all" in out
-        assert len(out.split("\n")[1]) < 320
+        assert "--full shows all" in out
+        assert all(len(line) < 100 for line in out.split("\n"))
 
     def test_a_short_goal_is_not_clipped(self, open_db_fixture):
         """Negative control: the marker must mean something. Most goals are
         short enough to print whole, and a permanent '…' would train the
         operator to ignore it."""
         out = render_progress(open_db_fixture, now=NOW)
-        assert "goal: find why the bridge resonates" in out
-        assert "--full for all" not in out
+        assert "find why the bridge resonates" in out
+        assert "clipped" not in out
 
     def test_findings_show_claims_without_their_evidence(self, open_db_fixture):
         out = render_progress(open_db_fixture, now=NOW)
@@ -607,9 +607,11 @@ class TestCompactRendering:
     def test_the_counts_are_reported(self, open_db_fixture):
         """The number is the thing you check on a run you are waiting for."""
         out = render_progress(open_db_fixture, now=NOW)
-        assert "established: 1" in out
-        assert "ruled out: 1" in out
-        assert "frontier: 2" in out
+        assert "1 established" in out
+        assert "1 ruled out" in out
+        assert "FRONTIER  (2 not yet finished)" in out
+        # The reference point that was missing: a count against a total.
+        assert "1 of 3 checklist items done" in out
 
     def test_full_restores_everything(self, open_db_fixture):
         out = render_progress(open_db_fixture, now=NOW, full=True)

@@ -180,7 +180,7 @@ class TestTheBanner:
         conn, path, root = env
         _mk_item(conn, "i_00000000000a", ordinal=0, state="running")
         report = render_progress(conn, now=NOW + 60)
-        assert report.startswith(f"run {RUN_ID}")
+        assert report.startswith(f"RUN {RUN_ID}")
         for word in ("EXHAUSTED", "STALLED", "NO LOOP"):
             assert word not in report
 
@@ -194,7 +194,7 @@ class TestTheBanner:
         )
         report = render_progress(conn, now=NOW + 3600)
         assert "EXHAUSTED" not in report
-        assert report.startswith(f"run {RUN_ID}")
+        assert report.startswith(f"RUN {RUN_ID}")
 
     def test_a_stall_is_reported_and_says_what_was_tried(self, env):
         conn, path, root = env
