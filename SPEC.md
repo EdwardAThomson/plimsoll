@@ -503,6 +503,22 @@ observed median is a configuration error and the harness says so at startup
 rather than discovering it at step 4 of iteration 3, which is what cost fractal
 $16.83 for no output.
 
+**Amendment 2026-08-01 (D2).** Source: `DIVERGENCES.md`, row D2. The clause
+above stands as written; what has changed is the unit of the per-step cap. On a
+subscription backend (`bounds.SUBSCRIPTION_BACKENDS`: `claude-cli`, `codex`,
+`gemini-cli`) the cost a run reports says nothing about what the run is
+spending, so 4× the running median *step cost* compares two notional numbers
+and can never trip. `max_step_cost` was dropped because the unit was wrong, not
+because the bound was unwanted. The step stays bounded in units the backend
+actually moves: 25 tool calls (`bounds.MAX_TOOL_CALLS_PER_STEP`) and 3
+requeries (`bounds.MAX_REQUERIES_PER_STEP`), both already in the table above.
+Either side of the step the bound is wall-clock and iterations: four hours per
+item (`bounds.MAX_ITEM_WALL_CLOCK_S`) and `ceil(1.5 × items)` per run
+(`bounds.iteration_budget`). No per-step wall-clock figure is named here,
+because none has been measured and a bound moved by taste is what the sentence
+above this table rules out. `max_item_cost`'s 3× median is untouched and still
+arms on a metered backend, where dollars are what the backend charges in (§5).
+
 **Retry with requery**, from `[SWE-agent]`: format errors, blocked actions and
 syntax errors trigger a requery, max 3, then autosubmit. It distinguishes *the
 model produced garbage* from *the task failed* — fractal conflated these.
