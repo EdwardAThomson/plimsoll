@@ -117,7 +117,28 @@ class TestStart:
     def test_run_survives_parent_sighup(self, tmp_path):
         """The verify's literal assertion: SIGHUP to the parent leaves the
         child alive. An intermediate process starts the run, reports the pid,
-        then SIGHUPs itself — the detached grandchild must not go with it."""
+        then SIGHUPs itself — the detached grandchild must not go with it.
+
+        The intermediate resets SIGHUP to SIG_DFL before signalling itself,
+        and that line is the whole test's correctness. A SIG_IGN disposition
+        is inherited across fork *and* exec, so whatever this suite is run
+        under is inherited by every process it spawns. Run from an ordinary
+        shell that is nothing; run from a detached harness loop — which is
+        started under `nohup`, i.e. with SIGHUP ignored — the intermediate
+        inherits the ignore, survives the signal it sends itself, exits 0, and
+        the assertion below fails on a system that is behaving perfectly.
+
+        That is not hypothetical. It parked item i_d425db3b8fee of run
+        r_b2c588921361 four times on 2026-08-01, and cost two wrong diagnoses
+        (load, then a busy-spin in test_events) before receipts started
+        capturing verify output and the failure could simply be read. It could
+        never be reproduced by hand because reproducing it by hand means being
+        a detached run.
+
+        What the test means to assert is that the grandchild outlives its
+        parent's death. Whether *this* process happens to ignore SIGHUP is not
+        part of that claim, so it is pinned rather than inherited.
+        """
         sleeper_src = SLEEPER[2]
         code = (
             "import os, signal, sys\n"
@@ -126,6 +147,7 @@ class TestStart:
             f"pid = detached.start({str(tmp_path)!r},"
             f" [sys.executable, '-c', {sleeper_src!r}])\n"
             "print(pid, flush=True)\n"
+            "signal.signal(signal.SIGHUP, signal.SIG_DFL)\n"
             "os.kill(os.getpid(), signal.SIGHUP)\n"
         )
         proc = subprocess.run(
