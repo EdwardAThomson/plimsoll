@@ -22,11 +22,13 @@ a citation with a half-life.
 
 ## The ledger
 
-Cost is metered spend only. A delegate attempt runs on the subscription and
-records no dollar figure, so every row understates, and the two 2026-08-01 runs
-understate the most.
+Every run to date used the `delegate` executor on a subscription, so no figure
+here is money billed. They are what `claude -p` reports as notional cost, and
+they are recorded only when it reports them: an attempt that failed or was
+abandoned usually records nothing. Treat the totals as a floor on effort, not
+as an invoice.
 
-| Run | Started | Items | Metered | Outcome |
+| Run | Started | Items | Reported | Outcome |
 |---|---|---|---|---|
 | `r_2bafbad92ca9` todo-run-r1 | 07-30 01:33 | 1/11 | $1.64 | abandoned: toolchain preflight blocked a good item |
 | `r_abe87faeb35f` todo-run-r2 | 07-30 11:39 | 0/0 | $0.00 | abandoned before PLAN; no events at all |
@@ -38,7 +40,14 @@ understate the most.
 | `r_b2c588921361` fixrun | 08-01 16:52 | 8/17 | $22.64 | in flight: resolving the divergences |
 | `r_6323a6e98c87` debtrun | 08-01 22:08 | 0/11 | $2.99 | in flight: design debt, stale documents |
 
-Metered total to date: **$187.01**, across 61 attempts of which 44 were metered.
+Reported total to date: **$187.01**, across 61 attempts of which 44 reported a
+figure at all.
+
+> **Correction, 2026-08-01.** The first version of this section said a delegate
+> attempt "records no dollar figure" and called the totals metered spend. Both
+> are wrong: all nine runs used the delegate, and 44 of their 61 attempts did
+> report a cost. Checking which executor each run used is what turned it up,
+> while settling divergence D14. The numbers in the table did not change.
 
 ---
 

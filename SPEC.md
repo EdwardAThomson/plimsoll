@@ -553,6 +553,31 @@ Three rules fall directly out of documented failures:
    receipt records that it did. This is §10's negative control, enforced at tick
    time rather than left to discipline.
 
+> **Amendment, 2026-08-01, resolving divergence D13.** Rule 3 above stands as
+> the principle and is narrowed in scope: a negative control is **required on
+> `build` items and optional on `inquiry` items**, and the requirement is
+> enforced where the checklist is frozen rather than requested in a prompt.
+>
+> A build item's evidence is a test it wrote itself, and a test that cannot
+> fail is worth nothing. An inquiry item's evidence is a finding carrying a
+> command, its real output and its exit status, which is a different and
+> sufficient kind of proof. Required everywhere is the honest reading of the
+> rule as written, and it would have blocked both `r_5568723a3f33` (the spec
+> audit) and `r_f6dca96683df` (the agent comparison), the two runs that have
+> produced the most.
+>
+> Optional everywhere, which is what the code did until this decision, has had
+> a full trial and failed it: `verify_cmd.negative_control` has been nullable
+> since the schema was written, PLAN has been asked for one since PLAN existed,
+> and most ticks in this repository were earned without one. §10 also names
+> "receipts that bind to a tree SHA and require a negative control" as one of
+> only two things this project claims as its own, and an optional requirement
+> does not support that claim.
+>
+> Recorded as a change of position rather than a clarification, because it is
+> one. The affordable implementation is usually mechanical: run the same
+> command against the parent commit and require a non-zero exit.
+
 The cost of this is real — an extra command run per item, plus the negative
 control — and it is the right thing to spend on. Fractal's failures were never
 the model lying; they were verifications that quietly proved less than they
@@ -596,6 +621,24 @@ COMMIT step at $3.42 against $0.32 in the neighbouring iteration.
 **Each step gets a fresh session with an explicit context payload.** The step
 declares what it needs; the harness assembles it. Nothing leaks forward by
 accident.
+
+> **Amendment, 2026-08-01, resolving divergence D14.** The sentence above holds
+> for `LoopExecutor` and is too strong for `DelegateExecutor`, which is the
+> path all nine runs to date have actually used. On the delegate, freshness is
+> per **item attempt**: the first step of an attempt starts a `claude -p`
+> session, later steps of that same attempt pass `--resume`, and the session is
+> dropped at the start of every attempt, so nothing survives an item boundary
+> or a retry.
+>
+> The tax this section opens with is a session that grows across a whole run.
+> A session that lives for one item's steps and dies with the item cannot grow
+> that way, which is why this is a narrowing rather than a contradiction. It is
+> still a concession, and it belongs here as well as in §16, because a reader
+> of §4 alone would otherwise take away a claim the delegate does not meet.
+>
+> `r_f6dca96683df` reached the same conclusion without being asked to and
+> published it: see `evidence/comparison/COMPARISON.md`, axis 4, which attaches
+> the concession to the axis rather than claiming the stronger version.
 
 Prior art on managing the window, all of it more sophisticated than fractal:
 
@@ -1032,6 +1075,12 @@ test for different reasons.
   failed is not evidence. Every verification gets a deliberately broken input
   proving it fails.
 
+> **Amendment, 2026-08-01, resolving divergence D13.** "Every verification"
+> now means every verification on a `build` item; on an `inquiry` item a
+> control is optional. The reasoning is with the amendment in §3, and it does
+> not weaken the claim this section makes about the harness's own tests, which
+> are build work by definition.
+
 ---
 
 ## 11. Deliberately not building
@@ -1328,7 +1377,14 @@ from this spec — they describe `LoopExecutor`, and they return with an API key
 | per-step model tiering | §5 |
 | the transport response ladder | §4 |
 
-### What delegation does not cost, and why that is the whole point
+> **Amendment, 2026-08-01, resolving divergence D14.** The first row is right
+> about what is conceded and wrong about how. `DelegateExecutor` does pass
+> `--resume`, between the steps of a single item attempt; per-item freshness
+> comes from dropping the session at the start of every attempt
+> (`executor.py`), not from never resuming. The row is kept because the
+> concession it records is accurate; read the parenthetical as superseded by
+> this note. §4 now carries the same statement, since a reader of §4 alone
+> would otherwise not meet it.
 
 Receipts, the item queue, sticky blocks, the failure counter, per-item commits,
 `progress`, the event stream, the watcher, lifecycle, detached operation,

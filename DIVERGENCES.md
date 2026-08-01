@@ -51,8 +51,8 @@ rather than one to invent.
 | D10 | `attempt.transport_retries` is written faithfully and never read back | **fixed** | fix code | Both renderings now carry a line of their own, on the run's total and only when a retry was actually recorded: a zero on every healthy run is wallpaper, and an operator who learns to skip the line will skip it on the run that needed it. It sits apart from the cost series rather than as a column in it, because §4 asks for these to be surfaced separately and a number folded into that series would read as part of what the run spent. The wording says "backoffs survived, never item attempts" and never "failure", since a transport retry is precisely the thing that does not consume one of an item's two attempts. | |
 | D11 | `read_file` returns the `.env` the sandbox masks for shell commands | open | fix code | | ✓ |
 | D12 | §6's memory store does not exist; three of four mechanisms absent | open | fix code | | ✓ |
-| D13 | §10 says an unfailed verification is not evidence; controls are optional | open | **decide** | | ✓ |
-| D14 | §16 says the delegate starts each step fresh; it passes `--resume` | open | **decide** | | |
+| D13 | §10 says an unfailed verification is not evidence; controls are optional | **decided** 2026-08-01 | fix spec, then code | Required on `build` items, optional on `inquiry` items, enforced where the checklist is frozen rather than asked for in a prompt. A build item's evidence is a test it wrote, and a test that cannot fail is worth nothing; an inquiry item's evidence is a finding carrying a command, real output and an exit status, which is a different and sufficient proof. Required everywhere would have blocked both `r_5568723a3f33` and `r_f6dca96683df`. Optional everywhere has had a full trial and failed it, and §10 stakes one of the project's two originality claims on the requirement being real. Recorded as a change of position. **Spec amended (§3, §10); the freeze-time enforcement is not yet written, so the spec now leads the code here.** | ✓ |
+| D14 | §16 says the delegate starts each step fresh; it passes `--resume` | **decided** 2026-08-01 | fix spec | Amend §4 and §16 rather than drop `--resume`. This divergence was overstated when it was filed: `executor.py` drops the session at the start of every attempt, so the delegate resumes only between the steps of one item attempt and never across items or retries. §4's tax argument is about a session that grows across a whole run, which this cannot do. §16 already conceded per-item freshness and described the mechanism wrongly ("without `--resume`"); both are now amended, and §4 carries the concession too, because a reader of §4 alone would not meet it. `r_f6dca96683df` published the same concession unprompted. | |
 | D15 | §11 forbids a god-file; `loop.py` was 1,412 lines, now 1,594 | worse | fix code | | |
 
 ---
@@ -122,7 +122,18 @@ provider SDK directly and keeps its own price table, and the reason is already
 recorded in `LATER.md`: the `claude_cli_interface` path drops the usage data
 this project exists to record. That is a defensible choice badly described.
 
-### Decide
+### Decided 2026-08-01
+
+Both were settled by the operator on 2026-08-01. The arguments below are kept
+as they were written, so the decision can be read against the case that was put
+rather than against a summary of it. The decisions themselves are in the ledger
+above and the amendments are in `SPEC.md`.
+
+One correction to the D14 argument as written: it says the delegate "is undoing
+the thing the project is proudest of", and that overstates what the code does.
+`executor.py` drops the delegate session at the start of every attempt, so
+resumption is confined to the steps of one item attempt. The concession is real
+and much narrower than this section claimed.
 
 **D13** is load-bearing. The receipts argument is that a verification which has
 never failed is not evidence, and `negative_control` is optional, so most ticks
