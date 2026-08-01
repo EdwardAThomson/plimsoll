@@ -114,6 +114,47 @@ def test_d2_amendment_leaves_max_item_cost_and_d3_startup_check_alone():
     assert "configuration error and the harness says so at startup" in spec
 
 
+# D3: §5's startup check that a configured cap sits above the observed median.
+# The clause spans three lines of a bullet; this half is the check itself and
+# is unique in the document. §5 restates the same sentence in the run
+# ceiling's defaults, which D3's note covers in prose rather than by a second
+# note, so the anchor has to be the wording only the bullet uses.
+D3_CLAUSE = "a cap set below it is a configuration error"
+
+
+def test_d3_startup_check_clause_survives_its_amendment():
+    """The superseded clause is still in SPEC.md and carries a dated note."""
+    assert amendment_defect(SPEC.read_text(encoding="utf-8"), D3_CLAUSE, "D3") is None
+
+
+def test_d3_amendment_restates_the_check_in_wall_clock_and_iterations():
+    """D3 turns on the same distinction as D2, so the note has to carry it.
+
+    Without this, a note could keep the heading and the citation while saying
+    nothing about which unit the check now compares in, which is the whole of
+    what was decided.
+    """
+    # Unwrapped: the note is hard-wrapped like the rest of SPEC.md and these
+    # phrases straddle line breaks.
+    note = " ".join(amendment_note(SPEC.read_text(encoding="utf-8"), D3_CLAUSE).split())
+    assert "wall-clock" in note
+    assert "iteration" in note
+    assert "subscription" in note
+    assert "the unit was wrong rather than the bound unwanted" in note
+
+
+def test_d3_amendment_leaves_the_run_ceiling_restatement_alone():
+    """Negative control on scope: one clause is superseded, not every sentence
+    in §5 that mentions a median. The run ceiling's defaults and
+    `max_item_cost`'s 3× median are still asked for as written."""
+    # Unwrapped for the same reason as above: both sentences are hard-wrapped
+    # mid-phrase in SPEC.md.
+    spec = " ".join(SPEC.read_text(encoding="utf-8").split())
+    assert "**3× the running median item cost** for a closed one" in spec
+    assert "a cap set below observed cost is a configuration error" in spec
+    assert "`max_item_cost` at 3× the running median item" in spec
+
+
 # Negative controls for the checker itself. Each is the real arrangement with
 # exactly one half removed; if the checker passed these it would pass a
 # document that had quietly lost the thing it is here to protect.

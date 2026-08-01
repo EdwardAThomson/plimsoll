@@ -697,6 +697,32 @@ ship nothing.
 - **Caps default relative to observed cost**, not absolute. The harness knows
   the running median; a cap set below it is a configuration error and should say
   so at startup.
+
+**Amendment 2026-08-01 (D3).** Source: `DIVERGENCES.md`, row D3. The bullet
+above stands as written; what has changed is the unit the check compares in.
+It weighs a configured cap against the run's own observed distribution, and
+both sides of that comparison were dollars. On a subscription backend
+(`bounds.SUBSCRIPTION_BACKENDS`: `claude-cli`, `codex`, `gemini-cli`) the cost
+a run reports says nothing about what the run is spending, so a
+dollars-against-median check can there neither pass nor fail meaningfully: the
+same defect D2 records at §3's bounds table, and the same conclusion, that the
+unit was wrong rather than the bound unwanted. Restated, the check is against
+the observed distribution in whichever unit the backend charges in. Metered,
+that unit is dollars and this half already runs: `bounds.item_cost_cap` is 3×
+the running median item cost, arming only once `bounds.COST_CAP_MIN_SAMPLES`
+samples exist and falling back to an absolute before that. On a subscription
+the units are wall-clock and iterations, the ones §3 bounds in already
+(`bounds.MAX_ITEM_WALL_CLOCK_S` per item, `bounds.iteration_budget` per run).
+No wall-clock or iteration median is named here, for the reason D2 gives:
+none has been measured, and §3 says these bounds move by measurement rather
+than taste. What the harness reports at startup today is the half of the check
+that needs no samples: `bounds.check_ceiling_unit` refuses at run creation a
+ceiling whose unit disagrees with `bounds.is_metered` for the backend, so a
+dollar ceiling on a subscription backend is caught before the run has spent
+anything (D1). This note covers the same sentence where it recurs below, in
+the run ceiling's defaults. Nothing in the code changed for D3: the operator
+asked for a spec amendment.
+
 - **Tiered models per step.** `[Codex CLI]` runs a two-phase memory pipeline —
   `gpt-5.4-mini` at low effort extracts, `gpt-5.3-codex` at medium consolidates.
   Apply the same idea: PREPARE and COMMIT are bookkeeping and do not need the
