@@ -144,6 +144,15 @@ class PinnedContext:
     state: str
     verify_commands: tuple[str, ...]
     blocked: tuple[BlockedEntry, ...]
+    # The verify ids, positionally matching `verify_commands`. Added because
+    # `amend-verify` asks the agent to cite the id of the verify it is
+    # replacing, and until now nothing ever showed it one: run
+    # r_f6dca96683df recorded a textbook proof that its verify was
+    # unsatisfiable and cited the *item* id, because that was the only
+    # identifier it had ever been given. An instruction that asks for
+    # something the agent cannot know is the same unreachable-machinery bug
+    # one level in.
+    verify_ids: tuple[str, ...] = ()
     # An open run's currency is findings, not ticked boxes (SPEC.md §7), and
     # the step prompt never mentioned them. `findings.record_finding` had a
     # table, a renderer and a stall check built on it, and the only caller was
@@ -170,7 +179,11 @@ class StepPayload:
     carry: str
 
     def render(self) -> str:
-        verify = "\n".join(f"- `{c}`" for c in self.pinned.verify_commands)
+        ids = self.pinned.verify_ids
+        verify = "\n".join(
+            f"- [{ids[i]}] `{c}`" if i < len(ids) else f"- `{c}`"
+            for i, c in enumerate(self.pinned.verify_commands)
+        )
         if self.pinned.blocked:
             blocked = "\n".join(
                 f"- {b.item_id} [{b.block_kind}]: {b.reason}"
@@ -986,14 +999,13 @@ def _pinned(
     ).fetchone()
     # rowid order is load_checklist's insertion order; verify_cmd ids are
     # hashes, so ORDER BY id would scramble the authored sequence.
-    commands = tuple(
-        command
-        for (command,) in conn.execute(
-            "SELECT command FROM verify_cmd WHERE item_id = ?"
-            f" AND {LIVE_VERIFY_SQL} ORDER BY rowid",
-            (item_id, item_id),
-        )
-    )
+    verify_rows = conn.execute(
+        "SELECT id, command FROM verify_cmd WHERE item_id = ?"
+        f" AND {LIVE_VERIFY_SQL} ORDER BY rowid",
+        (item_id, item_id),
+    ).fetchall()
+    commands = tuple(command for _, command in verify_rows)
+    verify_ids = tuple(vid for vid, _ in verify_rows)
     blocked = tuple(
         BlockedEntry(item_id=iid, block_kind=kind, reason=reason or "")
         for iid, kind, reason in conn.execute(
@@ -1008,6 +1020,7 @@ def _pinned(
         statement=statement,
         state=state,
         verify_commands=commands,
+        verify_ids=verify_ids,
         blocked=blocked,
         mode=mode,
         run_root=str(root) if root is not None else "",

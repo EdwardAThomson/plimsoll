@@ -390,3 +390,27 @@ class TestReachable:
             == 1
         )
         assert "only an established finding" in capsys.readouterr().err
+
+
+def test_the_agent_is_shown_the_verify_ids_it_is_asked_to_cite(env):
+    """`amend-verify` requires the finding to name a v_... id, and until this
+    landed nothing ever showed the agent one: the pinned context listed verify
+    *commands* only.
+
+    Run r_f6dca96683df proved the cost. It recorded a textbook demonstration
+    that its own verify was unsatisfiable — ran the verify's own expression,
+    printed 7 top-level stems against 23 real agent names — and cited the item
+    id, because that was the only identifier it had ever been given. The gate
+    then refused the very evidence it exists to accept. An instruction asking
+    for something the agent cannot know is unreachable machinery one level in.
+    """
+    from plimsoll.loop import _pinned, assemble_payload
+
+    conn, path, root = env
+    pinned = _pinned(conn, RUN_ID, ITEM, root)
+    assert pinned.verify_ids == (VERIFY,)
+    text = assemble_payload("EXECUTE", pinned).render()
+    assert f"[{VERIFY}]" in text
+    # Still the command, not just the id: the id is for citing, the command is
+    # what the agent has to satisfy.
+    assert "test $(ls . | wc -l) -ge 10" in text
