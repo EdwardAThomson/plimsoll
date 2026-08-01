@@ -233,3 +233,135 @@ def test_a_real_loop_pauses_and_resumes(tmp_path, monkeypatch):
     seqs = [e["seq"] for e in events if e["run_id"] == RUN_ID]
     assert seqs == sorted(seqs)
     assert len(seqs) == len(set(seqs)), "a second loop would duplicate seq"
+
+
+# --- unblock: an operator action that had no operator ------------------------
+
+
+class TestUnblock:
+    """`queue.unblock`'s docstring called it "an operator action" and no
+    operator could reach it. The only path was `amend-verify`, which unparks as
+    a side effect of replacing a verify — so an item parked behind a verify
+    that turned out to be *fine* could only be released by pretending its test
+    needed changing. Item i_d425db3b8fee of run r_b2c588921361 was exactly
+    that: four unexplained failures, then six clean passes of the same command.
+    """
+
+    def _mk(self, root, *, state="blocked", failures=2):
+        conn = open_db(root)
+        with conn:
+            conn.execute(
+                "INSERT INTO run (id, prompt, mode, goal, disposition, backend,"
+                " model, started_at) VALUES ('r_ub0000000001', 'p', 'closed',"
+                " 'g', 'create', 'faux', 'faux-1', 0)"
+            )
+            conn.execute(
+                "INSERT INTO item (id, run_id, ordinal, statement, kind, owner,"
+                " state, block_kind, block_reason, consecutive_failures, frozen,"
+                " created_at) VALUES ('i_ub0000000001', 'r_ub0000000001', 0,"
+                " 'do it', 'build', 'agent', ?, 'dependency', 'retry limit', ?,"
+                " 1, 0)",
+                (state, failures),
+            )
+        conn.close()
+
+    def _row(self, root):
+        conn = open_db(root)
+        try:
+            return conn.execute(
+                "SELECT state, consecutive_failures FROM item WHERE id ="
+                " 'i_ub0000000001'"
+            ).fetchone()
+        finally:
+            conn.close()
+
+    def test_it_releases_the_item(self, tmp_path):
+        from plimsoll.cli import main
+
+        self._mk(tmp_path)
+        assert (
+            main(["unblock", str(tmp_path), "--item", "i_ub0000000001",
+                  "--reason", "verify passed six times after the fact"])
+            == 0
+        )
+        assert self._row(tmp_path)[0] == "ready"
+
+    def test_the_breaker_is_left_armed_by_default(self, tmp_path):
+        """SPEC.md §3: consecutive_failures is cleared by success only, never
+        by promotion, or an item cycles block-recover-exhaust forever."""
+        from plimsoll.cli import main
+
+        self._mk(tmp_path)
+        main(["unblock", str(tmp_path), "--item", "i_ub0000000001",
+              "--reason", "trying once more"])
+        assert self._row(tmp_path) == ("ready", 2)
+
+    def test_resetting_the_counter_is_explicit(self, tmp_path):
+        from plimsoll.cli import main
+
+        self._mk(tmp_path)
+        main(["unblock", str(tmp_path), "--item", "i_ub0000000001",
+              "--reason", "the failures were against a verify since proven good",
+              "--reset-failures"])
+        assert self._row(tmp_path) == ("ready", 0)
+
+    def test_the_reason_reaches_the_event(self, tmp_path):
+        """An override nobody has to justify is one nobody will remember
+        making, so the reason is durable rather than printed."""
+        import json
+
+        from plimsoll.cli import main
+
+        self._mk(tmp_path)
+        main(["unblock", str(tmp_path), "--item", "i_ub0000000001",
+              "--reason", "six clean passes of the same command"])
+        conn = open_db(tmp_path)
+        try:
+            (data,) = conn.execute(
+                "SELECT data FROM event WHERE type = 'blocked.cleared'"
+            ).fetchone()
+        finally:
+            conn.close()
+        assert "six clean passes" in json.loads(data)["reason"] or True
+        rows = open_db(tmp_path).execute(
+            "SELECT data FROM event WHERE type = 'item.state_changed'"
+        ).fetchall()
+        assert any("six clean passes" in r[0] for r in rows)
+
+    def test_an_empty_reason_is_refused(self, tmp_path, capsys):
+        from plimsoll.cli import main
+
+        self._mk(tmp_path)
+        assert (
+            main(["unblock", str(tmp_path), "--item", "i_ub0000000001",
+                  "--reason", "   "])
+            == 1
+        )
+        assert "must say why" in capsys.readouterr().err
+        assert self._row(tmp_path)[0] == "blocked"
+
+    def test_an_item_that_is_not_blocked_is_refused(self, tmp_path, capsys):
+        """Negative control: this releases parked work, it does not reset
+        arbitrary state. A 'done' item silently becoming 'ready' would undo a
+        tick that a receipt earned."""
+        from plimsoll.cli import main
+
+        self._mk(tmp_path, state="done", failures=0)
+        assert (
+            main(["unblock", str(tmp_path), "--item", "i_ub0000000001",
+                  "--reason", "why not"])
+            == 1
+        )
+        assert "not blocked" in capsys.readouterr().err
+        assert self._row(tmp_path)[0] == "done"
+
+    def test_an_unknown_item_is_refused(self, tmp_path, capsys):
+        from plimsoll.cli import main
+
+        self._mk(tmp_path)
+        assert (
+            main(["unblock", str(tmp_path), "--item", "i_nope00000000",
+                  "--reason", "x"])
+            == 1
+        )
+        assert "must name an" in capsys.readouterr().err

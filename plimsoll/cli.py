@@ -36,7 +36,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from plimsoll import amend, detached, lifecycle, loop, safety
+from plimsoll import amend, detached, lifecycle, loop, queue, safety
 from plimsoll import environment as env_probe
 from plimsoll.db import open_db
 from plimsoll.events import events_path
@@ -535,6 +535,86 @@ def cmd_amend(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_unblock(args: argparse.Namespace) -> int:
+    """Release a parked item, on the operator's authority and their reason.
+
+    `queue.unblock` has always existed and its docstring has always called it
+    "an operator action", and until now no operator could reach it. The only
+    path to it was `amend-verify`, which unparks as a side effect of replacing
+    a verify — so an item parked behind a verify that turned out to be *fine*
+    could only be released by pretending its test needed changing. That is the
+    correction path being used to launder a decision it was not built for.
+
+    Deliberately not evidence-gated, unlike `amend-verify`. Replacing a test
+    changes what the run will accept forever after, so it has to be paid for
+    with a finding. Releasing an item changes only whether it is tried again,
+    and the verify still stands: an item released here that fails again is
+    re-parked by the breaker. What is required instead is a reason, recorded
+    on the `blocked.cleared` event, because an override nobody has to justify
+    is one nobody will remember making.
+
+    `--reset-failures` is separate and off by default. `queue.unblock` never
+    touches the counter (SPEC.md §3's breaker: cleared by success only, never
+    by promotion, or an item cycles block-recover-exhaust forever). Zeroing it
+    is right only when the failures were against something that has since been
+    established as wrong or fixed, and saying so explicitly keeps that a
+    decision rather than a default.
+    """
+    root = Path(args.directory).expanduser().resolve()
+    _require_state(root)
+    if not args.reason.strip():
+        raise CliError("--reason must say why; an unrecorded override is a gap")
+    conn = open_db(root)
+    try:
+        run = _latest_open_run(conn)
+        if run["ended_at"] is not None:
+            raise CliError(
+                f"run {run['id']} already ended ({run['end_reason']}); a finished"
+                " run's queue is history"
+            )
+        owner = conn.execute(
+            "SELECT run_id, state, consecutive_failures FROM item WHERE id = ?",
+            (args.item,),
+        ).fetchone()
+        if owner is None or owner["run_id"] != run["id"]:
+            raise CliError(
+                f"no item {args.item!r} in run {run['id']}; --item must name an"
+                " item this run planned"
+            )
+        if owner["state"] != "blocked":
+            raise CliError(
+                f"item {args.item} is {owner['state']!r}, not blocked; there is"
+                " nothing to release"
+            )
+        failures = owner["consecutive_failures"]
+        if args.reset_failures:
+            with conn:
+                conn.execute(
+                    "UPDATE item SET consecutive_failures = 0 WHERE id = ?",
+                    (args.item,),
+                )
+        try:
+            queue.unblock(
+                conn, events_path(root), args.item, reason=f"operator: {args.reason}"
+            )
+        except queue.QueueError as exc:
+            raise CliError(str(exc)) from exc
+        run_id = run["id"]
+    finally:
+        conn.close()
+
+    print(f"released {args.item} in run {run_id}: {args.reason}")
+    if args.reset_failures:
+        print(f"consecutive_failures reset from {failures} to 0")
+    else:
+        print(
+            f"consecutive_failures left at {failures}; the breaker re-parks it"
+            " on the next failure"
+        )
+    print(f"resume with: plimsoll resume {root}")
+    return 0
+
+
 def cmd_progress(args: argparse.Namespace) -> int:
     """The operator's window on a detached run (SPEC.md §7).
 
@@ -692,6 +772,31 @@ def build_parser() -> argparse.ArgumentParser:
         " verify can fail (SPEC.md §3)",
     )
     amd.set_defaults(func=cmd_amend)
+
+    unb = sub.add_parser(
+        "unblock",
+        help="release a parked item on the operator's authority",
+        description="Release an item the breaker parked. Unlike amend-verify"
+        " this takes no evidence, because it changes only whether the item is"
+        " tried again and leaves its verify standing — a released item that"
+        " fails again is re-parked. It does require a reason, recorded on the"
+        " blocked.cleared event: an override nobody has to justify is one"
+        " nobody will remember making.",
+    )
+    unb.add_argument("directory", help="the run's root")
+    unb.add_argument("--item", required=True, help="the i_... id to release")
+    unb.add_argument(
+        "--reason", required=True, help="why this is being released, for the record"
+    )
+    unb.add_argument(
+        "--reset-failures",
+        action="store_true",
+        help="also zero consecutive_failures. Off by default: the breaker is"
+        " cleared by success only (SPEC.md §3), so zeroing it is right only"
+        " when the failures were against something since established wrong or"
+        " fixed.",
+    )
+    unb.set_defaults(func=cmd_unblock)
 
     prog = sub.add_parser("progress", help="what a run has done")
     prog.add_argument("directory")
