@@ -304,3 +304,21 @@ Three things worth carrying:
 - **D3's third amendment site (`SPEC.md:711-712`) now sits inside a paragraph the code implements.** The §5 run-ceiling defaults paragraph is live behaviour as of `4bb4791`: no default, operator-supplied unit and value, a refusal on unit mismatch. D3's amendment note must leave the superseded clause in place and say what we do instead without contradicting that, and it must not be read as re-asking for the startup cap-versus-median check, which D1 deliberately did not implement.
 - The amendment form is already decided in this run's `ASSUMPTIONS.md` and is not the amending items' to reinvent: a short block immediately after the superseded clause, opening with the literal string `Amendment 2026-08-01`, naming the divergence id, citing DIVERGENCES.md. Unchanged from last item: the goal's "684-test suite" is a stale floor (the tree is at 756), and `ruff check` is this project's linter while `ruff format --check` disagrees with essentially the whole codebase.
 
+## 2026-08-01 — i_2e3ff225f5b1 — D1: implement the run ceiling and ceiling.alert (SPEC.md §5) under the recorded assumption that the operator supplies both unit and value explicitly with no default: write run.ceiling_unit and run.ceiling_value, refuse at run creation a unit that disagrees with what bounds.is_metered determines for the run's backend, emit ceiling.alert at each multiple of the value and never stop the run; add tests named so they match -k 'ceiling and (unit or refus or mismatch or no_default)' and -k 'ceiling_alert or (ceiling and (alert or multiple))', with negative controls asserting no alert below the first multiple, no duplicate alert for a multiple already crossed, and that the run continues after an alert; fill the D1 Decision cell in DIVERGENCES.md recording the assumption; commit with 'D1:' in the message, naming any existing test changed because it encoded the old behaviour.
+
+COMMIT done. Item i_2e3ff225f5b1 is closed; worktree clean, nothing staged.
+
+**Note for the next step**
+
+Three commits carry D1, all authored `plimsoll <noreply>`, unsigned (`%G?` = N), hooks disabled:
+
+- `4bb4791` — the fix (`bounds` run-ceiling readers, `lifecycle.check_run_ceiling` as the only `ceiling.alert` writer, `cli`'s two flags plus the both-or-neither and unit-mismatch refusals, 27 new tests, D1 Decision cell).
+- `94a6189` — ledger Status set to `**fixed** 4bb4791`, the two-commit shape D6/D8/D11 used.
+- `24b3827` — this step: the DEVLOG.md entry only, 1 file, +21 −0.
+
+All four verifies re-run on the final tree: 17 on the unit leg, 10 on the alert leg, **756 passed** in the full suite, ledger grep and `D1:` commit count exit 0. The DEVLOG commit touches no code, so the suite result is unchanged from EXECUTE's.
+
+Six of ten divergences are now done. What remains is the four spec amendments: **D2/D3**, **D5**, **D9**. Two things the next item should not re-derive. The amendment form is already fixed by this run's ASSUMPTIONS.md — a short block immediately after the superseded clause, opening with the literal string `Amendment 2026-08-01`, naming the divergence id, citing DIVERGENCES.md — chosen because the fixed opening is greppable. And D3's third site, `SPEC.md:711-712`, now sits inside a §5 paragraph that describes live behaviour as of `4bb4791`: no default, operator-supplied unit and value, a refusal on unit mismatch. The amendment must leave the superseded clause in place and must not read as re-asking for the startup cap-versus-median check, which D1 deliberately left unimplemented because DIVERGENCES.md resolves it as a spec change.
+
+One method note worth keeping: a `-k` leg that selects zero tests beforehand only proves a collection error when you stash the source. Real discrimination here came from mutating the shipped code back to the old behaviour (dropping the ceiling values from the INSERT, removing the dedupe guard) and watching specific assertions fail. Restore from a `/tmp` copy, never `git checkout --`, while the work is uncommitted.
+
