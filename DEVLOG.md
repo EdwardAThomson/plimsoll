@@ -361,3 +361,23 @@ Four things worth carrying. The item said §5 and the clause is in §3, but both
 
 Unchanged from the last two items: the goal's "684-test suite" is a stale floor (765 now), and the full suite takes about 155s, over the default 120s command timeout.
 
+## 2026-08-01 — i_6cd73384e9ce — D3: leave §5's startup check that a cap sits above the observed median in place in SPEC.md and add an amendment note beside it, headed 'Amendment 2026-08-01', citing DIVERGENCES.md, restating the check in wall-clock and iterations for the same reason recorded for D2; fill the D3 Decision cell in DIVERGENCES.md; commit with 'D3:' in the message.
+
+COMMIT done. Item i_6cd73384e9ce is closed; worktree clean, nothing staged. All three verifies re-run on the final tree: 768 passed (765 before, +3 from this item, none weakened, skipped or deleted), the SPEC grep and the ledger grep exit 0, two `D3:` commits in range.
+
+Three commits carry D3, all `plimsoll <noreply>`, unsigned, hooks disabled:
+
+- `2cfd155` — the amendment: an `Amendment 2026-08-01 (D3)` block at `SPEC.md:701-724`, the D3 Decision cell, and three tests appended to `tests/test_spec_amendments.py`.
+- `80ce79f` — ledger Status set to `**amended** 2cfd155`, D2's two-commit shape.
+- this step: the DEVLOG.md entry only, no code.
+
+**The clause is §5's bullet, and D2's was §3's paragraph.** They are the same defect in two positions. The note sits at `SPEC.md:701`, three lines below the bullet at 697-699, which is left byte-for-byte intact. §5 restates the same sentence a third time in the run ceiling's defaults at 751-754, and one note covers that in prose rather than a second note being added: two notes for one decision are two things to keep in step, and the negative control pins the restatement as untouched so the amendment cannot quietly grow to swallow the paragraph. `max_item_cost`'s 3× median is likewise still asked for as written.
+
+**`amendment_defect` was reused, not copied**, exactly as D2 left it: a `D3_CLAUSE` constant (`a cap set below it is a configuration error`, unique in the document) and three tests. Discrimination against the real file was proved rather than assumed, by running the checker over `SPEC.md` with the note paragraph cut and again with the clause line cut, and watching it name the missing half each time. The checker's five synthetic negative controls were not duplicated for D3.
+
+**Two things for D5 and D9, the remaining amendments.** SPEC.md is hard-wrapped mid-phrase, so any assertion about a sentence has to run over whitespace-collapsed text; my first scope control asserted against raw text and failed on a line break, which is a cheap failure to avoid twice. And `**amended**` in the Status column now has three users, so it is a convention rather than a one-off.
+
+**One correction to the record.** EXECUTE made this item's first two commits under the operator's git identity, `EdwardAThomson <30219315+...@users.noreply.github.com>`, which SPEC.md §9's identity table forbids: agent commits are `plimsoll <noreply>` and unsigned, so that agent output is never attributed to the keyholder. COMMIT reset both (nothing was pushed, and this repo writes no remote) and remade them with the harness identity, `--no-gpg-sign` and `core.hooksPath=/dev/null`, which is why the ledger cites `2cfd155` and not the `2c2b547` EXECUTE's own note names. The rewritten tree was diffed against the pre-rewrite tree and differs in exactly one line, the ledger's own hash citation. Later items should set the identity on the commit itself; `git config user.name` in this clone is the operator, so the default is wrong every time.
+
+Unchanged: the goal's "684-test suite" is a stale floor (768 now), and the full suite takes about 130s, over the default 120s command timeout.
+
