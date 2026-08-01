@@ -548,6 +548,27 @@ def _render_closed(
 
     lines.extend(_last_commit_lines(git_root))
     lines.append(_last_verification_line(conn, run_id))
+
+    # A closed run's currency is receipts, not findings, so there is no
+    # findings section here. But a closed run *may* now record a finding, to
+    # justify replacing a verify it proved wrong (`amend-verify`), and the
+    # refusal that used to forbid it argued findings would be "stored where
+    # nothing looks". Counting them is what makes that no longer true.
+    (findings,) = conn.execute(
+        "SELECT COUNT(*) FROM finding WHERE run_id = ?", (run_id,)
+    ).fetchone()
+    if findings:
+        lines.append(
+            f"findings: {findings} recorded (evidence for amendments; see"
+            " FINDINGS.md)"
+        )
+    (amendments,) = conn.execute(
+        "SELECT COUNT(*) FROM verify_cmd v JOIN item i ON i.id = v.item_id"
+        " WHERE i.run_id = ? AND v.supersedes IS NOT NULL",
+        (run_id,),
+    ).fetchone()
+    if amendments:
+        lines.append(f"verifies amended: {amendments} (superseded ones kept)")
     return "\n".join(lines) + "\n"
 
 

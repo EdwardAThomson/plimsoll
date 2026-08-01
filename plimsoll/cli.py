@@ -425,17 +425,29 @@ def cmd_finding(args: argparse.Namespace) -> int:
                 f"run {run['id']} already ended ({run['end_reason']}); a finished"
                 " run's ledger is history, not a place to write"
             )
-        if run["mode"] != "open":
-            # Not a formality: findings are the open-mode currency (SPEC.md
-            # §7). A closed run's evidence is its receipts, and its progress
-            # rendering never reads the finding table, so a finding recorded
-            # here would be stored where nothing looks, which is worse than a
-            # refusal because it looks like it worked.
-            raise CliError(
-                f"run {run['id']} is a closed run; findings are the open-mode"
-                " currency (SPEC.md §7). A closed run records evidence as"
-                " receipts against its checklist items"
-            )
+        # A closed run may record a finding. It could not until 2026-08-01, and
+        # the refusal's own reasoning is what retired it: "a closed run's
+        # progress rendering never reads the finding table, so a finding
+        # recorded here would be stored where nothing looks". Both halves of
+        # that stopped being true. `findings.write_findings` regenerates
+        # FINDINGS.md on every insert regardless of mode, so it was always
+        # visible on disk; and `amend.amend_verify` now reads the finding table
+        # to decide whether a verify may be replaced.
+        #
+        # That second one is why the refusal had to go rather than merely being
+        # inaccurate. The amendment gate requires an established finding naming
+        # the verify. With findings refused on closed runs, the correction path
+        # was unreachable on precisely the kind of run the July 33-against-29
+        # incident happened on: a closed run, blocked at the retry limit, with
+        # the code correct and the test wrong. Run r_b2c588921361 hit it again
+        # on 2026-08-01. Built, tested, and unreachable from the one place that
+        # needed it is this codebase's signature failure, and this was it in
+        # the machinery meant to fix an instance of it.
+        #
+        # What stays true is the doctrine: on a closed run a finding is not
+        # progress. Receipts are what a checklist item earns, `progress` still
+        # renders no findings section for a closed run, and a finding here
+        # exists to justify an amendment, not to report work.
         if args.item is not None:
             owner = conn.execute(
                 "SELECT run_id FROM item WHERE id = ?", (args.item,)

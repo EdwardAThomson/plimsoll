@@ -269,16 +269,23 @@ def test_the_finding_recorded_event_is_emitted(tmp_path):
 # --- refusals -----------------------------------------------------------------
 
 
-def test_a_closed_run_refuses_findings(tmp_path, capsys):
-    """Findings are the open-mode currency (SPEC.md §7).
+def test_a_closed_run_accepts_findings_since_amendments_need_them(tmp_path):
+    """This test asserted the opposite until 2026-08-01, and it was wrong.
 
-    A closed run's progress rendering never reads the finding table, so a row
-    stored here would go where nothing looks while reporting success.
+    The refusal it encoded reasoned that "a closed run's progress rendering
+    never reads the finding table, so a row stored here would go where nothing
+    looks". `write_findings` regenerates FINDINGS.md on every insert whatever
+    the mode, so it was always on disk; and `amend.amend_verify` now reads the
+    table to decide whether a verify may be replaced. With the refusal in
+    place, the correction path was unreachable on closed runs — the exact kind
+    of run the July 33-against-29 incident and run r_b2c588921361 both died on.
+
+    Full coverage of the closed-run path is in test_closed_run_amendment.py;
+    this keeps the assertion here honest rather than deleted.
     """
     _mk_run(tmp_path, mode="closed")
-    assert _established(tmp_path) == 1
-    assert "closed run" in capsys.readouterr().err
-    assert _findings(tmp_path) == []
+    assert _established(tmp_path) == 0
+    assert len(_findings(tmp_path)) == 1
 
 
 def test_a_finished_run_refuses_findings(tmp_path, capsys):
