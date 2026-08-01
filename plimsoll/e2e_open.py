@@ -200,8 +200,8 @@ def _run(project: Path) -> None:
 
         backend = FauxBackend(script=_phase1_script())
         interp = interpret(
-            PROMPT, inventory, backend,
-            run_id=RUN_ID, root=project, generated_at=GENERATED_AT,
+            PROMPT, inventory, backend, conn,
+            run_id=RUN_ID, root=project, generated_at=GENERATED_AT, recorded_at=NOW,
         )
         _check(interp.mode == "open", "spec must classify the run open")
         _assert_stamped(project, "SPEC.md")
