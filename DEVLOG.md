@@ -268,3 +268,18 @@ Three things worth carrying:
 - A `-k` verify leg is not automatically discriminating. This item's leg matched four pre-existing passing tests before any work, because `test_exhausted.py`'s filename supplies "exhaust", so it passed on the unmodified tree. Discrimination was proved by stashing `plimsoll/` and confirming the two new positive tests fail. Check what a `-k` leg already selects rather than assuming it starts empty.
 - Unchanged from last item: the goal's "684-test suite" is a stale floor (tree is at 720), and `ruff check` is this project's linter while `ruff format --check` disagrees with essentially the whole codebase.
 
+## 2026-08-01 — i_fb51c4e5259b — D8: insert assumption rows into the assumption table at INTERPRET and render ASSUMPTIONS.md from the table rather than an in-memory tuple, mirroring what findings.py does for FINDINGS.md (SCHEMA.md §1 and §2); add tests named so they match -k 'assumption and (table or row or render or writer)' asserting rows are queryable after INTERPRET and that the rendered file agrees with the table's contents, with a negative control asserting an empty table renders no rows; fill the D8 Decision cell in DIVERGENCES.md; commit with 'D8:' in the message, naming any existing test changed because it encoded the old behaviour.
+
+Nothing to commit: the work landed during EXECUTE and the worktree is clean.
+
+**Note for the next step**
+
+D8 is complete and committed at `feeaf48` (worktree clean, nothing staged).
+
+- `859be79` — the fix: new `plimsoll/assumptions.py` (mechanical `a_` id, validate → insert → `assumption.recorded` → whole-file stamped re-render, mirroring `findings.py`); `interpret()` takes `conn` positionally and `recorded_at` as a keyword and inserts one row per decided ambiguity, gaps included, before rendering ASSUMPTIONS.md from the table; `findings._field` promoted to public `field_lines` and shared; the tuple renderer deleted; `cli.cmd_run` and the three e2e drivers updated; D8 Decision cell filled; 9 new tests in `tests/test_interpret.py::TestAssumptionTable`.
+- `feeaf48` — ledger Status cell set to `**fixed** 859be79`, the same two-commit shape D6 and D11 used.
+
+All four verifies pass on this tree: 9 selected tests, 729 in the full suite (up from 720, none weakened or skipped), ledger grep exit 0, two `D8:` commits in range. No migration or event-registry change was needed, so `tests/test_schema.py` and `tests/test_events.py` are untouched.
+
+Carry forward for whoever takes D1: it also edits `cli.cmd_run` (two new `--ceiling-*` arguments plus two `_insert_run_row` columns), which is the one function D8 and D1 share. D8 added a `conn` argument and a `recorded_at=now` line to the `interpret(...)` call there; expect to rebase over it rather than around it. Also worth knowing that `assumption.recorded` now precedes `run.started` in the event stream, so D1's ceiling reporting in `run.started` is no longer the run's first event.
+
