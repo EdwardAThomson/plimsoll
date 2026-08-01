@@ -22,17 +22,20 @@ property that keeps it worth reading.
 from __future__ import annotations
 
 import json
+import subprocess
 
 import pytest
 
-from plimsoll import blocked, lifecycle
+from plimsoll import blocked, lifecycle, loop
 from plimsoll.db import open_db
 from plimsoll.events import events_path
-from plimsoll.faux_backend import FauxBackend
+from plimsoll.faux_backend import FauxBackend, text_response, tool_call_response
 from plimsoll.progress import render_progress
+from plimsoll.survey import parse_stamp
 
 RUN_ID = "r_1234567890ab"
 NOW = 1_753_747_200
+LOOP_ITEM = "i_aaaaaaaaaaaa"
 
 
 @pytest.fixture
@@ -270,3 +273,173 @@ class TestTheLedger:
             "## What the verify said",
             "## Waiting on a parked item",
         ]
+
+
+# --- D6: the two per-item paths SPEC.md §7 names ----------------------------
+#
+# Everything above drives the *run's* ending: the queue empties, `run_loop`
+# takes its "nothing ready, not everything done" exit, and `_record_exhausted`
+# writes the file. SPEC.md §7's artifact table asks for BLOCKED.md "on exit 2
+# or attempt exhaustion" too — both of which happen to a single item while the
+# run carries on, and neither of which wrote anything. On an open run, whose
+# queue may never empty, that is the difference between a legible park and a
+# silent one.
+#
+# These drive `loop.run_item` in a real git repo rather than assembling the
+# blocked state by hand, because the whole claim is about *who calls the
+# writer*: a fixture that sets `state='blocked'` itself would pass against the
+# unfixed loop.
+
+
+@pytest.fixture
+def repo(tmp_path):
+    """A tmp git repo with its own identity — never the global config's."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _git(root, "init", "-q")
+    _git(root, "config", "user.name", "blocked-test")
+    _git(root, "config", "user.email", "blocked-test@example.invalid")
+    _git(root, "config", "commit.gpgsign", "false")
+    (root / "README.md").write_text("hello repo\n", encoding="utf-8")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "initial")
+    return root
+
+
+@pytest.fixture
+def loop_db(tmp_path):
+    """State store in a sibling dir, so `git add -A` never sweeps the db."""
+    state = tmp_path / "state"
+    conn = open_db(state)
+    with conn:
+        conn.execute(
+            "INSERT INTO run (id, prompt, mode, goal, disposition, backend, model,"
+            " started_at) VALUES (?, 'p', 'open', 'build the thing', 'create',"
+            " 'faux', 'faux-1', ?)",
+            (RUN_ID, NOW),
+        )
+    yield conn, events_path(state)
+    conn.close()
+
+
+def _git(root, *args):
+    return subprocess.run(
+        ["git", "-C", str(root), *args], capture_output=True, text=True, check=True
+    ).stdout
+
+
+def _loop_item(conn, *, verify, statement="write out.txt", max_retries=None):
+    with conn:
+        conn.execute(
+            "INSERT INTO item (id, run_id, ordinal, statement, kind, owner, state,"
+            " max_retries, consecutive_failures, frozen, created_at)"
+            " VALUES (?, ?, 0, ?, 'build', 'agent', 'ready', ?, 0, 0, ?)",
+            (LOOP_ITEM, RUN_ID, statement, max_retries, NOW),
+        )
+        conn.execute(
+            "INSERT INTO verify_cmd (id, item_id, command, timeout_s)"
+            " VALUES (?, ?, ?, 60)",
+            (f"v_{LOOP_ITEM}_0", LOOP_ITEM, verify),
+        )
+        conn.execute("UPDATE item SET frozen = 1 WHERE run_id = ?", (RUN_ID,))
+
+
+def _two_steps(n=1):
+    """PREPARE note + EXECUTE note, n times: enough to reach the verify."""
+    return FauxBackend(
+        script=[text_response("note"), text_response("did nothing")] * n
+    )
+
+
+def _writes_out_txt():
+    """The clean item: PREPARE, EXECUTE writes out.txt, its reply, COMMIT."""
+    return FauxBackend(
+        script=[
+            text_response("note: write out.txt"),
+            tool_call_response(
+                [("write_file", {"path": "out.txt", "content": "built\n"})]
+            ),
+            text_response("wrote out.txt"),
+            text_response("summary: out.txt added"),
+        ]
+    )
+
+
+class TestThePerItemPaths:
+    def test_exit_2_writes_blocked_md_naming_what_is_owed(self, repo, loop_db):
+        """SPEC.md §7: "on exit 2". The item parks sticky waiting on a command
+        nobody has run; the file is the only artifact that says which one."""
+        conn, path = loop_db
+        _loop_item(conn, verify="exit 2", statement="needs an API key")
+
+        state = loop.run_item(conn, path, LOOP_ITEM, _two_steps(), repo, now=NOW)
+
+        assert state == "blocked"
+        text = (repo / "BLOCKED.md").read_text(encoding="utf-8")
+        assert "needs an API key" in text
+        assert "preconditions unmet (exit 2): exit 2" in text
+        assert "- block_kind: sticky" in text
+        # Ours, not a human's: the §2 stamp is what the harness's own reader
+        # uses to decide it may regenerate this file later.
+        assert parse_stamp(text) is not None
+
+    def test_exhausting_the_attempts_writes_blocked_md_with_the_ladder(
+        self, repo, loop_db
+    ):
+        """SPEC.md §3's bounds table: "2 attempts, then BLOCKED.md". The first
+        failure is not the ending — it goes back to `ready` for the retry, and
+        writing the file there would report a park that has not happened."""
+        conn, path = loop_db
+        _loop_item(conn, verify="false")
+        backend = _two_steps(2)
+
+        first = loop.run_item(conn, path, LOOP_ITEM, backend, repo, now=NOW)
+        assert first == "ready"
+        assert not (repo / "BLOCKED.md").exists()
+
+        second = loop.run_item(conn, path, LOOP_ITEM, backend, repo, now=NOW + 10)
+
+        assert second == "blocked"
+        text = (repo / "BLOCKED.md").read_text(encoding="utf-8")
+        assert "retry limit reached (2/2): verify failed (1): false" in text
+        assert "- block_kind: dependency" in text
+        assert parse_stamp(text) is not None
+
+    def test_a_clean_item_that_neither_exits_2_nor_exhausts_writes_no_blocked_md(
+        self, repo, loop_db
+    ):
+        """The negative control, and the guard against widening the trigger.
+        An item that ticks owes nothing, and a BLOCKED.md that appears on a
+        healthy run is the same wallpaper as an alarm that always fires."""
+        conn, path = loop_db
+        _loop_item(conn, verify="test -f out.txt")
+
+        state = loop.run_item(
+            conn, path, LOOP_ITEM, _writes_out_txt(), repo, now=NOW
+        )
+
+        assert state == "done"
+        assert not (repo / "BLOCKED.md").exists()
+
+    def test_a_human_authored_blocked_md_survives_the_exit_2_park(
+        self, repo, loop_db
+    ):
+        """And the park still lands. This is a live path, not a defensive one:
+        `audit._append_blocked` writes doc-audit findings to this same file
+        unstamped, so any audited run reaches the park with a file the writer
+        is obliged to refuse. Refusing must cost the park nothing — the item
+        row and `blocked.raised` are the durable record."""
+        conn, path = loop_db
+        _loop_item(conn, verify="exit 2")
+        (repo / "BLOCKED.md").write_text("# my own notes\n", encoding="utf-8")
+
+        state = loop.run_item(conn, path, LOOP_ITEM, _two_steps(), repo, now=NOW)
+
+        assert state == "blocked"
+        assert (repo / "BLOCKED.md").read_text(encoding="utf-8") == "# my own notes\n"
+        item_state, kind = conn.execute(
+            "SELECT state, block_kind FROM item WHERE id = ?", (LOOP_ITEM,)
+        ).fetchone()
+        assert (item_state, kind) == ("blocked", "sticky")
+        raised = _events_of(conn, "blocked.raised")
+        assert raised[0]["owed"] == "exit 2"

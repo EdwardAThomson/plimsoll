@@ -219,9 +219,7 @@ def _record_exhausted(
 
 
 def _stamp_time(now: float) -> str:
-    from datetime import UTC, datetime
-
-    return datetime.fromtimestamp(now, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return blocked.stamp_time(now)
 
 
 def _drive_batch(

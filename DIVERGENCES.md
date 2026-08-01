@@ -44,7 +44,7 @@ rather than one to invent.
 | D3 | §5's startup check that a cap sits above the observed median is absent | open | fix spec | | |
 | D4 | §3/§5's stall signal never reached `progress` | **fixed** `d53cbd4` | — | done | |
 | D5 | §7's `LATER.md` scope tripwire has no writer | open | fix spec | | |
-| D6 | §3/§7's `BLOCKED.md` is not written on exit 2 or attempt exhaustion | **partly fixed** `d53cbd4` | fix code | | |
+| D6 | §3/§7's `BLOCKED.md` is not written on exit 2 or attempt exhaustion | **partly fixed** `d53cbd4` | fix code | Both paths now re-render the whole file through the same `blocked.write_blocked` the queue-exhaustion path already used, never appending: the document is a rendering of the item table, so two parks in one run leave one file rather than two halves that can disagree with each other and with the database. The trigger is the recorder's return value, hung off `run_item` because `queue` is a pure state machine that never learns the worktree root — and only the recorder knows a park happened, since `record_failure` returns `blocked` at the ladder's limit and `ready` on every attempt before it. Deliberately narrow: `record_halt` and `record_auth_blocked` also park an item and still write nothing, because the audit named exit 2 and attempt exhaustion and widening the trigger silently is how a rule stops meaning what it says. Two consequences worth having on record. The doc audit appends findings to this same file unstamped, so the writer's refusal is a live path rather than a defensive one, and it is swallowed exactly as `lifecycle._record_exhausted` swallows it: the park is already durable in the item row and `blocked.raised`, and writing a file must never be what stops an item being parked. And a mid-run file is uncommitted, so the next retried item's `git clean -fd` can take it — acceptable because the render is whole-file and idempotent, so the next park or the run's own ending restores it. | |
 | D7 | `DEVLOG.md` is written unstamped, and the harness's own writer then refuses it | **fixed** `8ff6326` | fix code | The append now goes through the same §2 discipline as `findings.py` and `blocked.py`: the stamp is written when the file is created and the writer refuses a file `survey.parse_stamp` does not accept, since an unstamped log is somebody's hand-written one. Two departures the append-only shape forces. The stamp is written once rather than per entry, so it carries the run that started the log and not the run appending today, which is the honest reading of a file that outlives any one run. And `regenerable: false`, because the log is model prose about work already committed and no table can rebuild it — the field says whether a run may recreate the file, and here it may not. The refusal is caught in the loop and recorded on the same §3 ladder as a missing entry rather than raised out of `run_item`: finding a human-authored `DEVLOG.md` is a fact about the project, not a crash. | |
 | D8 | The `assumption` table has no writer; `ASSUMPTIONS.md` renders from memory | open | fix code | | |
 | D9 | §12's `llm-backends` transport seam is unused; the harness drives the SDK | open | fix spec | | |
@@ -70,10 +70,12 @@ step's `read_file` tool reads `.env` in the harness process, consulting nothing
 in `safety`, while `safety.sandboxed_argv` masks that same file for shell
 commands. The masking exists; one door was left open.
 
-**D6** is now half done. `blocked.py` writes `BLOCKED.md` when the queue runs
-out of runnable work. The two paths the audit actually named, exit 2 and
-per-item attempt exhaustion, still write nothing, and an item can park on
-either while the run carries on.
+**D6** was half done: `blocked.py` wrote `BLOCKED.md` when the queue ran out of
+runnable work, while the two paths the audit actually named, exit 2 and
+per-item attempt exhaustion, wrote nothing and an item could park on either
+while the run carried on. Both now go through the same writer. On an open run,
+whose queue may never empty, that is the difference between a park an operator
+can read today and one they read whenever the run happens to end.
 
 **D8** is the same shape as the bug that cost run `r_5568723a3f33` most of its
 early effort: a table with a renderer and no writer. `ASSUMPTIONS.md` is what

@@ -32,6 +32,20 @@ from plimsoll.survey import parse_stamp
 BLOCKED_FILENAME = "BLOCKED.md"
 
 
+def stamp_time(now: float) -> str:
+    """Epoch → the §2 stamp's ``%Y-%m-%dT%H:%M:%SZ``.
+
+    Public because there are now two callers on two different endings — the
+    run's queue exhaustion in `lifecycle`, and the per-item parks in `loop` —
+    and a third private copy of the same three lines is how two writers of one
+    document come to stamp it two ways. `now` stays a parameter all the way
+    down: nothing here reads a clock.
+    """
+    from datetime import UTC, datetime
+
+    return datetime.fromtimestamp(now, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _rows(conn: sqlite3.Connection, sql: str, params: tuple) -> list[sqlite3.Row]:
     """Row access by name, whatever the caller's connection was configured for.
 
