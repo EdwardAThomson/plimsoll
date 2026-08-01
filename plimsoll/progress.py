@@ -286,8 +286,56 @@ def _stall_is_current(conn: sqlite3.Connection, run_id: str) -> bool:
     return stall_seq is not None and (result_seq is None or result_seq < stall_seq)
 
 
-def _header(run: sqlite3.Row, root: str | None, now: float) -> list[str]:
-    lines = [f"run {run['id']} ({run['mode']})", f"goal: {run['goal']}"]
+GOAL_PREVIEW_CHARS = 240
+STATEMENT_PREVIEW_CHARS = 110
+CLAIM_PREVIEW_CHARS = 160
+
+
+def _clip(text: str, limit: int, full: bool) -> str:
+    """One line of it, or all of it under --full."""
+    text = " ".join(text.split())
+    if full or len(text) <= limit:
+        return text
+    return text[:limit].rsplit(" ", 1)[0] + "…"
+
+# How many findings the compact view shows. The recent ones are the ones that
+# tell you whether the run is still moving; the whole ledger is what
+# FINDINGS.md is for.
+RECENT_FINDINGS = 5
+
+
+def _tail(rows: list, full: bool, lines: list[str]) -> list:
+    """The last few rows, or all of them under --full.
+
+    Announces what it dropped. A silent cap reads as "that is everything",
+    which is the same class of lie as a fabricated denominator: the operator
+    cannot tell a short list from a truncated one.
+    """
+    if full or len(rows) <= RECENT_FINDINGS:
+        return rows
+    lines.append(f"  … {len(rows) - RECENT_FINDINGS} earlier (--full, or FINDINGS.md)")
+    return rows[-RECENT_FINDINGS:]
+
+
+def _goal_line(goal: str, full: bool) -> str:
+    """The goal verbatim, or its first sentence-ish worth.
+
+    An INTERPRET-written goal runs to a solid paragraph — the comparison run's
+    is 1,400 characters — and it is identical every time you look. Printed in
+    full on every check it drives the two things that actually change, the
+    finding count and the frontier, off the top of the terminal.
+    """
+    goal = goal.strip()
+    if full or len(goal) <= GOAL_PREVIEW_CHARS:
+        return f"goal: {goal}"
+    cut = goal[:GOAL_PREVIEW_CHARS].rsplit(" ", 1)[0]
+    return f"goal: {cut}… (--full for all {len(goal)} chars)"
+
+
+def _header(
+    run: sqlite3.Row, root: str | None, now: float, full: bool = True
+) -> list[str]:
+    lines = [f"run {run['id']} ({run['mode']})", _goal_line(run["goal"], full)]
     lines.append(f"started: {_fmt_ts(run['started_at'])}")
     if run["ended_at"] is not None:
         lines.append(f"ended: {_fmt_ts(run['ended_at'])} ({run['end_reason']})")
@@ -348,9 +396,10 @@ def _render_closed(
     now: float,
     git_root: str | None,
     alive: bool | None = None,
+    full: bool = False,
 ) -> str:
     run_id = run["id"]
-    lines = _alarms(conn, run, alive) + _header(run, git_root, now)
+    lines = _alarms(conn, run, alive) + _header(run, git_root, now, full)
     lines.append("")
 
     items = _rows(
@@ -424,11 +473,12 @@ def _render_open(
     now: float,
     root: str | None = None,
     alive: bool | None = None,
+    full: bool = False,
 ) -> str:
     # No done/total, no percentage, no estimate anywhere in this rendering:
     # the denominator is invented by the thing being measured (SPEC §7).
     run_id = run["id"]
-    lines = _alarms(conn, run, alive) + _header(run, root, now)
+    lines = _alarms(conn, run, alive) + _header(run, root, now, full)
     lines.append("")
 
     # Superseded findings are excluded from both lists rather than rendered
@@ -450,11 +500,12 @@ def _render_open(
         (run_id, run_id),
     )
     if established:
-        lines.append("established:")
-        for f in established:
-            lines.append(f"  - {f['claim']}")
-            lines.append(f"    obtained by: {f['obtained_by']}")
-            lines.append(f"    evidence: {f['evidence']}")
+        lines.append(f"established: {len(established)}")
+        for f in _tail(established, full, lines):
+            lines.append(f"  - {_clip(f['claim'], CLAIM_PREVIEW_CHARS, full)}")
+            if full:
+                lines.append(f"    obtained by: {f['obtained_by']}")
+                lines.append(f"    evidence: {f['evidence']}")
     else:
         lines.append("established: nothing yet")
 
@@ -467,10 +518,11 @@ def _render_open(
         (run_id, run_id),
     )
     if ruled_out:
-        lines.append("ruled out:")
-        for f in ruled_out:
-            lines.append(f"  - {f['claim']}")
-            lines.append(f"    obstruction: {f['obstruction']}")
+        lines.append(f"ruled out: {len(ruled_out)}")
+        for f in _tail(ruled_out, full, lines):
+            lines.append(f"  - {_clip(f['claim'], CLAIM_PREVIEW_CHARS, full)}")
+            if full:
+                lines.append(f"    obstruction: {f['obstruction']}")
     else:
         lines.append("ruled out: nothing yet")
 
@@ -492,13 +544,14 @@ def _render_open(
         (run_id, *_TERMINAL_STATES),
     )
     if frontier:
-        lines.append("frontier:")
+        lines.append(f"frontier: {len(frontier)}")
         for i in frontier:
+            statement = _clip(i["statement"], STATEMENT_PREVIEW_CHARS, full)
             lines.append(
-                f"  - #{i['ordinal']} {i['statement']}"
+                f"  - #{i['ordinal']} {statement}"
                 f"{_stale_suffix(i['state'], alive)}"
             )
-            if i["bears_on"]:
+            if full and i["bears_on"]:
                 lines.append(f"    bears on goal: {i['bears_on']}")
     else:
         lines.append("frontier: empty")
@@ -541,6 +594,7 @@ def render_progress(
     *,
     now: float | None = None,
     git_root: str | None = None,
+    full: bool = False,
 ) -> str:
     """Render the latest run's progress report, dispatching on ``run.mode``.
 
@@ -554,16 +608,18 @@ def render_progress(
     run = _latest_run(conn)
     alive = None if git_root is None else loop_liveness(run, git_root, now)[0]
     if run["mode"] == "open":
-        return _render_open(conn, run, now, git_root, alive)
-    return _render_closed(conn, run, now, git_root, alive)
+        return _render_open(conn, run, now, git_root, alive, full)
+    return _render_closed(conn, run, now, git_root, alive, full)
 
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    if len(argv) != 1:
-        print("usage: python -m plimsoll.progress <root>", file=sys.stderr)
+    full = "--full" in argv
+    positional = [a for a in argv if a != "--full"]
+    if len(positional) != 1:
+        print("usage: python -m plimsoll.progress <root> [--full]", file=sys.stderr)
         return 1
-    root = argv[0]
+    root = positional[0]
     path = db_path(root)
     # Fail loudly (SPEC §7): a monitor that cannot reach the state it watches
     # is a failed monitor, not a quiet one.
@@ -572,7 +628,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     conn = open_db(root)
     try:
-        report = render_progress(conn, git_root=root)
+        report = render_progress(conn, git_root=root, full=full)
     except LookupError as exc:
         print(f"progress: FAIL — {exc} ({path})", file=sys.stderr)
         return 1

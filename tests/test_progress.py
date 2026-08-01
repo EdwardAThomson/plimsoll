@@ -218,7 +218,9 @@ class TestClosedRendering:
 
 class TestOpenRendering:
     def test_goal_verbatim_and_findings(self, open_db_fixture):
-        out = render_progress(open_db_fixture, now=NOW)
+        # --full: this asserts the whole ledger, which is what --full is for.
+        # The compact default is covered by TestCompactRendering below.
+        out = render_progress(open_db_fixture, now=NOW, full=True)
         assert "(open)" in out
         assert "goal: find why the bridge resonates" in out
         assert "the two modes are coupled" in out
@@ -227,7 +229,7 @@ class TestOpenRendering:
         assert "obstruction: reproduced in still air" in out
 
     def test_frontier_with_bears_on(self, open_db_fixture):
-        out = render_progress(open_db_fixture, now=NOW)
+        out = render_progress(open_db_fixture, now=NOW, full=True)
         assert "#2 do i_2 (ready)" in out
         assert "bears on goal: tests the damper hypothesis" in out
         assert "#3 do i_3 (blocked)" in out
@@ -564,3 +566,67 @@ def test_open_mode_frontier_marks_stale_states_too(tmp_path):
         assert "DEAD" in out
     finally:
         conn.close()
+
+
+class TestCompactRendering:
+    """The default view: what changed, not the whole ledger.
+
+    An INTERPRET-written goal is a solid paragraph, identical on every check,
+    and a long-running open run accumulates dozens of findings whose evidence
+    fields hold pasted command output. Printed in full on every look, the two
+    things that actually move — the finding count and the frontier — end up
+    off the top of the terminal. This is a reading of the same data, not a
+    different set of facts: nothing here is an estimate, and there is still no
+    percentage anywhere.
+    """
+
+    def test_the_goal_is_clipped_but_says_so(self, open_db_fixture):
+        long_goal = "find why the bridge resonates " * 20
+        with open_db_fixture:
+            open_db_fixture.execute(
+                "UPDATE run SET goal = ?", (long_goal,)
+            )
+        out = render_progress(open_db_fixture, now=NOW)
+        assert "--full for all" in out
+        assert len(out.split("\n")[1]) < 320
+
+    def test_a_short_goal_is_not_clipped(self, open_db_fixture):
+        """Negative control: the marker must mean something. Most goals are
+        short enough to print whole, and a permanent '…' would train the
+        operator to ignore it."""
+        out = render_progress(open_db_fixture, now=NOW)
+        assert "goal: find why the bridge resonates" in out
+        assert "--full for all" not in out
+
+    def test_findings_show_claims_without_their_evidence(self, open_db_fixture):
+        out = render_progress(open_db_fixture, now=NOW)
+        assert "the two modes are coupled" in out
+        assert "obtained by:" not in out
+        assert "evidence:" not in out
+
+    def test_the_counts_are_reported(self, open_db_fixture):
+        """The number is the thing you check on a run you are waiting for."""
+        out = render_progress(open_db_fixture, now=NOW)
+        assert "established: 1" in out
+        assert "ruled out: 1" in out
+        assert "frontier: 2" in out
+
+    def test_full_restores_everything(self, open_db_fixture):
+        out = render_progress(open_db_fixture, now=NOW, full=True)
+        assert "obtained by: pytest tests/test_modes.py" in out
+        assert "bears on goal: tests the damper hypothesis" in out
+
+    def test_the_alarms_survive_the_compact_view(self, open_db_fixture):
+        """The one thing that must never be summarised away."""
+        from plimsoll.events import append_event, events_path
+
+        path = events_path(":memory:")  # unused: the table write is what counts
+        append_event(
+            open_db_fixture,
+            path,
+            RUN_ID,
+            "stall.detected",
+            data={"window": 3, "items_since_result": 9, "tried": []},
+        )
+        out = render_progress(open_db_fixture, now=NOW)
+        assert out.startswith("STALLED")

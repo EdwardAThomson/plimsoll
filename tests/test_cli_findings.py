@@ -101,7 +101,10 @@ def _progress(root) -> str:
     try:
         # git_root=None: this asserts on the finding lines, and probing a pid
         # file and a repo that do not exist here would only add noise.
-        return render_progress(conn, now=NOW + 3600)
+        # full=True: these follow a finding all the way into the operator's
+        # window, including its evidence and route, which the compact default
+        # deliberately omits.
+        return render_progress(conn, now=NOW + 3600, full=True)
     finally:
         conn.close()
 

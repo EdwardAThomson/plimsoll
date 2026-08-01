@@ -381,7 +381,11 @@ def _run(project: Path) -> None:
         )
 
         # The open progress rendering: sections, the window, and no fraction.
-        report = render_progress(conn, now=NOW, git_root=str(project))
+        # full=True: this asserts the §7 sections are all present with their
+        # evidence and obstructions. The compact default is a reading of the
+        # same rows for an operator checking a live run, not a different set
+        # of facts, and it is covered in tests/test_progress.py.
+        report = render_progress(conn, now=NOW, git_root=str(project), full=True)
         for needle in (
             "established:",
             ESTABLISHED_CLAIM,

@@ -538,7 +538,7 @@ def cmd_progress(args: argparse.Namespace) -> int:
     from plimsoll import progress
 
     root = Path(args.directory).expanduser().resolve()
-    return progress.main([str(root)])
+    return progress.main([str(root)] + (["--full"] if args.full else []))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -684,6 +684,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     prog = sub.add_parser("progress", help="what a run has done")
     prog.add_argument("directory")
+    prog.add_argument(
+        "--full",
+        action="store_true",
+        help="the whole ledger: every finding with its evidence and route, the"
+        " goal verbatim, and each frontier item's bears-on. The default shows"
+        " what changed since you last looked.",
+    )
     # No --run-id: `render_progress` reports the latest run in the database and
     # takes no run selector, so the flag advertised a capability that did not
     # exist. It never worked — the command raised before reaching it.
