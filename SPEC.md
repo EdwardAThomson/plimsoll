@@ -939,6 +939,22 @@ nothing appears in two of them:
 | `DEVLOG.md` | what happened, dated | loop, per iteration |
 | `FINDINGS.md` | what the inquiry items established, with evidence | loop, per inquiry item |
 
+**Amendment 2026-08-01 (D5).** Source: `DIVERGENCES.md`, row D5. The
+`LATER.md` row above stands as written except in its last column: the file is
+maintained by the operator, not written by the loop. Only that row changes.
+`ASSUMPTIONS.md` is still written at INTERPRET, `BLOCKED.md` still by the
+harness on exit 2 or attempt exhaustion, `DEVLOG.md` still per iteration, and
+the paragraph below saying what `LATER.md` is for keeps its full force: the
+tripwire is still the tripwire, and only the hand on it changes. Two reasons,
+and the second is why this is an amendment rather than deferred work. Hand
+maintenance has worked throughout, so a writer would be replacing something
+that already does the job. And the entries in it are judgements about scope,
+whether a thing the run wants to build is traceable to a checklist item or is
+creep, which is the kind of judgement the operator should be making; a loop
+ruling on its own scope is ruling on what its own definition of done leaves
+out, which is the drift §1's frozen checklist exists to stop. Nothing in the
+code changed for D5: the operator asked for a spec amendment.
+
 `FINDINGS.md` is empty on a pure build run and is the deliverable on a research
 one. Each entry carries the claim, the evidence, and how the evidence was
 obtained — the last of which is what its receipt verified. A claim without a

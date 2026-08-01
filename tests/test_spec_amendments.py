@@ -155,6 +155,62 @@ def test_d3_amendment_leaves_the_run_ceiling_restatement_alone():
     assert "`max_item_cost` at 3× the running median item" in spec
 
 
+# D5: §7's operator-files table, whose last column says the loop writes
+# `LATER.md`. The superseded part is that one cell, so the anchor is the row
+# and not the tripwire paragraph below it, which the amendment leaves standing.
+D5_CLAUSE = "| `LATER.md` | what was in scope creep's way |"
+
+
+def test_d5_later_writer_clause_survives_its_amendment():
+    """The superseded row is still in SPEC.md and carries a dated note."""
+    assert amendment_defect(SPEC.read_text(encoding="utf-8"), D5_CLAUSE, "D5") is None
+
+
+def test_d5_amendment_says_operator_maintained_and_why():
+    """Both recorded reasons have to be in the note, not just the verdict.
+
+    DIVERGENCES.md's row gives an empirical reason (hand maintenance has
+    worked) and a principled one (a scope judgement is the operator's to
+    make). The second is why this was amended rather than deferred, so a note
+    carrying only the first would lose the part that settled it.
+    """
+    # Unwrapped: the note is hard-wrapped like the rest of SPEC.md and these
+    # phrases straddle line breaks.
+    note = " ".join(amendment_note(SPEC.read_text(encoding="utf-8"), D5_CLAUSE).split())
+    assert "maintained by the operator, not written by the loop" in note
+    assert "Hand maintenance has worked throughout" in note
+    assert "judgements about scope" in note
+    assert "the operator should be making" in note
+
+
+def test_d5_amendment_leaves_the_other_rows_and_the_tripwire_alone():
+    """Negative control on scope: one cell of one row is superseded, not the
+    table and not the paragraph explaining what the file is for.
+
+    The note sits within `NEAR_LINES` of every row in the table, so nothing but
+    this assertion distinguishes an amendment to `LATER.md`'s writer from one
+    that quietly took the other four writers with it. The three cells named
+    here are the ones D8, D6 and D7 fixed code to honour, and the tripwire
+    sentence is what `LATER.md` is still for.
+    """
+    spec = SPEC.read_text(encoding="utf-8")
+    for row in (
+        "| `ASSUMPTIONS.md` | what it decided the prompt meant"
+        " | loop, at INTERPRET, once |",
+        "| `BLOCKED.md` | what needs a human, and why"
+        " | harness, on exit 2 or attempt exhaustion |",
+        "| `DEVLOG.md` | what happened, dated | loop, per iteration |",
+    ):
+        assert row in spec, f"the amendment took {row!r} with it"
+    # Unwrapped for the same reason as above: the sentence is hard-wrapped.
+    unwrapped = " ".join(spec.split())
+    assert (
+        "`LATER.md` is the scope tripwire: anything the loop wants to build"
+        " that is not traceable to a checklist item goes here instead of into"
+        " the diff." in unwrapped
+    )
+
+
 # Negative controls for the checker itself. Each is the real arrangement with
 # exactly one half removed; if the checker passed these it would pass a
 # document that had quietly lost the thing it is here to protect.
