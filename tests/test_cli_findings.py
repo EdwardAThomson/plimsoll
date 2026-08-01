@@ -426,3 +426,74 @@ def test_a_human_authored_findings_file_is_not_overwritten(tmp_path, capsys):
     assert _established(tmp_path) == 1
     assert "human-authored" in capsys.readouterr().err
     assert (tmp_path / "FINDINGS.md").read_text(encoding="utf-8") == "# my notes\n"
+
+
+# --- corrections reach the flag, the file and the operator's window -----------
+#
+# The library refusals are covered in tests/test_finding_containment.py. What
+# these add is the path an agent actually takes: a `--supersedes` flag that
+# exists, carries an id through to the store, and changes what `progress`
+# shows. The audit of 2026-07-30 could not correct itself because there was no
+# flag to reach for; a correct library with no CLI edge is this repo's
+# recurring failure, not a new one.
+
+
+def test_a_correction_supersedes_the_finding_it_names(tmp_path):
+    _mk_run(tmp_path)
+    assert _established(tmp_path) == 0
+    (old,) = [f[0] for f in _findings(tmp_path)]
+
+    argv = [
+        "finding",
+        str(tmp_path),
+        "--established",
+        "--claim",
+        "git is on PATH, but only via the session-scoped fnm shim",
+        "--evidence",
+        "command -v git -> /run/user/1000/fnm_multishells/git",
+        "--obtained-by",
+        "item #1 re-probe with a clean environment",
+        "--supersedes",
+        old,
+    ]
+    assert main(argv) == 0
+
+    rows = _findings(tmp_path)
+    assert len(rows) == 2, "the wrong claim is kept, not deleted"
+    conn = open_db(tmp_path)
+    try:
+        # Selected by the relation, not by row order: both findings land in
+        # the same second, so `ORDER BY recorded_at, id` is a tiebreak on the
+        # hash and says nothing about which came first.
+        assert conn.execute(
+            "SELECT supersedes FROM finding WHERE supersedes IS NOT NULL"
+        ).fetchall() == [(old,)]
+    finally:
+        conn.close()
+
+    body = (tmp_path / "FINDINGS.md").read_text(encoding="utf-8")
+    established, superseded = body.split("## Superseded")
+    assert "fnm shim" in established and CLAIM not in established
+    assert CLAIM in superseded
+
+    window = _progress(tmp_path)
+    assert "fnm shim" in window
+    assert CLAIM not in window, "a corrected claim must not read as current"
+    assert "superseded: 1" in window
+
+
+def test_an_unknown_supersedes_id_is_refused(tmp_path, capsys):
+    _mk_run(tmp_path)
+    assert _established(tmp_path, supersedes="f_000000000000") == 1
+    assert "no finding 'f_000000000000'" in capsys.readouterr().err
+    assert _findings(tmp_path) == [], "refusal precedes the insert"
+
+
+def test_an_ordinary_finding_needs_no_supersedes(tmp_path):
+    """Negative control: the flag is optional, and a run that never corrects
+    itself must render exactly as it did before the column existed."""
+    _mk_run(tmp_path)
+    assert _established(tmp_path) == 0
+    window = _progress(tmp_path)
+    assert CLAIM in window
+    assert "superseded" not in window

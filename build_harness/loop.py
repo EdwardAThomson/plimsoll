@@ -219,7 +219,20 @@ class StepPayload:
             "--evidence '<what showed it>' --obtained-by '<how>' "
             "--obstruction '<what blocks this route>'\n"
             "Record each finding once, as you establish it, not in a batch at "
-            "the end.\n\n"
+            "the end.\n"
+            "If something you already recorded turns out to be wrong, do not "
+            "just record the right version: nothing links the two, so both "
+            "read as current and the report contradicts itself. Record the "
+            "correction against the id the earlier call printed:\n"
+            f"  harness finding {root} --established --claim '<the corrected "
+            "claim>' --evidence '<...>' --obtained-by '<...>' --supersedes "
+            "<the f_... id of the finding this replaces>\n"
+            "The superseded finding is kept, not deleted. Being wrong and "
+            "catching it is a result; leaving both versions standing is not.\n"
+            "Evidence may span multiple lines — paste real output rather than "
+            "summarising it. It is stored verbatim and rendered inside a code "
+            "block, so it cannot disturb the structure of FINDINGS.md. The "
+            "claim must be a single line.\n\n"
         )
 
 

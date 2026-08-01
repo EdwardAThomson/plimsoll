@@ -350,11 +350,23 @@ def _render_open(
     lines = _header(run, root, now)
     lines.append("")
 
+    # Superseded findings are excluded from both lists rather than rendered
+    # twice. The operator's window must show what the run currently holds
+    # true, and a corrected claim shown beside its correction is worse than
+    # not shown: it reads as two independent results that disagree. The count
+    # is still reported, because silently dropping rows would make the window
+    # disagree with the finding table for no visible reason.
+    _NOT_SUPERSEDED = (
+        " AND id NOT IN (SELECT supersedes FROM finding"
+        " WHERE run_id = ? AND supersedes IS NOT NULL)"
+    )
     established = _rows(
         conn,
         "SELECT claim, evidence, obtained_by FROM finding"
-        " WHERE run_id = ? AND status = 'established' ORDER BY recorded_at, id",
-        (run_id,),
+        " WHERE run_id = ? AND status = 'established'"
+        + _NOT_SUPERSEDED
+        + " ORDER BY recorded_at, id",
+        (run_id, run_id),
     )
     if established:
         lines.append("established:")
@@ -368,8 +380,10 @@ def _render_open(
     ruled_out = _rows(
         conn,
         "SELECT claim, obstruction FROM finding"
-        " WHERE run_id = ? AND status = 'ruled_out' ORDER BY recorded_at, id",
-        (run_id,),
+        " WHERE run_id = ? AND status = 'ruled_out'"
+        + _NOT_SUPERSEDED
+        + " ORDER BY recorded_at, id",
+        (run_id, run_id),
     )
     if ruled_out:
         lines.append("ruled out:")
@@ -378,6 +392,15 @@ def _render_open(
             lines.append(f"    obstruction: {f['obstruction']}")
     else:
         lines.append("ruled out: nothing yet")
+
+    (superseded,) = conn.execute(
+        "SELECT COUNT(*) FROM finding WHERE run_id = ? AND supersedes IS NOT NULL",
+        (run_id,),
+    ).fetchone()
+    if superseded:
+        lines.append(
+            f"superseded: {superseded} corrected above, kept in FINDINGS.md"
+        )
     lines.append("")
 
     placeholders = ", ".join("?" * len(_TERMINAL_STATES))

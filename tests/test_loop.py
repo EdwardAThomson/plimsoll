@@ -446,6 +446,25 @@ def test_an_open_run_is_told_how_to_record_a_finding():
     assert "invisible to the harness" in text
 
 
+def test_an_open_run_is_told_how_to_correct_itself():
+    """A flag no run knows about is this repo's recurring failure: `pause`,
+    `resume` and `record_finding` were each built, tested and unreachable.
+    `--supersedes` is only worth having if the prompt names it, since the
+    agent's alternative — recording the right claim beside the wrong one —
+    looks like it worked and leaves the report contradicting itself.
+    """
+    from build_harness.loop import assemble_payload
+
+    text = assemble_payload(
+        "EXECUTE", _pinned_ctx(mode="open", run_root="/runs/audit")
+    ).render()
+    assert "--supersedes" in text
+    assert "kept, not deleted" in text
+    # And the field rules the renderer now enforces, so the agent does not
+    # discover them as a refusal mid-step.
+    assert "single line" in text
+
+
 def test_a_closed_run_is_told_nothing_about_findings():
     """The negative control: the closed prompt must not grow this text.
 

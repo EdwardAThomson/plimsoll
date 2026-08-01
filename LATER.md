@@ -103,6 +103,102 @@ acceptance to an unrelated crash.
 Not urgent while runs are short. It gets worse in proportion to how long the
 preamble takes, and PLAN is the most expensive single call in the system.
 
+## The failure mode of this codebase is unreachable machinery, not broken machinery
+
+Recorded 2026-07-31, after it happened four times in two days. Every instance
+looks the same from the inside: a mechanism designed carefully, implemented
+correctly, covered by passing tests, and reachable by nothing.
+
+- `lifecycle.pause`/`resume` existed with no CLI subcommand, so a detached run
+  could not be paused by the operator it was built for.
+- `findings.record_finding` had a table, a renderer, a `progress` section and
+  a `stall` check reading its event. Its only caller was the e2e driver.
+- After `harness finding` shipped, no run used it, because
+  `StepPayload.render` never told the agent it existed.
+- `toolchain.required_binaries` was fixed three times for three different
+  parse bugs, each of which had passing unit tests over the function and no
+  test over the path a real verify takes to reach it.
+
+The unit tests pass in every case, which is why this is not caught. They test
+the mechanism against a caller the tests supply themselves. What is missing is
+a test that starts where a real caller starts — the CLI argv, the rendered
+prompt, the run row — and asserts the mechanism is reached.
+
+The cheap partial defence: for any feature with an operator or agent surface,
+one test that drives it through `cli.main(argv)` or asserts the instruction
+appears in `assemble_payload(...).render()`. `tests/test_cli_findings.py` and
+`test_an_open_run_is_told_how_to_record_a_finding` are the pattern. Neither is
+a substitute for asking, at review time, *what invokes this?*
+
+## `lifecycle.CLAIM_TTL_S` rests on the same wrong premise the heartbeat TTL did
+
+Noticed 2026-07-30 while fixing `progress.HEARTBEAT_TTL_S`. That constant was
+set from an assumed beat cadence that the delegate executor does not have: a
+delegate step is one blocking `subprocess.run`, so no heartbeat is written for
+the whole step, and a step can outlast the TTL without anything being wrong.
+`DELEGATE_HEARTBEAT_TTL_S` now covers it in `progress`.
+
+`CLAIM_TTL_S` reads the same `heartbeat_at` column, on the same assumption,
+and decides something with teeth: whether to return a claimed item to `ready`
+and end its attempt `outcome='reclaimed'`. The constants are badly matched —
+`lifecycle.CLAIM_TTL_S = 300` against `executor.DELEGATE_STEP_TIMEOUT_S =
+3600` — and `queue.heartbeat` is only called at step boundaries
+(`loop.py:1072`), so a delegate step can go twelve times the claim TTL without
+a beat while working perfectly.
+
+It does not bite today, and not because of the constants. `queue.reclaim_stale`
+has exactly one caller, `lifecycle.run_loop:310`, which runs it once as a
+startup sweep before claiming anything; and `cli.py:351` refuses to start a
+second driver while a loop is alive. So the only thing that ever sweeps is a
+process that starts when nothing is running. The safety is entirely in that
+call-site accident: add a periodic sweep, sweep from `progress`, or find any
+path that starts a driver beside a live one, and a healthy item is reclaimed
+mid-step while its worker keeps going. Two workers, one item.
+
+Fix in the same shape as the `progress` fix: derive the claim TTL from the
+executor's own step timeout rather than from a guess about beat cadence. Or
+fix the root cause and make the delegate beat mid-step, which needs
+`executor.py` to stop being a single blocking `subprocess.run` and would
+retire both constants.
+
+## What the spec audit found and nobody has fixed
+
+Run `r_5568723a3f33` (2026-07-30, open mode, 9/9 items, 69 findings) audited
+`SPEC.md` and `SCHEMA.md` at commit `fef5457` against the implementation and
+recorded 15 divergences, D1-D15, in
+`~/Projects/scratch/spec-audit/FINDINGS.md`. Four were spot-checked against
+the live tree by hand and confirmed. Two were already known here (`D2` is the
+`max_step_cost` entry above; `D3` is the startup cap-vs-median entry).
+
+The two that matter most, because between them they are the whole argument for
+walking away from a detached run:
+
+- **D1: the run ceiling is never set and `ceiling.alert` is never emitted.**
+  `run.ceiling_unit` and `ceiling_value` are read in `lifecycle.py` and
+  written nowhere; no code path emits `ceiling.alert`. SPEC.md §5 calls the
+  ceiling "what makes an unbounded open run safe to walk away from".
+- **D4: a stalled window never reaches `progress`.** `stall.detected` is
+  emitted, and `progress.py` contains no reference to stalls, so the
+  operator's window on a stalled run is identical to its window on a healthy
+  one. SPEC.md §5 says that on a subscription backend, where the ceiling is
+  not in dollars, "stall detection becomes the primary signal, not the
+  ceiling".
+
+D1 and D4 are the same gap seen twice: the harness has both safety nets and
+neither is connected to anything the operator or the loop reads. The per-item
+dollar cap was removed on 2026-07-30 on the explicit grounds that stall
+detection covers the runaway case. It does not yet.
+
+The remaining eleven (D5-D15: `LATER.md` and `BLOCKED.md` have no writers,
+`DEVLOG.md` is written without the provenance stamp its own reader then
+refuses, the `assumption` table has no writer, the declared transport seam is
+unused,
+transport retries are counted but never surfaced, `read_file` hands back the
+secret the sandbox masks, no memory store, negative controls are optional,
+`--resume` is passed where §16 says it is not, `loop.py` is the god-file §11
+forbids) are in that file with a command, real output and an exit status each.
+Read them there rather than trusting this summary.
+
 ## A frozen verify that is wrong has no correction path
 
 Found 2026-07-29 on the first real `harness run`. PLAN authored a verify

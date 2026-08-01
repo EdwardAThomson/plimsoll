@@ -446,6 +446,7 @@ def cmd_finding(args: argparse.Namespace) -> int:
                 evidence=args.evidence,
                 obtained_by=args.obtained_by,
                 obstruction=args.obstruction,
+                supersedes=args.supersedes,
                 item_id=args.item,
                 root=root,
                 # Clocked here, never inside findings (project convention:
@@ -571,6 +572,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     find.add_argument(
         "--item", default=None, help="optional: the item id this came out of"
+    )
+    find.add_argument(
+        "--supersedes",
+        default=None,
+        help="a finding id from this run that this one corrects. The old"
+        " finding is kept but moves to FINDINGS.md's Superseded section;"
+        " without this, a correction reads as a second, contradictory result",
     )
     find.set_defaults(func=cmd_finding)
 

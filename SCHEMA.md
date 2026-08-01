@@ -214,6 +214,7 @@ CREATE TABLE finding (                   -- open runs. FINDINGS.md is a renderin
   evidence    TEXT NOT NULL,             -- no claim without one
   obtained_by TEXT NOT NULL,             -- the route; what the receipt verified
   obstruction TEXT,                      -- required when status='ruled_out'
+  supersedes  TEXT REFERENCES finding(id), -- this finding corrects that one
   recorded_at INTEGER NOT NULL
 );
 
@@ -235,6 +236,22 @@ evidence is precisely the thing the schema should refuse to store.
 
 The dead-end ledger is `status='ruled_out'`, read before the frontier grows.
 Without it a long run rediscovers the same obstruction indefinitely.
+
+`supersedes` is how a run corrects itself without deleting anything. A long
+inquiry establishes things that later turn out to be wrong, and both halves of
+that are results: the store stays append-only, and the correction names the id
+it replaces. At most one finding may supersede a given finding — two heirs
+leave the reader exactly where the missing relation left them — but chains are
+allowed, because a correction can itself be wrong. `FINDINGS.md` moves a
+superseded finding out of its live section into `## Superseded`, and `harness
+progress` omits it from `established:`/`ruled out:` while reporting the count.
+
+Rendered field values are contained, not interpolated: `evidence`, `obtained_by`
+and `obstruction` are free text, and a multi-line value written straight into a
+`- field: value` line puts its second line at column 0, where a `##` heading
+inside recorded content becomes a heading of the document reporting it. Values
+spanning lines are emitted as an indented fenced block instead, and `claim` is
+refused if it spans lines at all, since it is rendered as the block's heading.
 
 ---
 
@@ -353,7 +370,7 @@ from "I stopped receiving" is the failure P6 names.
 | `receipt.written` | receipt_id, verify_cmd_id | a tick is earned |
 | `commit.made` | sha, item_id, files, insertions, deletions | per item |
 | `blocked.raised` / `blocked.cleared` | block_kind, reason, owed | park and unpark |
-| `finding.recorded` | status, claim | established or ruled out |
+| `finding.recorded` | status, claim, supersedes (when correcting) | established or ruled out |
 | `assumption.recorded` | ambiguity, choice, reversal_cost | a decision was made for you |
 | `stall.detected` | window, items_since_result, tried | §3's stall signal |
 | `ceiling.alert` | unit, value, multiple | at each multiple, not once |

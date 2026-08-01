@@ -28,7 +28,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 HARNESS_DIR = ".harness"
 DB_FILENAME = "state.db"
@@ -134,7 +134,7 @@ CREATE TABLE finding (                   -- open runs. FINDINGS.md is a renderin
   evidence    TEXT NOT NULL,             -- no claim without one
   obtained_by TEXT NOT NULL,             -- the route; what the receipt verified
   obstruction TEXT,                      -- required when status='ruled_out'
-  recorded_at INTEGER NOT NULL
+  recorded_at INTEGER NOT NULL           -- v11 adds supersedes
 );
 
 CREATE TABLE assumption (                -- ASSUMPTIONS.md is a rendering
@@ -419,6 +419,23 @@ _DDL_V10 = """
 ALTER TABLE attempt ADD COLUMN model_served TEXT;
 """
 
+# v11: findings can correct findings.
+#
+# The store is append-only and should stay that way — a claim that turned out
+# to be wrong is a fact about the run, not an embarrassment to delete. What it
+# lacked was any relation between the wrong claim and the right one, so both
+# rendered as current and a reader had no way to tell which was live. The spec
+# audit of 2026-07-30 finished with three corrected divergence blocks still
+# sitting in FINDINGS.md beside their replacements.
+#
+# NULL is the overwhelming common case (a finding usually corrects nothing),
+# so this is an ADD COLUMN, and the uniqueness that matters — at most one heir
+# per finding — is enforced in `findings.record_finding`, where the refusal
+# can say which id to supersede instead.
+_DDL_V11 = """
+ALTER TABLE finding ADD COLUMN supersedes TEXT REFERENCES finding(id);
+"""
+
 _MIGRATIONS: dict[int, str] = {
     1: _DDL_V1,
     2: _DDL_V2,
@@ -430,6 +447,7 @@ _MIGRATIONS: dict[int, str] = {
     8: _DDL_V8,
     9: _DDL_V9,
     10: _DDL_V10,
+    11: _DDL_V11,
 }
 
 TABLES = (
