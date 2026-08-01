@@ -133,6 +133,41 @@ def _cost_line(rows: list[sqlite3.Row]) -> str:
     return line
 
 
+def _transport_retry_summary(conn: sqlite3.Connection, run_id: str) -> str | None:
+    """The rate-limit backoffs a run survived, counted apart from its attempts.
+
+    SPEC §4 asks for these to be counted separately *and* surfaced separately,
+    because a run that is slow from throttling and a run that is stuck look
+    identical on every other line of this report. So the number gets a line of
+    its own rather than a column in the cost series: folded in there it would
+    read as part of what the run spent, which is the one thing it is not.
+
+    Returns ``None`` when nothing was retried, and the callers print nothing.
+    A zero on every healthy run is wallpaper within a day, and an operator who
+    has learned to skip the line will skip it on the run that needed it.
+
+    The wording never says "failure": a transport retry is explicitly not an
+    item attempt (§4 exists so a rate limit cannot burn one), and a reader who
+    took this for a failure count would be reading the opposite of the fact.
+    """
+    row = conn.execute(
+        "SELECT COALESCE(SUM(a.transport_retries), 0), COUNT(*)"
+        " FROM attempt a JOIN item i ON i.id = a.item_id"
+        " WHERE i.run_id = ? AND a.transport_retries > 0",
+        (run_id,),
+    ).fetchone()
+    retries, attempts = (row[0], row[1]) if row is not None else (0, 0)
+    if not retries:
+        return None
+    # "across N attempts", never "N/M": the open rendering must not grow
+    # anything that reads as a fraction of a total (SPEC §7).
+    plural = "" if attempts == 1 else "s"
+    return (
+        f"{retries} across {attempts} attempt{plural}"
+        " (backoffs survived, never item attempts)"
+    )
+
+
 def _latest_run(conn: sqlite3.Connection) -> sqlite3.Row:
     runs = _rows(conn, "SELECT * FROM run ORDER BY started_at DESC, id DESC LIMIT 1")
     if not runs:
@@ -544,6 +579,10 @@ def _render_closed(
             )
         else:
             lines.append(f"cost per shipped item: {_fmt_cost(total / done)}")
+
+    retries = _transport_retry_summary(conn, run_id)
+    if retries is not None:
+        lines.append(f"transport retries: {retries}")
     lines.append("")
 
     lines.extend(_last_commit_lines(git_root))
@@ -707,6 +746,13 @@ def _render_open(
         )
         lines.append(f"  since last established: {_cost_line(since)}")
     lines.append("")
+
+    retries = _transport_retry_summary(conn, run_id)
+    if retries is not None:
+        # Its own top-level line, in the DISTANCE TO GOAL idiom below: a fact
+        # about the transport, not a reading of the cost block above it.
+        lines.append(f"TRANSPORT RETRIES  {retries}")
+        lines.append("")
     # The one number that stays absent, with its reason attached. The item
     # tally above is an observation about a frozen checklist; this would be an
     # estimate of an open question, invented by the thing being measured.

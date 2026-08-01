@@ -69,11 +69,13 @@ def _mk_attempt(
     seq: int = 1,
     started_at: int = NOW - 3600,
     cost_usd: float | None = None,
+    transport_retries: int = 0,
 ):
     conn.execute(
         "INSERT INTO attempt (id, item_id, seq, started_at, ended_at, outcome,"
-        " cost_usd, wall_ms) VALUES (?, ?, ?, ?, ?, 'ok', ?, 1000)",
-        (aid, iid, seq, started_at, started_at + 60, cost_usd),
+        " cost_usd, wall_ms, transport_retries)"
+        " VALUES (?, ?, ?, ?, ?, 'ok', ?, 1000, ?)",
+        (aid, iid, seq, started_at, started_at + 60, cost_usd, transport_retries),
     )
 
 
@@ -632,3 +634,70 @@ class TestCompactRendering:
         )
         out = render_progress(open_db_fixture, now=NOW)
         assert out.startswith("STALLED")
+
+
+class TestTransportRetries:
+    """SPEC §4: count transport retries apart, and surface them apart.
+
+    The column has always been written faithfully and never read back, which
+    left the two runs §4 exists to tell apart looking identical in `progress`:
+    one slow because the transport keeps backing off, one slow because it is
+    stuck. Both renderings need it, because closed and open are separate code
+    paths, and neither may present the number as item failures: a transport
+    retry is precisely the thing that does *not* consume an item attempt.
+    """
+
+    def test_transport_retries_render_in_the_closed_report(self, tmp_path):
+        conn = open_db(tmp_path)
+        with conn:
+            _mk_run(conn, mode="closed", goal="ship the widget")
+            _mk_item(conn, "i_1", 1, state="done")
+            _mk_item(conn, "i_2", 2, state="ready")
+            _mk_attempt(conn, "a_1", "i_1", cost_usd=0.10, transport_retries=2)
+            _mk_attempt(conn, "a_2", "i_2", cost_usd=0.20, transport_retries=1)
+        out = render_progress(conn, now=NOW)
+        assert "transport retries: 3 across 2 attempts" in out
+        # Labelled as what they are, and never as item failures.
+        assert "never item attempts" in out
+        assert "failure" not in out.lower()
+        # Surfaced *separately*, not folded into the cost series.
+        assert "iteration costs: $0.1000, $0.2000" in out
+        conn.close()
+
+    def test_transport_retries_render_in_the_open_report(self, tmp_path):
+        conn = open_db(tmp_path)
+        with conn:
+            _mk_run(conn, mode="open", goal="find why the bridge resonates")
+            _mk_item(conn, "i_1", 1, state="ready")
+            _mk_attempt(conn, "a_1", "i_1", cost_usd=0.10, transport_retries=4)
+        out = render_progress(conn, now=NOW)
+        assert "TRANSPORT RETRIES  4 across 1 attempt" in out
+        assert "never item attempts" in out
+        assert "failure" not in out.lower()
+        # The open rendering still invents no denominator: "4 across 1
+        # attempt" is a count of two things, not one over the other.
+        assert not FRACTION.search(out), out
+        assert not PERCENTAGE.search(out), out
+        conn.close()
+
+    def test_no_transport_retry_line_renders_in_a_closed_run_without_retries(
+        self, closed_db
+    ):
+        """Negative control: the line must mean something when it appears.
+
+        This fixture's attempts were never retried, and it is the same fixture
+        that proves the cost lines above. A line reading "0" on every healthy
+        run is wallpaper, and an operator trained to skip it will skip it on
+        the run where it finally says something.
+        """
+        out = render_progress(closed_db, now=NOW)
+        assert "transport retries" not in out.lower()
+        assert "backoffs survived" not in out
+
+    def test_no_transport_retry_line_renders_in_an_open_run_without_retries(
+        self, open_db_fixture
+    ):
+        """The same negative control on the other code path."""
+        out = render_progress(open_db_fixture, now=NOW, full=True)
+        assert "transport retries" not in out.lower()
+        assert "backoffs survived" not in out
