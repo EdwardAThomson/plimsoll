@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
 import time
 from collections.abc import Callable
 from concurrent import futures
@@ -469,9 +470,21 @@ def run_loop(
     # here is the one control over an unbounded run measuring nothing.
     tick = clock if clock is not None else (lambda: now)
 
+    # `poll_control` is handed to every worker in a parallel batch and is the
+    # one thing inside a worker that touches the *driver's* connection rather
+    # than its own. Two threads beating at once on one connection is not a
+    # lock contention that a busy_timeout absorbs, it is
+    # "cannot start a transaction within a transaction": python's sqlite3
+    # opens an implicit transaction per connection, and `append_event` then
+    # cannot BEGIN IMMEDIATE inside it. Found as a flaky failure in
+    # test_parallel_items, which is exactly how it would have shown up in a
+    # real run: intermittently, under load, in the heartbeat.
+    beat_lock = threading.Lock()
+
     def poll_control() -> str | None:
         # Every control poll beats: polling IS the loop's proof of life.
-        _beat(conn, path, run_id)
+        with beat_lock:
+            _beat(conn, path, run_id)
         return read_control(control_root)
 
     while True:

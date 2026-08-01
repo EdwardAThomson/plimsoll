@@ -68,7 +68,25 @@ EMIT_CHECKLIST_TOOL: dict[str, Any] = {
         "list an item only after everything it depends on, and give deps as "
         "zero-based indices of earlier items in this same list. Every "
         "agent-owned item needs at least one runnable verify command that "
-        "would fail if the work were not done."
+        "would fail if the work were not done.\n\n"
+        "PARALLELISM. Judge every inquiry item: does it actually need any "
+        "other item's output, or is it only listed later out of habit? Set "
+        "parallel=true on every inquiry item that does not. Investigations "
+        "over separate sources, separate questions, or separate parts of one "
+        "corpus are almost always independent, and running them one at a time "
+        "wastes hours for no gain. Prefer parallel; serialise only where a "
+        "real dependency exists, and if you serialise, the dep list is where "
+        "you say so.\n"
+        "A parallel item writes ONLY inside parts/<its own id>/ — it cannot "
+        "see or touch a sibling's files while both run — so its verify must "
+        "check its own directory and nothing else in the run root. It may "
+        "read anything outside the run root freely.\n"
+        "When you mark a group parallel, add a later item that depends on all "
+        "of them and merges their directories into the deliverable. That "
+        "triage item is ordinary work: not parallel, and it is where the run "
+        "output is assembled.\n"
+        "parallel is for inquiry only. A build item changes the shared tree, "
+        "so it is never parallel."
     ),
     "input_schema": {
         "type": "object",
@@ -97,6 +115,15 @@ EMIT_CHECKLIST_TOOL: dict[str, Any] = {
                             "items": {"type": "integer"},
                             "description": (
                                 "Zero-based indices of earlier items this one depends on."
+                            ),
+                        },
+                        "parallel": {
+                            "type": "boolean",
+                            "description": (
+                                "Inquiry items only. True when this item needs "
+                                "no other item's output and can run beside its "
+                                "siblings, writing only inside parts/<id>/. "
+                                "Default false."
                             ),
                         },
                         "scope": {
@@ -219,6 +246,11 @@ class ChecklistItem:
     verify: tuple[VerifySpec, ...]
     # Optional declared file scope (1b-4): glob patterns, empty = unscoped.
     scope: tuple[str, ...] = ()
+    # Safe to run beside its siblings (schema v14). Inquiry only, enforced at
+    # parse time rather than silently downgraded: a build item marked parallel
+    # would run serially anyway, and a checklist that reads as parallel while
+    # running serially is worse than one that never claimed to be.
+    parallel: bool = False
 
 
 @dataclass(frozen=True)
@@ -402,6 +434,17 @@ def _build_checklist(args: dict[str, Any], mode: str, run_id: str) -> Checklist:
         bears_on = raw.get("bears_on") or ""
         _require(isinstance(bears_on, str), f"{where}: bears_on must be a string")
 
+        parallel = raw.get("parallel", False)
+        _require(
+            isinstance(parallel, bool), f"{where}: parallel must be true or false"
+        )
+        _require(
+            not (parallel and kind == "build"),
+            f"{where}: parallel is for inquiry items only — a build item changes"
+            " the shared tree, and one confined to parts/<id>/ has not built"
+            " anything. Drop parallel, or make it an inquiry item.",
+        )
+
         dep_ids: list[str] = []
         raw_deps = raw.get("deps") or []
         _require(isinstance(raw_deps, list), f"{where}: deps must be a list")
@@ -432,6 +475,7 @@ def _build_checklist(args: dict[str, Any], mode: str, run_id: str) -> Checklist:
                 deps=tuple(dep_ids),
                 verify=tuple(verifies),
                 scope=_parse_scope(raw, where),
+                parallel=parallel,
             )
         )
 
@@ -456,6 +500,11 @@ def render_checklist_yaml(checklist: Checklist) -> str:
             f"    bears_on: {_q(item.bears_on)}",
             f"    deps: {deps}",
         ]
+        if item.parallel:
+            # Rendered only when true: checklist.yaml is what an operator reads
+            # to see the plan, and "parallel: false" on every serial item would
+            # bury the handful that are not.
+            lines.append("    parallel: true")
         if item.scope:
             scope = "[" + ", ".join(_q(s) for s in item.scope) + "]"
             lines.append(f"    scope: {scope}")
@@ -498,8 +547,8 @@ def load_checklist(
         for item in checklist.items:
             conn.execute(
                 "INSERT INTO item (id, run_id, ordinal, statement, kind, owner,"
-                " bears_on, state, consecutive_failures, frozen, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, 0, ?)",
+                " bears_on, state, consecutive_failures, frozen, parallel,"
+                " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, 0, ?, ?)",
                 (
                     item.id,
                     run_id,
@@ -508,6 +557,7 @@ def load_checklist(
                     item.kind,
                     item.owner,
                     item.bears_on,
+                    int(item.parallel),
                     created_at,
                 ),
             )
@@ -674,8 +724,8 @@ class GrowthResult:
 def _existing_checklist(conn: sqlite3.Connection, run_id: str, mode: str) -> Checklist:
     """Rebuild the run's checklist from the authoritative rows (SCHEMA.md §2)."""
     items: list[ChecklistItem] = []
-    for iid, ordinal, statement, kind, owner, bears_on in conn.execute(
-        "SELECT id, ordinal, statement, kind, owner, bears_on FROM item"
+    for iid, ordinal, statement, kind, owner, bears_on, parallel in conn.execute(
+        "SELECT id, ordinal, statement, kind, owner, bears_on, parallel FROM item"
         " WHERE run_id = ? ORDER BY ordinal",
         (run_id,),
     ).fetchall():
@@ -717,6 +767,9 @@ def _existing_checklist(conn: sqlite3.Connection, run_id: str, mode: str) -> Che
                 deps=deps,
                 verify=verify,
                 scope=scope,
+                # Or a re-render after grow_frontier would silently drop the
+                # declaration from checklist.yaml while the row kept it.
+                parallel=bool(parallel),
             )
         )
     return Checklist(mode=mode, items=tuple(items))
@@ -812,6 +865,15 @@ def grow_frontier(
         bears_on = raw.get("bears_on") or ""
         _require(isinstance(bears_on, str), f"{where}: bears_on must be a string")
 
+        parallel = raw.get("parallel", False)
+        _require(
+            isinstance(parallel, bool), f"{where}: parallel must be true or false"
+        )
+        _require(
+            not (parallel and kind == "build"),
+            f"{where}: parallel is for inquiry items only",
+        )
+
         dep_ids: list[str] = []
         raw_deps = raw.get("deps") or []
         _require(isinstance(raw_deps, list), f"{where}: deps must be a list")
@@ -842,6 +904,7 @@ def grow_frontier(
                 deps=tuple(dep_ids),
                 verify=_parse_verifies(raw, where),
                 scope=_parse_scope(raw, where),
+                parallel=parallel,
             )
         )
 
@@ -852,8 +915,8 @@ def grow_frontier(
         for item in new_items:
             conn.execute(
                 "INSERT INTO item (id, run_id, ordinal, statement, kind, owner,"
-                " bears_on, state, consecutive_failures, frozen, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, 0, ?)",
+                " bears_on, state, consecutive_failures, frozen, parallel,"
+                " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, 0, ?, ?)",
                 (
                     item.id,
                     run_id,
@@ -862,6 +925,7 @@ def grow_frontier(
                     item.kind,
                     item.owner,
                     item.bears_on,
+                    int(item.parallel),
                     created_at,
                 ),
             )

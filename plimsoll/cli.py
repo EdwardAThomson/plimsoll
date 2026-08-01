@@ -248,6 +248,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 backend="live" if executor_kind == "loop" else "faux",
                 model=model,
                 executor=executor_kind,
+                max_parallel=args.max_parallel,
             )
             print(f"detached, pid {pid}. Follow with: plimsoll progress {root}")
             return 0
@@ -260,6 +261,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             root,
             now=now,
             model=model,
+            max_parallel=args.max_parallel,
             control_root=root,
             executor=executor,
             clock=lambda: int(time.time()),
@@ -554,6 +556,15 @@ def build_parser() -> argparse.ArgumentParser:
         f" delegate, {DEFAULT_LOOP_MODEL!r} on the loop.",
     )
     run.add_argument("--executor", choices=("loop", "delegate"), default=None)
+    run.add_argument(
+        "--max-parallel",
+        type=int,
+        default=1,
+        help="how many independent inquiry items may run at once (default 1)."
+        " PLAN marks items parallel; this is the operator's ceiling on how many"
+        " of them are actually in flight, because each one is a whole session"
+        " being billed at the same time.",
+    )
     run.add_argument("--preset", default="full", help="autonomy preset (SPEC.md §1)")
     run.add_argument("--run-id", default=None)
     run.add_argument(

@@ -85,6 +85,7 @@ def child_argv(
     script: str | Path | None = None,
     model: str = "faux-1",
     executor: str | None = None,
+    max_parallel: int = 1,
 ) -> list[str]:
     """The real child entry — absolute paths only (#16b supervisor lesson).
 
@@ -103,6 +104,8 @@ def child_argv(
         "--model",
         model,
     ]
+    if max_parallel != 1:
+        argv += ["--max-parallel", str(max_parallel)]
     if state_root is not None:
         argv += ["--state-root", str(Path(state_root).resolve())]
     if script is not None:
@@ -122,6 +125,7 @@ def start(
     script: str | Path | None = None,
     model: str = "faux-1",
     executor: str | None = None,
+    max_parallel: int = 1,
     env: dict[str, str] | None = None,
 ) -> int:
     """Spawn the detached loop and return its pid without waiting.
@@ -356,6 +360,14 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="where .plimsoll/ lives (default: the worktree root)",
     )
+    parser.add_argument(
+        "--max-parallel",
+        type=int,
+        default=1,
+        help="how many independent inquiry items may run at once. 1 (the"
+        " default) is fully serial whatever the checklist declares; each"
+        " concurrent item is a whole session being billed at the same time.",
+    )
     parser.add_argument("--backend", choices=("faux", "live"), default="faux")
     parser.add_argument("--script", default=None, help="faux backend: JSON response script")
     parser.add_argument(
@@ -410,6 +422,7 @@ def main(argv: list[str] | None = None) -> int:
                 root,
                 now=int(time.time()),
                 model=args.model,
+                max_parallel=args.max_parallel,
                 control_root=state_root,
                 executor=executor,
                 # A live clock, not the frozen ``now``: each step boundary
