@@ -91,6 +91,16 @@ def _commit_preamble(root: Path, run_id: str) -> None:
         return
     # Same identity the per-item commits use (loop.HARNESS_AUTHOR_*): the
     # preamble commit is the harness's, not the operator's.
+    #
+    # `--no-gpg-sign` for the same reason `loop.commit_item` passes it: SPEC.md
+    # §9 says agent commits are unsigned, and signing is not ours to do with
+    # the operator's key. `_ensure_repo` sets `commit.gpgsign=false`, but only
+    # on a repo it creates — it returns early when `.git` already exists, which
+    # is every `adopt` run. Run r_8c3fa83af970 died here: a clone inherited a
+    # global `commit.gpgsign=true` with `gpg.format=ssh`, git asked for the key
+    # passphrase, and the preamble commit failed *after* PLAN had frozen an
+    # eleven-item checklist. The flag is per-command on purpose; setting config
+    # on an adopted repo would edit the operator's repository to suit us.
     _git(
         root,
         "-c",
@@ -99,6 +109,7 @@ def _commit_preamble(root: Path, run_id: str) -> None:
         f"user.email={loop.HARNESS_AUTHOR_EMAIL}",
         "commit",
         "-q",
+        "--no-gpg-sign",
         "-m",
         f"{run_id}: spec, assumptions and frozen checklist",
     )
