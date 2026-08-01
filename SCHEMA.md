@@ -74,6 +74,7 @@ CREATE TABLE item (
   claim_id       TEXT,                   -- NULL unless state='running'
   heartbeat_at   INTEGER,
   frozen         INTEGER NOT NULL DEFAULT 0,
+  parallel       INTEGER NOT NULL DEFAULT 0,  -- safe to run beside its siblings
   created_at     INTEGER NOT NULL,
   UNIQUE (run_id, ordinal)
 );
@@ -104,6 +105,31 @@ Invariants the code must hold, each traceable to a documented failure:
 - on a **closed** run, `frozen=1` after PLAN and no row may be inserted,
   deleted, or have `statement`/`ordinal`/`verify` changed thereafter. On an
   **open** run the goal is frozen and rows may be added.
+`parallel` (schema v14) declares an item safe to run at the same time as its
+siblings. It is honoured only for `kind='inquiry'`: a build item's purpose is
+to change the shared tree, and one confined to a scratch directory has not
+built anything. Default 0, so every checklist authored before this existed is
+serial, which is the direction a mistake should fail in.
+
+A parallel item writes only inside `parts/<item_id>/`, and the three whole-tree
+operations that would otherwise corrupt a sibling are scoped to it: the retry
+reset (`git reset --hard` would delete a sibling's in-flight work outright),
+the receipt's `tree_sha` (a sibling saving any file would expire a tick that
+was honestly earned), and the commit's staging (`git add -A` would sweep a
+sibling's half-finished files into the wrong item's commit). Commits are
+serialised by a process-wide lock rather than removed, so SPEC.md §9's
+tick-and-commit stays a single atomic claim and one item is still one commit.
+
+A batch is all-or-nothing on the head of the queue: if the lowest-ordinal ready
+item is not parallel, nothing runs concurrently. Mixing one serial item into a
+batch would put a whole-tree `git add -A` beside workers writing files, which
+is the corruption the scoping exists to prevent.
+
+The join is an ordinary DAG node: a triage item that depends on the parallel
+set reads their directories and produces the merged artifact. Findings need
+nothing at all — they already go through SQLite, and `FINDINGS.md` is
+regenerated whole from the table on every insert.
+
 - `item_scope` is a **side table, never a column on `item`**, and carries the
   same freeze triggers as the checklist: once `item.frozen=1`, insert, update
   and delete all `RAISE(ABORT)`. Declared scope is immutable with the rest of

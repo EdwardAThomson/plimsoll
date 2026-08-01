@@ -28,7 +28,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 STATE_DIR = ".plimsoll"
 # Run roots created before the tool was named carry `.harness/`. They are read
@@ -102,7 +102,7 @@ CREATE TABLE item (
   claim_id       TEXT,                   -- NULL unless state='running'
   heartbeat_at   INTEGER,
   frozen         INTEGER NOT NULL DEFAULT 0,
-  created_at     INTEGER NOT NULL,
+  created_at     INTEGER NOT NULL,        -- v14 adds parallel
   UNIQUE (run_id, ordinal),
   CHECK (state <> 'running'
          OR (claim_id IS NOT NULL AND heartbeat_at IS NOT NULL))
@@ -533,6 +533,17 @@ DROP TABLE event;
 ALTER TABLE event_new RENAME TO event;
 """
 
+# Schema v14: an item may declare itself safe to run beside its siblings.
+#
+# Opt-in and defaulted off, so every run authored before this exists stays
+# serial. `isolation.is_parallel` additionally requires kind='inquiry': a
+# build item's purpose is to change the shared tree, and one confined to a
+# scratch directory has not built anything. The column is the declaration;
+# the isolation module is what makes it true.
+_DDL_V14 = """
+ALTER TABLE item ADD COLUMN parallel INTEGER NOT NULL DEFAULT 0;
+"""
+
 _MIGRATIONS: dict[int, str] = {
     1: _DDL_V1,
     2: _DDL_V2,
@@ -547,6 +558,7 @@ _MIGRATIONS: dict[int, str] = {
     11: _DDL_V11,
     12: _DDL_V12,
     13: _DDL_V13,
+    14: _DDL_V14,
 }
 
 TABLES = (
@@ -564,6 +576,36 @@ TABLES = (
 def db_path(root: str | Path) -> Path:
     """The state database path for a run rooted at ``root``."""
     return state_dir(root) / DB_FILENAME
+
+
+def reconnect(conn: sqlite3.Connection) -> sqlite3.Connection:
+    """A second connection to the same database file, configured identically.
+
+    A parallel batch cannot share one connection, whatever `check_same_thread`
+    allows: **transaction state is per connection, not per thread.** One
+    worker's ``with conn:`` is an open transaction as far as every other
+    worker is concerned, and `append_event` refuses to allocate a `seq` inside
+    someone else's transaction — correctly, since that is exactly how a
+    gap-free sequence would stop being gap-free.
+
+    So each worker gets its own connection and WAL does what it is for. This
+    is the shape the event writer was always built for: its seq allocation
+    already runs under a single IMMEDIATE transaction so that concurrent
+    writers cannot produce gaps, and `tests/test_events.py` has always
+    exercised that with four concurrent *processes*.
+
+    No migration can run here: the database is already at `SCHEMA_VERSION`,
+    since the caller's connection opened it.
+    """
+    row = conn.execute("PRAGMA database_list").fetchone()
+    # (seq, name, file) — 'main' is always the first row for a file-backed db.
+    filename = row[2]
+    if not filename:
+        raise RuntimeError("cannot reconnect to an in-memory database")
+    fresh = sqlite3.connect(filename, check_same_thread=False)
+    fresh.execute("PRAGMA foreign_keys = ON")
+    fresh.execute("PRAGMA busy_timeout = 10000")
+    return fresh
 
 
 def ensure_state_dir(state_dir: str | Path) -> Path:
@@ -633,9 +675,20 @@ def open_db(root: str | Path) -> sqlite3.Connection:
     """
     path = db_path(root)
     ensure_state_dir(path.parent)
-    conn = sqlite3.connect(path)
+    # check_same_thread=False: a parallel batch (schema v14, `isolation`) runs
+    # items on threads that share this one connection, so seq allocation, the
+    # event stream and the finding store stay single-writer. Safe only because
+    # CPython's sqlite3 is compiled SERIALIZED — `sqlite3.threadsafety == 3`,
+    # asserted in `isolation.parallel_batch` before any batch is formed, which
+    # falls back to serial rather than trusting this comment.
+    conn = sqlite3.connect(path, check_same_thread=False)
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
+    # Other processes hold the database briefly and often: `plimsoll finding`
+    # is shelled out to several times per item, and `plimsoll progress` may be
+    # run at any moment. Without a busy timeout those collide as an immediate
+    # "database is locked" rather than a short wait.
+    conn.execute("PRAGMA busy_timeout = 10000")
     (version,) = conn.execute("PRAGMA user_version").fetchone()
     if version < SCHEMA_VERSION:
         pid = _live_foreign_loop(root)

@@ -57,13 +57,14 @@ import hashlib
 import os
 import sqlite3
 import subprocess
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from plimsoll import audit, bounds, queue, receipts, safety, scope, toolchain
+from plimsoll import audit, bounds, isolation, queue, receipts, safety, scope, toolchain
 from plimsoll.db import LIVE_VERIFY_SQL
 from plimsoll.events import append_event
 from plimsoll.turn import (
@@ -699,14 +700,67 @@ def _numstat_totals(numstat: str) -> tuple[int, int, int]:
     return files, insertions, deletions
 
 
-def stage_all(root: Path) -> tuple[int, int, int]:
-    """``git add -A``; return the staged (files, insertions, deletions)."""
+def stage_all(
+    root: Path, scope: str | None = None
+) -> tuple[int, int, int, tuple[str, ...]]:
+    """Stage, and return the staged (files, insertions, deletions).
+
+    This runs before COMMIT so the step can be told what it is committing, and
+    it stages into the *real* index — which makes it the second whole-tree
+    operation, easy to miss because it only reads a diff stat.
+
+    Scoped and locked for the same reason `commit_item` is. `git commit`
+    commits the whole index, so a sibling's `git add -A` here lands its files
+    in the next item's commit. Caught by
+    `tests/test_parallel_items.py::test_each_item_committed_only_its_own_work`,
+    which found one item's commit carrying another's file while `commit_item`
+    alone was scoped.
+    """
     root = Path(root)
-    _git(root, "add", "-A")
-    return _numstat_totals(_git(root, "diff", "--cached", "--numstat"))
+    # A throwaway index (GIT_INDEX_FILE), seeded from HEAD, exactly as
+    # `receipts.worktree_sha` does. Staging into the *real* index here was the
+    # subtler half of the same bug: `git commit` commits the whole index, so
+    # between this call and `commit_item` a sibling could commit our staged
+    # files, and the item's own commit then came out empty. Nothing shared is
+    # touched now, so this needs no lock and cannot lose a race.
+    with tempfile.TemporaryDirectory(prefix="pl-stat-") as tmp:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
+        # Seed from HEAD so the diff is against the last commit rather than
+        # against nothing. A repo with no commits yet (the first item of a
+        # fresh run) has no HEAD to read, and an empty index is then already
+        # the right starting point.
+        if subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", "-q", "HEAD"],
+            capture_output=True,
+            env=safety.agent_env(dict(os.environ)),
+        ).returncode == 0:
+            _git(root, "read-tree", "HEAD", env=env)
+        _git(root, "add", "-A" if scope is None else scope, env=env)
+        files, insertions, deletions = _numstat_totals(
+            _git(root, "diff", "--cached", "--numstat", env=env)
+        )
+        # The name-list comes from the same private index: the scope diff
+        # (1b-4) used to read it off the real one, which is now empty here.
+        # -z: raw NUL-separated names, so core.quotepath never octal-escapes a
+        # non-ASCII path into a spurious out-of-scope match.
+        paths = tuple(
+            path
+            for path in _git(
+                root, "diff", "--cached", "--name-only", "-z", env=env
+            ).split("\0")
+            if path
+        )
+    return files, insertions, deletions, paths
 
 
-def commit_item(root: Path, item_id: str, statement: str, *, body: str = "") -> CommitInfo:
+def commit_item(
+    root: Path,
+    item_id: str,
+    statement: str,
+    *,
+    body: str = "",
+    scope: str | None = None,
+) -> CommitInfo:
     """The mechanical commit: subject cites the item id, never model-chosen.
 
     ``--allow-empty`` keeps the one-item-one-commit invariant even when a
@@ -715,13 +769,24 @@ def commit_item(root: Path, item_id: str, statement: str, *, body: str = "") -> 
     identity and signing is forced off, regardless of operator git config.
     """
     root = Path(root)
-    _git(root, "add", "-A")
     message = f"{item_id}: {statement}"
     if body:
         message += f"\n\n{body}"
-    _git(root, "commit", "--allow-empty", "--no-gpg-sign", "-m", message, env=_COMMIT_ENV)
-    sha = _git(root, "rev-parse", "HEAD").strip()
-    numstat = _git(root, "diff-tree", "--no-commit-id", "--numstat", "--root", "-r", "HEAD")
+    # `scope` stages one directory instead of the whole tree, so a parallel
+    # item cannot sweep a sibling's half-finished work into its own commit.
+    # The lock is held across add+commit+rev-parse: git's index is one file
+    # with its own lock, and HEAD read after another thread committed would
+    # attribute that thread's sha to this item.
+    with isolation.COMMIT_LOCK:
+        _git(root, "add", "-A" if scope is None else scope)
+        _git(
+            root, "commit", "--allow-empty", "--no-gpg-sign", "-m", message,
+            env=_COMMIT_ENV,
+        )
+        sha = _git(root, "rev-parse", "HEAD").strip()
+        numstat = _git(
+            root, "diff-tree", "--no-commit-id", "--numstat", "--root", "-r", "HEAD"
+        )
     files, insertions, deletions = _numstat_totals(numstat)
     return CommitInfo(sha=sha, files=files, insertions=insertions, deletions=deletions)
 
@@ -780,6 +845,7 @@ def run_verify(
     root: Path,
     *,
     now: int,
+    item_scope: Path | None = None,
 ) -> tuple[str, int]:
     """Run the item's verify commands in order; stop at the first non-zero.
 
@@ -802,7 +868,7 @@ def run_verify(
         started = time.monotonic()
         exit_code, output = _run_shell(command, root, timeout_s)
         duration_ms = int((time.monotonic() - started) * 1000)
-        tree_sha = receipts.worktree_sha(root)
+        tree_sha = receipts.worktree_sha(root, item_scope)
         assertion_count = receipts.parse_assertion_count(output, assertion_regex)
         control_exit = None
         if exit_code == 0 and control is not None:
@@ -1037,6 +1103,15 @@ def run_item(
     bounds.check_iteration_budget(conn, run_id)
     ceiling = bounds.item_ceiling(conn, run_id)
 
+    # `None` for a serial item: the whole worktree, exactly as before. For a
+    # parallel item it is the one directory that item may write, and the three
+    # whole-tree operations below (retry reset, receipt tree_sha, commit) are
+    # scoped to it so concurrent items cannot destroy, expire or steal each
+    # other's work.
+    item_scope = isolation.scope_of(conn, root, item_id)
+    if item_scope is not None:
+        isolation.ensure_part_dir(root, item_id)
+
     prior = conn.execute(
         "SELECT outcome, error FROM attempt WHERE item_id = ? AND ended_at IS NOT NULL"
         " ORDER BY seq DESC LIMIT 1",
@@ -1066,7 +1141,12 @@ def run_item(
         # reset — their debris could make the retry's verify pass spuriously.
         outcome, error = prior
         if not (outcome == "abandoned" and (error or "").startswith(TRANSPORT_EXHAUSTED)):
-            reset_worktree(root)
+            # Scoped for a parallel item: `git reset --hard` here would delete
+            # a sibling's in-flight work with no record it ever existed.
+            if item_scope is None:
+                reset_worktree(root)
+            else:
+                isolation.reset_part(root, item_id)
 
     # Toolchain preflight (SPEC.md §8, 1b-6): a verify naming an absent binary
     # can never pass, so park it exit-2-style now and spend zero executor
@@ -1332,7 +1412,7 @@ def run_item(
 
     queue.start_verifying(conn, path, item_id, reason="EXECUTE finished")
     command, exit_code = run_verify(
-        conn, path, run_id, item_id, attempt, root, now=now
+        conn, path, run_id, item_id, attempt, root, now=now, item_scope=item_scope
     )
 
     if exit_code == 2:
@@ -1359,7 +1439,7 @@ def run_item(
         )
 
     verdict = receipts.check_gate(
-        conn, item_id, tree_sha=receipts.worktree_sha(root)
+        conn, item_id, tree_sha=receipts.worktree_sha(root, item_scope)
     )
     if verdict.status in ("drop", "control_passed"):
         # The verify itself is lying; a retry re-runs the same lie. Halt.
@@ -1386,7 +1466,9 @@ def run_item(
             transport_retries=transport,
         )
 
-    files, insertions, deletions = stage_all(root)
+    files, insertions, deletions, staged_paths = stage_all(
+        root, None if item_scope is None else isolation.part_pathspec(item_id)
+    )
     # The item's whole footprint (1b-4): the worktree was reset to the last
     # commit at attempt start (or resumed from a transport-abandoned attempt's
     # tree — still this item's own writing), so the staged name-list at this
@@ -1394,9 +1476,7 @@ def run_item(
     # tools and cannot change the tree. -z: raw NUL-separated names, so
     # core.quotepath never octal-escapes a non-ASCII path into a spurious
     # mismatch.
-    staged_paths = tuple(
-        p for p in _git(root, "diff", "--cached", "--name-only", "-z").split("\0") if p
-    )
+
     commit_payload = assemble_payload(
         "COMMIT",
         _pinned(conn, run_id, item_id, root),
@@ -1458,7 +1538,13 @@ def run_item(
         transport_retries=transport,
         model_served=_served_model(usages),
     )
-    info = commit_item(root, item_id, statement, body=commit_step.text)
+    info = commit_item(
+        root,
+        item_id,
+        statement,
+        body=commit_step.text,
+        scope=None if item_scope is None else isolation.part_pathspec(item_id),
+    )
     append_event(
         conn,
         path,

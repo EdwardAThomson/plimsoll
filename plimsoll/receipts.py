@@ -45,18 +45,28 @@ __all__ = [
 ]
 
 
-def worktree_sha(root: str | Path) -> str:
+def worktree_sha(root: str | Path, scope: str | Path | None = None) -> str:
     """Deterministic SHA of the working tree — tracked, staged, and untracked.
 
-    A throwaway index (``GIT_INDEX_FILE``) takes ``git add -A`` and
+    A throwaway index (``GIT_INDEX_FILE``) takes ``git add`` and
     ``git write-tree``, so the real index is never touched and the SHA covers
     exactly what a verify command could see (ignored files excluded).
+
+    ``scope`` narrows it to one subtree, which is what makes a receipt
+    survivable when items run concurrently. Over the whole tree, a sibling
+    saving an unrelated file between an item's verify and its gate changes the
+    SHA and silently expires a receipt that was honestly earned. A scoped item
+    writes only inside its own directory, so hashing that directory answers
+    the question the receipt actually asks: is what I verified still what I am
+    about to commit. ``None`` is the serial case and hashes everything,
+    unchanged.
     """
     root = Path(root)
+    pathspec = "-A" if scope is None else str(Path(scope).relative_to(root).as_posix())
     with tempfile.TemporaryDirectory(prefix="bh-tree-") as tmp:
         env = safety.agent_env(dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index")))
         subprocess.run(
-            ["git", "-C", str(root), "add", "-A"],
+            ["git", "-C", str(root), "add", pathspec],
             env=env,
             check=True,
             capture_output=True,

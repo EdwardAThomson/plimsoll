@@ -38,10 +38,11 @@ import os
 import sqlite3
 import time
 from collections.abc import Callable
+from concurrent import futures
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from plimsoll import audit, blocked, bounds, loop, presets, queue, stall
+from plimsoll import audit, blocked, bounds, db, isolation, loop, presets, queue, stall
 from plimsoll import executor as executor_mod
 from plimsoll.db import ensure_state_dir, state_dir
 from plimsoll.events import append_event
@@ -222,6 +223,65 @@ def _stamp_time(now: float) -> str:
     return datetime.fromtimestamp(now, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _drive_batch(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    run_id: str,
+    batch: list[str],
+    drive: Callable[..., str],
+) -> list[str]:
+    """Run a parallel batch to completion; return every item's final state.
+
+    Threads, not processes: every step is a subprocess or an HTTP call, so the
+    GIL is not the constraint and a thread keeps the one sqlite connection and
+    the one event stream shared, which is what makes seq allocation and the
+    commit lock work at all.
+
+    Nothing is cancelled when one item fails. Each item's failure is already
+    recorded against itself — a failed attempt, a park, a block — and killing
+    its siblings mid-step would abandon work that was going fine and leave
+    their attempts open. The batch is a scheduling decision, not a
+    transaction.
+    """
+    def in_own_connection(item_id: str) -> str:
+        worker_conn = db.reconnect(conn)
+        try:
+            return drive(item_id, worker_conn)
+        finally:
+            worker_conn.close()
+
+    results: dict[str, str] = {}
+    with futures.ThreadPoolExecutor(max_workers=len(batch)) as pool:
+        submitted = {
+            pool.submit(in_own_connection, item_id): item_id for item_id in batch
+        }
+        for future in futures.as_completed(submitted):
+            item_id = submitted[future]
+            try:
+                results[item_id] = future.result()
+            except bounds.IterationBudgetExhausted:
+                raise
+            except Exception as exc:  # noqa: BLE001 - recorded, then re-raised
+                # One worker's crash must not vanish into a future nobody
+                # reads. Recorded against the run before it propagates, so the
+                # event stream shows which item died even if the traceback
+                # only names the driver.
+                append_event(
+                    conn,
+                    path,
+                    run_id,
+                    "item.state_changed",
+                    item_id=item_id,
+                    data={
+                        "from": "running",
+                        "to": "failed",
+                        "reason": f"worker raised: {type(exc).__name__}: {exc}",
+                    },
+                )
+                raise
+    return [results[item_id] for item_id in batch]
+
+
 def _item_counts(conn: sqlite3.Connection, run_id: str) -> tuple[int, int]:
     done, total = conn.execute(
         "SELECT COALESCE(SUM(state = 'done'), 0), COUNT(*) FROM item"
@@ -322,6 +382,10 @@ def run_loop(
     *,
     now: int,
     model: str = "faux-1",
+    # 1 keeps the pre-parallel behaviour exactly: one item at a time, whatever
+    # the checklist declares. Raising it is the operator's decision, because
+    # each concurrent item is a whole session being billed at once.
+    max_parallel: int = 1,
     # None derives it from the run's own executor. An explicit value still
     # wins, because the tests that exercise reclamation need to name a TTL,
     # and a caller who says 60 means 60.
@@ -461,11 +525,11 @@ def run_loop(
             # to the operator. Checked after the row fetch so a finished run
             # takes goal_verified above, never a pause.
             return "paused"
-        try:
-            state = loop.run_item(
-                conn,
+        def drive(item_id: str, worker_conn: sqlite3.Connection | None = None) -> str:
+            return loop.run_item(
+                worker_conn if worker_conn is not None else conn,
                 path,
-                row[0],
+                item_id,
                 backend,
                 root,
                 now=now,
@@ -475,16 +539,30 @@ def run_loop(
                 executor=executor,
                 clock=clock,
             )
+
+        batch = (
+            isolation.parallel_batch(conn, run_id, limit=max_parallel)
+            if max_parallel > 1
+            else []
+        )
+        try:
+            if batch:
+                states = _drive_batch(conn, path, run_id, batch, drive)
+            else:
+                states = [drive(row[0])]
         except bounds.IterationBudgetExhausted:
             # A refusal, not an ending: nothing was claimed, and the run row
             # stays open for the operator's stop (or raised budget).
             return "budget_exhausted"
-        if state == "paused":
+        # A control verb answered by any worker ends the whole call: `pause`
+        # means stop now, and honouring it for one item while others carry on
+        # would be a pause that does not pause.
+        if "paused" in states:
             clear_control(control_root)
             return "paused"
-        if state == "transport_exhausted":
+        if "transport_exhausted" in states:
             return "transport_exhausted"
-        items_this_call += 1
+        items_this_call += len(states)
         # DOC AUDIT every N items (SPEC.md §3, 1b-13): the window is derived
         # from the event stream, so a resumed run picks up its predecessor's
         # unaudited commits rather than restarting the count.

@@ -1,0 +1,146 @@
+"""Per-item isolation: what makes two items safe to run at the same time.
+
+The state layer has always been shaped for concurrency — `claim_id`,
+`heartbeat_at`, `reclaim_stale`, a real dependency DAG, and `promote_ready`
+promoting every eligible item at once — while the driver ran one item at a
+time. The obstacle was never the queue. It was the worktree: three operations
+in `loop.run_item` are whole-tree operations that would corrupt a sibling's
+work outright.
+
+``git add -A`` before each commit would sweep a sibling's half-finished files
+into the wrong item's commit. ``receipts.worktree_sha`` hashes the whole tree,
+so a sibling saving a file between an item's verify and its gate silently
+expires a receipt that was honestly earned. And ``reset_worktree`` runs
+``git reset --hard`` and ``git clean -fd`` on every retry, which would delete
+a concurrent item's work with no trace that it ever existed.
+
+A git worktree per item would fix all three and costs a checkout per item,
+plus merge conflicts as a brand new failure mode the harness has no concept
+of. The cheaper unit is a directory: a parallel item writes only inside
+``parts/<item_id>/``, and the three operations above are scoped to it. An item
+that needs to work on a shared document copies it in and edits the copy; the
+join item that depends on the parallel set reads their directories and
+produces the merged artifact. That join is an ordinary DAG node — `item_dep`
+already expresses it — so nothing new is needed to express "then triage".
+
+Commits are serialised rather than removed. Only one thread is inside git at a
+time, which keeps SPEC.md §9's tick-and-commit a single atomic claim and keeps
+one item equal to one commit. Serialising the commit is cheap; serialising the
+work is the thing worth avoiding.
+
+**Parallel is opt-in and per item** (`item.parallel`, schema v14, default 0).
+Build items are refused outright: their whole purpose is to change the shared
+tree, and a build item confined to a scratch directory has not built anything.
+Every run authored before this existed is serial by default, which is the
+direction a mistake should fail in.
+"""
+
+from __future__ import annotations
+
+import shutil
+import sqlite3
+import threading
+from pathlib import Path
+
+PARTS_DIRNAME = "parts"
+
+# One thread inside git at a time, process-wide. git's index is a single file
+# with its own lock, and two concurrent `git add` calls against one repo fail
+# or interleave; neither is a thing to discover during a run. Held for the
+# whole add+commit so no other item can stage between our add and our commit.
+COMMIT_LOCK = threading.RLock()
+
+# Ceiling on concurrent items. Not a throughput knob: each parallel item is a
+# whole `claude -p` session on the delegate path, so this bounds how much of
+# the subscription one run can be spending at once, and how many failures an
+# operator has to read at the same time.
+DEFAULT_MAX_PARALLEL = 4
+
+
+def part_dir(root: str | Path, item_id: str) -> Path:
+    """Where this item may write. Relative to the run root, inside the repo."""
+    return Path(root) / PARTS_DIRNAME / item_id
+
+
+def part_pathspec(item_id: str) -> str:
+    """The item's directory as a git pathspec, POSIX separators always."""
+    return f"{PARTS_DIRNAME}/{item_id}"
+
+
+def is_parallel(conn: sqlite3.Connection, item_id: str) -> bool:
+    """Whether this item runs isolated in its own directory.
+
+    Read defensively: a row from a database predating the column has no such
+    key, and serial is the safe answer for anything we cannot ask.
+    """
+    row = conn.execute(
+        "SELECT parallel, kind FROM item WHERE id = ?", (item_id,)
+    ).fetchone()
+    if row is None:
+        return False
+    parallel, kind = row
+    return bool(parallel) and kind == "inquiry"
+
+
+def ensure_part_dir(root: str | Path, item_id: str) -> Path:
+    """Create the item's directory before it runs, so it always has one."""
+    target = part_dir(root, item_id)
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def reset_part(root: str | Path, item_id: str) -> None:
+    """Discard a failed attempt's debris, scoped to one item.
+
+    The serial equivalent is ``git reset --hard && git clean -fd``, and the
+    meaning is identical: a retry starts from a known state rather than from
+    whatever the failed attempt left, which could make the retry's verify pass
+    spuriously. What differs is the blast radius. Run against the whole tree
+    while a sibling is working, it would delete that sibling's files outright.
+    """
+    target = part_dir(root, item_id)
+    shutil.rmtree(target, ignore_errors=True)
+    target.mkdir(parents=True, exist_ok=True)
+
+
+def scope_of(conn: sqlite3.Connection, root: str | Path, item_id: str) -> Path | None:
+    """The subtree an item's receipts and commits are confined to, or None.
+
+    ``None`` means the whole worktree: the serial case, unchanged.
+    """
+    if not is_parallel(conn, item_id):
+        return None
+    return part_dir(root, item_id)
+
+
+def parallel_batch(
+    conn: sqlite3.Connection, run_id: str, *, limit: int = DEFAULT_MAX_PARALLEL
+) -> list[str]:
+    """Ready items that may run together, or [] if the next one may not.
+
+    Deliberately all-or-nothing on the head of the queue. Mixing a serial item
+    into a parallel batch would put a whole-tree ``git add -A`` alongside
+    workers writing files, which is the exact corruption this module exists to
+    prevent. So: if the lowest-ordinal ready item is parallel, take the
+    parallel run of ready items; otherwise the caller runs one item serially,
+    exactly as before.
+    """
+    if sqlite3.threadsafety < 3:
+        # The batch shares one connection across threads. CPython ships
+        # sqlite3 compiled SERIALIZED, but a build that does not would corrupt
+        # rather than raise, so this is checked rather than assumed. Serial is
+        # always correct; parallel on an unserialized driver is not.
+        return []
+    rows = conn.execute(
+        "SELECT id, parallel, kind FROM item"
+        " WHERE run_id = ? AND state = 'ready' ORDER BY ordinal",
+        (run_id,),
+    ).fetchall()
+    batch: list[str] = []
+    for item_id, parallel, kind in rows:
+        if not (parallel and kind == "inquiry"):
+            break
+        batch.append(item_id)
+        if len(batch) >= limit:
+            break
+    return batch if len(batch) > 1 else []

@@ -87,7 +87,7 @@ def test_harness_state_never_staged(repo):
     conn.close()
     assert (repo / ".plimsoll" / ".gitignore").read_text(encoding="utf-8") == "*\n"
     (repo / "out.txt").write_text("built\n", encoding="utf-8")
-    files, insertions, _ = stage_all(repo)
+    files, insertions, _, _ = stage_all(repo)
     assert (files, insertions) == (1, 1)  # out.txt only, nothing under .plimsoll/
     info = commit_item(repo, ITEM, "do the thing")
     committed = _git(
@@ -106,7 +106,7 @@ def test_gitignore_added_to_preexisting_state_dir(repo):
     conn = open_db(repo)
     conn.close()
     assert (state / ".gitignore").read_text(encoding="utf-8") == "*\n"
-    assert stage_all(repo) == (0, 0, 0)
+    assert stage_all(repo) == (0, 0, 0, ())
 
 
 def test_append_event_restores_self_ignore(repo):
@@ -121,7 +121,7 @@ def test_append_event_restores_self_ignore(repo):
     append_event(conn, events_path(repo), "r_000000000001", "run.started")
     conn.close()
     assert (repo / ".plimsoll" / ".gitignore").read_text(encoding="utf-8") == "*\n"
-    assert stage_all(repo) == (0, 0, 0)
+    assert stage_all(repo) == (0, 0, 0, ())
 
 
 def test_allow_empty_holds(repo):

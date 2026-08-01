@@ -200,8 +200,8 @@ def test_stale_tree_sha_does_not_tick(repo, db, monkeypatch):
     real = receipts.worktree_sha
     calls = {"n": 0}
 
-    def mutate_after_first(root):
-        sha = real(root)
+    def mutate_after_first(root, scope=None):
+        sha = real(root, scope)
         calls["n"] += 1
         if calls["n"] == 1:  # right after the verify's receipt is bound
             (repo / "surprise.txt").write_text("mutated\n", encoding="utf-8")
