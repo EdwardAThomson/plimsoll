@@ -17,6 +17,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SPEC = REPO_ROOT / "SPEC.md"
 
@@ -277,6 +279,56 @@ def test_d9_amendment_leaves_the_seam_design_and_section_16_alone():
         " the JSON itself rather than routing through `claude_cli_interface`."
         in unwrapped
     )
+
+
+# The inventory: every clause this run superseded, with the divergence that
+# superseded it. The four blocks above assert what each note *says*, which is
+# the part that differs; this is the part that does not. It exists so the
+# roll-up is one list rather than a habit of remembering to write a fifth
+# `_survives_its_amendment` test, and so the negative control below has a
+# positive half to be a control on: same function, same document, one input
+# changed.
+
+SUPERSEDED_CLAUSES = [
+    ("D2", D2_CLAUSE),
+    ("D3", D3_CLAUSE),
+    ("D5", D5_CLAUSE),
+    ("D9", D9_CLAUSE),
+]
+
+# A clause of the same shape as D2's, differing only in a number SPEC.md has
+# never carried. Same shape because a control that swapped in obvious nonsense
+# would only prove the checker rejects nonsense, and the failure being guarded
+# against is a real clause quietly edited away.
+ABSENT_CLAUSE = "`max_step_cost` trips at 9×"
+
+
+@pytest.mark.parametrize(
+    "divergence,clause", SUPERSEDED_CLAUSES, ids=[d for d, _ in SUPERSEDED_CLAUSES]
+)
+def test_superseded_clause_survives_in_spec_with_its_dated_note(divergence, clause):
+    """Clause still present, dated note citing DIVERGENCES.md beside it."""
+    assert amendment_defect(SPEC.read_text(encoding="utf-8"), clause, divergence) is None
+
+
+def test_superseded_clause_check_fails_for_a_clause_spec_does_not_contain():
+    """Negative control for the test directly above, on the real document.
+
+    The synthetic controls further down prove the checker discriminates over
+    documents this file builds. They cannot prove the four rows above are
+    reading `SPEC.md` at all: a checker that returned `None` unconditionally,
+    or a `SPEC` path resolving to something empty, would pass all four and this
+    file would report success while guarding nothing. So the control holds the
+    document fixed and changes only the clause.
+    """
+    spec = SPEC.read_text(encoding="utf-8")
+    assert ABSENT_CLAUSE not in spec, (
+        f"{ABSENT_CLAUSE!r} was chosen because SPEC.md does not contain it;"
+        " pick another absent clause for this control"
+    )
+    defect = amendment_defect(spec, ABSENT_CLAUSE, "D2")
+    assert defect is not None
+    assert "gone from the document" in defect
 
 
 # Negative controls for the checker itself. Each is the real arrangement with
