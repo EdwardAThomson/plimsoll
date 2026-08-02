@@ -23,6 +23,16 @@ join item that depends on the parallel set reads their directories and
 produces the merged artifact. That join is an ordinary DAG node — `item_dep`
 already expresses it — so nothing new is needed to express "then triage".
 
+Confining the commit to the directory means anything written outside it is
+committed by nobody. Until 2026-08-02 that was also *silent*: the write never
+reached the staged name-list, so the scope diff could not report it either,
+and the next worktree reset deleted it with no event, file or report that it
+had existed. Both doors are now shut. The harness-owned tool loop refuses the
+write at the moment it is attempted (`loop._dispatch_tool`), and every path is
+checked against `part_escapes` at commit time, which is the only door the
+delegate path has: `claude -p` owns its own tool loop and writes files the
+harness never sees until they are on disk.
+
 Commits are serialised rather than removed. Only one thread is inside git at a
 time, which keeps SPEC.md §9's tick-and-commit a single atomic claim and keeps
 one item equal to one commit. Serialising the commit is cheap; serialising the
@@ -41,9 +51,10 @@ import shutil
 import sqlite3
 import sys
 import threading
+from collections.abc import Iterable
 from pathlib import Path
 
-from plimsoll import capacity
+from plimsoll import assumptions, audit, blocked, capacity, findings
 
 
 def log(message: str) -> None:
@@ -66,6 +77,53 @@ COMMIT_LOCK = threading.RLock()
 # the subscription one run can be spending at once, and how many failures an
 # operator has to read at the same time.
 DEFAULT_MAX_PARALLEL = 4
+
+
+# The run root's own documents, written by the harness while an item runs and
+# so dirty in the worktree at the moment a parallel item commits. SPEC.md §7's
+# artifact table owns all four: `loop.run_item` appends the item's own DEVLOG
+# entry, `plimsoll finding` and `plimsoll assumption` are the recorders an
+# inquiry item is told to use (the step prompt's findings block), and
+# BLOCKED.md is re-rendered whenever any item parks. None of them is the
+# item's own writing, so counting them as escaped work would fire the report
+# on every parallel item and teach an operator to ignore the one event that
+# means something. That a parallel item's scoped commit never takes these
+# either is a real and separate gap: the next serial item's `git add -A`
+# sweeps them up, and a serial retry's `git reset --hard` reverts them.
+HARNESS_DOCUMENTS = frozenset(
+    {
+        audit.DEVLOG,
+        blocked.BLOCKED_FILENAME,
+        findings.FINDINGS_FILENAME,
+        assumptions.ASSUMPTIONS_FILENAME,
+    }
+)
+
+
+def part_escapes(paths: Iterable[str]) -> tuple[str, ...]:
+    """Of ``paths`` (repo-relative, POSIX), the ones no item's commit will take.
+
+    A parallel item's commit is scoped to ``parts/<item_id>`` and so is the
+    reset that follows a failed attempt. Everything under ``parts/`` therefore
+    belongs to some item and gets committed by it; everything else, written by
+    a parallel item, is committed by nobody. It survives in the worktree until
+    the next serial item's ``git add -A`` claims it under the wrong item's
+    name or the next ``reset_worktree`` deletes it, and until this function
+    existed neither outcome left an event, a file or a line of report behind.
+
+    Deliberately blind to *which* part directory a path is under. While a
+    batch runs, a sibling's half-written files are legitimately dirty under
+    their own directory, and nothing in the tree can tell those apart from our
+    agent writing into a sibling's directory. That failure is the
+    interleaving one, not the silent-loss one, and it is `stage_all`'s scoped
+    commit that prevents it.
+    """
+    prefix = f"{PARTS_DIRNAME}/"
+    return tuple(
+        path
+        for path in paths
+        if not path.startswith(prefix) and path not in HARNESS_DOCUMENTS
+    )
 
 
 def part_dir(root: str | Path, item_id: str) -> Path:

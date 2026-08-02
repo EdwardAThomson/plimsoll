@@ -231,6 +231,16 @@ class PinnedContext:
     # describable for a day and has still never been walked, because nothing
     # ever told an agent there was a reason to walk it.
     prior_attempt: PriorAttempt | None = None
+    # ``parts/<item_id>`` for an item running alongside others, ``""`` for a
+    # serial item, whose commit takes the whole tree and which may therefore
+    # write anywhere in it. Pinned rather than passed as a step argument
+    # because the executor seam (SPEC.md §16) carries the payload and nothing
+    # else: `LoopExecutor` has no database connection and cannot ask whether
+    # an item is parallel. Not rendered into the prompt (the planner already
+    # writes the constraint into a parallel item's statement, plan.py): it is
+    # here so `_dispatch_tool` can refuse a write the item's commit would
+    # silently drop.
+    part_scope: str = ""
 
 
 @dataclass(frozen=True)
@@ -549,8 +559,22 @@ def _resolve(root: Path, rel: str) -> Path:
     return resolved
 
 
-def _dispatch_tool(root: Path, allowed: frozenset[str], call: ToolCall) -> str:
-    """Execute one tool call; the result string goes back into the session."""
+def _dispatch_tool(
+    root: Path,
+    allowed: frozenset[str],
+    call: ToolCall,
+    *,
+    write_scope: str | None = None,
+) -> str:
+    """Execute one tool call; the result string goes back into the session.
+
+    ``write_scope`` is the parallel item's ``parts/<item_id>`` (``None`` for a
+    serial item, which may write anywhere in the worktree it commits whole).
+    A write outside it is refused rather than performed, because performing it
+    is the worse outcome: the item's commit is scoped to that directory, so
+    the file would be committed by nobody and deleted by the next worktree
+    reset, and the agent would have been told the write succeeded.
+    """
     if call.name not in allowed:
         raise UnknownTool(f"tool {call.name!r} is not available to this step")
     rel = str(call.arguments["path"])
@@ -576,6 +600,22 @@ def _dispatch_tool(root: Path, allowed: frozenset[str], call: ToolCall) -> str:
             return path.read_text(encoding="utf-8")
         except OSError as exc:
             return f"error: {exc}"
+    if write_scope is not None and not path.is_relative_to(
+        (Path(root) / write_scope).resolve()
+    ):
+        # Refused, not raised, for the reason the masked-secret refusal above
+        # is: the step is told at the moment it tries, in terms it can act on,
+        # and carries on. Reads are untouched: an item confined to one
+        # directory for its *writes* still has to read the repository to do
+        # any work worth doing.
+        return (
+            f"refused: {rel!r} is outside {write_scope}/, which is the only"
+            " directory this item's commit takes. This item runs alongside"
+            " other items, so the harness commits and resets one directory per"
+            " item; a file written anywhere else is committed by nobody and"
+            " deleted by the next worktree reset, with nothing left to show it"
+            f" existed. Write it under {write_scope}/ instead."
+        )
     content = str(call.arguments["content"])
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
@@ -857,7 +897,12 @@ def run_step(
                 )
             tool_calls += 1
             try:
-                result = _dispatch_tool(Path(root), allowed, call)
+                result = _dispatch_tool(
+                    Path(root),
+                    allowed,
+                    call,
+                    write_scope=payload.pinned.part_scope or None,
+                )
             except (UnknownTool, KeyError, TypeError) as exc:
                 # Model garbage — unknown/disallowed tool or malformed
                 # arguments. PathEscapesRoot is deliberately NOT here.
@@ -942,6 +987,47 @@ def _numstat_totals(numstat: str) -> tuple[int, int, int]:
     return files, insertions, deletions
 
 
+def _diff_vs_head(root: Path, scope: str | None) -> tuple[str, tuple[str, ...]]:
+    """``(numstat, names)`` for ``scope`` against HEAD, in a throwaway index.
+
+    A throwaway index (GIT_INDEX_FILE), seeded from HEAD, exactly as
+    `receipts.worktree_sha` does. Staging into the *real* index was the
+    subtler half of the parallel-commit bug: `git commit` commits the whole
+    index, so between the stat and `commit_item` a sibling could commit our
+    staged files, and the item's own commit then came out empty. Nothing
+    shared is touched, so this needs no lock and cannot lose a race, which is
+    also what lets `out_of_part_changes` run a whole-tree `add` beside a
+    sibling's scoped one.
+    """
+    root = Path(root)
+    with tempfile.TemporaryDirectory(prefix="pl-stat-") as tmp:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
+        # Seed from HEAD so the diff is against the last commit rather than
+        # against nothing. A repo with no commits yet (the first item of a
+        # fresh run) has no HEAD to read, and an empty index is then already
+        # the right starting point.
+        if subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", "-q", "HEAD"],
+            capture_output=True,
+            env=safety.agent_env(dict(os.environ)),
+        ).returncode == 0:
+            _git(root, "read-tree", "HEAD", env=env)
+        _git(root, "add", "-A" if scope is None else scope, env=env)
+        numstat = _git(root, "diff", "--cached", "--numstat", env=env)
+        # The name-list comes from the same private index: the scope diff
+        # (1b-4) used to read it off the real one, which is now empty here.
+        # -z: raw NUL-separated names, so core.quotepath never octal-escapes a
+        # non-ASCII path into a spurious out-of-scope match.
+        paths = tuple(
+            path
+            for path in _git(
+                root, "diff", "--cached", "--name-only", "-z", env=env
+            ).split("\0")
+            if path
+        )
+    return numstat, paths
+
+
 def stage_all(
     root: Path, scope: str | None = None
 ) -> tuple[int, int, int, tuple[str, ...]]:
@@ -958,41 +1044,30 @@ def stage_all(
     which found one item's commit carrying another's file while `commit_item`
     alone was scoped.
     """
-    root = Path(root)
-    # A throwaway index (GIT_INDEX_FILE), seeded from HEAD, exactly as
-    # `receipts.worktree_sha` does. Staging into the *real* index here was the
-    # subtler half of the same bug: `git commit` commits the whole index, so
-    # between this call and `commit_item` a sibling could commit our staged
-    # files, and the item's own commit then came out empty. Nothing shared is
-    # touched now, so this needs no lock and cannot lose a race.
-    with tempfile.TemporaryDirectory(prefix="pl-stat-") as tmp:
-        env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
-        # Seed from HEAD so the diff is against the last commit rather than
-        # against nothing. A repo with no commits yet (the first item of a
-        # fresh run) has no HEAD to read, and an empty index is then already
-        # the right starting point.
-        if subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "--verify", "-q", "HEAD"],
-            capture_output=True,
-            env=safety.agent_env(dict(os.environ)),
-        ).returncode == 0:
-            _git(root, "read-tree", "HEAD", env=env)
-        _git(root, "add", "-A" if scope is None else scope, env=env)
-        files, insertions, deletions = _numstat_totals(
-            _git(root, "diff", "--cached", "--numstat", env=env)
-        )
-        # The name-list comes from the same private index: the scope diff
-        # (1b-4) used to read it off the real one, which is now empty here.
-        # -z: raw NUL-separated names, so core.quotepath never octal-escapes a
-        # non-ASCII path into a spurious out-of-scope match.
-        paths = tuple(
-            path
-            for path in _git(
-                root, "diff", "--cached", "--name-only", "-z", env=env
-            ).split("\0")
-            if path
-        )
+    numstat, paths = _diff_vs_head(Path(root), scope)
+    files, insertions, deletions = _numstat_totals(numstat)
     return files, insertions, deletions, paths
+
+
+def out_of_part_changes(root: Path) -> tuple[str, ...]:
+    """What a parallel item wrote that its own scoped commit will not take.
+
+    The mirror image of `stage_all`'s scope, and the blind spot it created:
+    scoping the stage to ``parts/<item_id>`` means a write anywhere else never
+    reaches the staged name-list, so it is not committed, not reported by the
+    1b-4 scope diff (which reads that list), and deleted by the next
+    `reset_worktree`. Work that was done, paid for and destroyed, with no
+    event, file or line of report that it had existed.
+
+    Read from the whole tree rather than from what the item is known to have
+    written, because on the delegate path (SPEC.md §16) that is unknowable:
+    ``claude -p`` owns its tool loop and the harness never sees a write until
+    it is on disk. `isolation.part_escapes` then drops what belongs to some
+    item (anything under ``parts/``) and what the harness itself wrote
+    (``isolation.HARNESS_DOCUMENTS``), leaving the paths no commit will claim.
+    """
+    _, paths = _diff_vs_head(Path(root), None)
+    return isolation.part_escapes(paths)
 
 
 def commit_item(
@@ -1345,6 +1420,15 @@ def _pinned(
         mode=mode,
         run_root=str(root) if root is not None else "",
         prior_attempt=prior_attempt,
+        # The write door for a parallel item (see `PinnedContext.part_scope`).
+        # Read per step rather than passed down from `run_item` so every
+        # payload constructed here carries it, including the COMMIT payload,
+        # whose step has no tools and for which it is therefore inert.
+        part_scope=(
+            isolation.part_pathspec(item_id)
+            if isolation.is_parallel(conn, item_id)
+            else ""
+        ),
     )
 
 
@@ -1867,6 +1951,14 @@ def run_item(
     files, insertions, deletions, staged_paths = stage_all(
         root, None if item_scope is None else isolation.part_pathspec(item_id)
     )
+    # The other half of that scope: what the item wrote *outside* its part
+    # directory, which the line above cannot see and no commit will take.
+    # Captured at the same moment as the footprint, for the same reason (the
+    # tree is this item's own writing and COMMIT has no tools to change it)
+    # and reported after the commit, below. Serial items are not scanned at
+    # all: `stage_all` above already took the whole tree, so there is nothing
+    # outside it to lose.
+    escaped_paths = () if item_scope is None else out_of_part_changes(root)
     # The item's whole footprint (1b-4): the worktree was reset to the last
     # commit at attempt start (or resumed from a transport-abandoned attempt's
     # tree — still this item's own writing), so the staged name-list at this
@@ -1983,6 +2075,32 @@ def run_item(
             "deletions": info.deletions,
         },
     )
+    # Writes that left the item's part directory: reported here because the
+    # commit above could not take them and nothing else in the run will. The
+    # pathspec is not widened to catch them, because `parts/<item_id>`
+    # isolation is what makes a concurrent commit safe at all and widening it
+    # reinstates the sibling interleaving `stage_all` documents. The honest
+    # outcome is that the work is lost *and said to be lost*. `scope.exceeded` is the
+    # event SCHEMA.md §3 admits for "the item's footprint left its scope", and
+    # the part directory is precisely a parallel item's scope
+    # (`isolation.scope_of`), so this is that event rather than a new type.
+    # Emitted after commit.made, like the 1b-4 diff below: advisory, never
+    # blocking, and the commit stands either way.
+    if escaped_paths:
+        append_event(
+            conn,
+            path,
+            run_id,
+            "scope.exceeded",
+            item_id=item_id,
+            data={
+                "item_id": item_id,
+                "patterns": [f"{isolation.part_pathspec(item_id)}/"],
+                "files": list(escaped_paths),
+                "detail": "written outside the item's part directory: not"
+                " committed, and discarded by the next worktree reset",
+            },
+        )
     # Post-item scope diff (1b-4): advisory by construction — emitted after
     # commit.made, so the commit already stands whatever falls outside. An
     # unscoped item (no patterns declared) emits nothing.
