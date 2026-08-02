@@ -21,6 +21,13 @@ Decisions scoped to this item:
   from SCHEMA.md §2: unique ids / resolving deps, no cycles, agent items
   carry a verify command, ``bears_on`` non-empty on open runs, ``ordinal``
   topological.
+- **A sixth check, of a different character**, in its own call and its own
+  error type: ``validate_dependency_justification`` refuses a dependency
+  edge whose two items declare no file in common, unless the edge states a
+  ``reason`` (schema v16). The five are structural; this one is a judgement
+  about plausibility that can be wrong, which is why it is separable and why
+  it has an escape hatch. Run r_8d33e3b4185c chained six unrelated items into
+  a total order and lost nine hours to it.
 - **YAML is hand-rendered** with JSON-quoted scalars (JSON strings are valid
   YAML) — no PyYAML dependency, consistent with the survey stamp parser.
   The stamp is ``interpret.render_stamp(regenerable=False)``, which
@@ -42,6 +49,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -53,6 +61,7 @@ from plimsoll.interpret import (
     render_stamp,
 )
 from plimsoll.presets import AutonomyRefused, Preset
+from plimsoll.scope import in_scope
 from plimsoll.survey import parse_stamp
 from plimsoll.turn import Backend, Turn, Usage
 
@@ -69,6 +78,17 @@ EMIT_CHECKLIST_TOOL: dict[str, Any] = {
         "zero-based indices of earlier items in this same list. Every "
         "agent-owned item needs at least one runnable verify command that "
         "would fail if the work were not done.\n\n"
+        "DEPENDENCIES. An item depends on another only when it cannot be done "
+        "or verified until that item's commit exists. Independent fixes in "
+        "different files are not dependencies, however natural the reading "
+        "order looks: chaining them makes one failure take "
+        "out everything behind it, and one run lost nine hours that way when "
+        "the first of six chained items blocked and five items that could all "
+        "have run sat waiting on it. The checklist is refused at freeze if an "
+        "edge joins two items whose declared scopes have no file in common. "
+        "Where such a dependency is real (this item reads a document that one "
+        "writes; its verify invokes a flag that one adds), give the edge as "
+        "{depends_on: <index>, reason: '<why>'} and say so.\n\n"
         "PARALLELISM. Judge every inquiry item: does it actually need any "
         "other item's output, or is it only listed later out of habit? Set "
         "parallel=true on every inquiry item that does not. Investigations "
@@ -112,9 +132,37 @@ EMIT_CHECKLIST_TOOL: dict[str, Any] = {
                         },
                         "deps": {
                             "type": "array",
-                            "items": {"type": "integer"},
+                            "items": {
+                                "anyOf": [
+                                    {"type": "integer"},
+                                    {
+                                        "type": "object",
+                                        "required": ["depends_on"],
+                                        "properties": {
+                                            "depends_on": {"type": "integer"},
+                                            "reason": {
+                                                "type": "string",
+                                                "description": (
+                                                    "Why this item cannot be done"
+                                                    " or verified until that one's"
+                                                    " commit exists. Required when"
+                                                    " the two items declare no file"
+                                                    " in common."
+                                                ),
+                                            },
+                                        },
+                                    },
+                                ]
+                            },
                             "description": (
-                                "Zero-based indices of earlier items this one depends on."
+                                "Zero-based indices of earlier items this one"
+                                " depends on. A dependency means this item cannot"
+                                " be done or verified until that item's commit"
+                                " exists. Independent fixes in different files are"
+                                " NOT dependencies. Use the object form"
+                                " {depends_on: 2, reason: '...'} for a real"
+                                " dependency between items that touch no file in"
+                                " common."
                             ),
                         },
                         "parallel": {
@@ -206,6 +254,20 @@ class OrdinalNotTopological(ChecklistValidationError):
     """Validation 5: ``ordinal`` is a topological order consistent with ``deps``."""
 
 
+class UnjustifiedDependency(PlanError):
+    """A dependency edge joins two items with no declared file in common.
+
+    Deliberately **not** a ``ChecklistValidationError``. The five §2
+    validations are structural facts about the graph, decidable and quoted
+    from SCHEMA.md; this is a judgement about plausibility that can be wrong,
+    carries an escape hatch (``reason``), and is raised from its own call
+    (``validate_dependency_justification``) rather than from
+    ``validate_checklist``. Anything catching ``ChecklistValidationError``
+    means "this checklist is malformed" and should not start meaning "this
+    checklist is implausible"; ``PlanError`` still catches both.
+    """
+
+
 class ClosedRunGrowth(PlanError):
     """Frontier growth is for open runs; a closed checklist is frozen whole.
 
@@ -251,6 +313,19 @@ class ChecklistItem:
     # would run serially anyway, and a checklist that reads as parallel while
     # running serially is worse than one that never claimed to be.
     parallel: bool = False
+    # Why an edge is an edge (schema v16): ``(depends_on, reason)`` pairs, one
+    # per dep that carries a stated reason, the rest absent. ``deps`` stays a
+    # flat tuple of ids because every reader of the graph (the promoter, the
+    # queue, the cycle check) wants the edge and not the prose; only
+    # ``validate_dependency_justification`` and the YAML rendering read this.
+    dep_reasons: tuple[tuple[str, str], ...] = ()
+
+    def reason_for(self, dep: str) -> str | None:
+        """The stated reason for depending on ``dep``, or ``None`` if unstated."""
+        for target, reason in self.dep_reasons:
+            if target == dep:
+                return reason
+        return None
 
 
 @dataclass(frozen=True)
@@ -346,6 +421,138 @@ def validate_checklist(checklist: Checklist) -> None:
                 )
 
 
+def _scopes_intersect(left: Iterable[str], right: Iterable[str]) -> bool:
+    """True iff any pattern on one side covers any pattern on the other.
+
+    Not string equality: ``plimsoll/`` (a directory grant) covers
+    ``plimsoll/db.py``, and refusing that edge would be a false refusal of
+    correct work. ``scope.in_scope`` is the one place that knows the matching
+    rules (fnmatch, plus a trailing ``/`` as a literal prefix), so it is asked
+    twice with the sides swapped rather than reimplemented here. Two patterns
+    that are both globs (``plimsoll/*.py`` against ``plimsoll/p*.py``) do not
+    match each other as literals and read as disjoint; that direction errs
+    towards refusing, which the ``reason`` field answers in one sentence.
+    """
+    right = tuple(right)
+    for pattern in left:
+        for other in right:
+            if in_scope(pattern, (other,)) or in_scope(other, (pattern,)):
+                return True
+    return False
+
+
+def _informative_scopes(checklist: Checklist) -> dict[str, tuple[str, ...]]:
+    """Each item's declared scope, minus the patterns every item declares.
+
+    A pattern declared by all six items of run r_8d33e3b4185c (``tests/``)
+    cannot distinguish one pair of items from another, so sharing it is not
+    evidence of a dependency. Dropping it is what makes the rule see that
+    checklist's chain for what it was. An item declaring nothing else is left
+    with nothing, and is then treated exactly like an item that declared no
+    scope at all: it told us which files it touches only in terms that were
+    true of everything.
+    """
+    universal = set(universal_scope_patterns(checklist))
+    return {
+        item.id: tuple(p for p in item.scope if p not in universal)
+        for item in checklist.items
+    }
+
+
+def universal_scope_patterns(checklist: Checklist) -> tuple[str, ...]:
+    """The patterns every item declares, in first-declared order (may be empty).
+
+    One item declaring no scope empties the intersection and nothing is
+    discarded, which is the conservative direction: discarding less can only
+    make the rule quieter, and a false refusal is the expensive mistake here.
+    """
+    scopes = [set(item.scope) for item in checklist.items]
+    universal: set[str] = set.intersection(*scopes) if scopes else set()
+    seen: list[str] = []
+    for item in checklist.items:
+        for pattern in item.scope:
+            if pattern in universal and pattern not in seen:
+                seen.append(pattern)
+    return tuple(seen)
+
+
+def validate_dependency_justification(checklist: Checklist) -> None:
+    """Refuse dependency edges the checklist's own scopes say are fiction.
+
+    The sixth check, and a different animal from the five in
+    ``validate_checklist``: those are structural (SCHEMA.md §2, decidable,
+    quoted from the document), this is a judgement about plausibility. Hence
+    its own call and its own error type; ``plan()`` runs both, and
+    ``grow_frontier`` deliberately runs only the five (see there for why).
+
+    The rule, per edge: discard the patterns every item declares, then compare
+    what is left. If **both** items still declare a scope and the remaining
+    patterns do not intersect, the edge claims a dependency between two pieces
+    of work that touch no file in common, and the checklist is refused with
+    every offending edge and both scopes named, so the operator sees what PLAN
+    claimed. Two silences are deliberate:
+
+    - **an item with no declared scope says nothing**: scope is optional
+      (SCHEMA.md §2) and absence is not evidence. This is also what keeps the
+      closing-gate shape expressible: a final item that depends on everything
+      and runs the whole suite legitimately declares little or no scope, and
+      an item left with nothing after the discard counts as declaring none;
+    - **a stated ``reason`` settles it** (schema v16). A real dependency
+      between items with disjoint files exists (A writes the document B
+      reads, A adds the flag B's test invokes), and the enforcement is
+      deliberately weak, because the mechanical rule already catches the
+      pathological case and the reason turns the rest into an audit trail.
+
+    Freeze is the place for this. The checklist is frozen so that "4 of 6
+    complete" keeps meaning something, and the price is that a bad edge is
+    permanent once work starts; refusing here costs one more PLAN call and no
+    work at all. Evidence: run r_8d33e3b4185c, whose four chain edges cost
+    nine hours and five items that could all have run.
+    """
+    informative = _informative_scopes(checklist)
+    by_id = {item.id: item for item in checklist.items}
+    offences: list[str] = []
+    for item in checklist.items:
+        for dep in item.deps:
+            parent = by_id.get(dep)
+            if parent is None:
+                continue  # dangling; validation 1 is where that is reported
+            if not informative[item.id] or not informative[parent.id]:
+                continue
+            if item.reason_for(dep):
+                continue
+            if _scopes_intersect(informative[item.id], informative[parent.id]):
+                continue
+            offences.append(
+                f"  {item.id} (ordinal {item.ordinal}, {item.statement!r})"
+                f" depends on {parent.id} (ordinal {parent.ordinal},"
+                f" {parent.statement!r})\n"
+                f"    {item.id} scope: {', '.join(item.scope)}\n"
+                f"    {parent.id} scope: {', '.join(parent.scope)}"
+            )
+    if not offences:
+        return
+    discarded = universal_scope_patterns(checklist)
+    plural = "edge" if len(offences) == 1 else "edges"
+    raise UnjustifiedDependency(
+        f"{len(offences)} dependency {plural} unjustified: the two items"
+        " declare no file in common and no reason is given.\n"
+        + "\n".join(offences)
+        + (
+            "\n  (patterns every item declares carry no information and were"
+            f" discarded: {', '.join(discarded)})"
+            if discarded
+            else ""
+        )
+        + "\nA dependency means the later item cannot be done or verified"
+        " until the earlier one's commit exists. Independent fixes in"
+        " different files are not dependencies, and chaining them makes one"
+        " failure take out everything behind it (run r_8d33e3b4185c: one"
+        " blocked item left five runnable ones pending and the run"
+        " exhausted). Drop the edge, or give it a reason if it is real."
+    )
+
+
 def _require(condition: bool, message: str) -> None:
     if not condition:
         raise MalformedChecklistCall(message)
@@ -391,6 +598,29 @@ def _parse_verifies(raw: dict[str, Any], where: str) -> tuple[VerifySpec, ...]:
             )
         )
     return tuple(verifies)
+
+
+def _dep_entry(dep: Any, where: str) -> tuple[Any, str | None]:
+    """Split one raw ``deps`` entry into its target and its optional reason.
+
+    A dep is either the bare target (an index, or an existing item id in
+    ``grow_frontier``) or ``{"depends_on": <target>, "reason": "..."}``,
+    schema v16's escape hatch, keyed to match the ``item_dep`` columns. The
+    target is returned unvalidated: what a legal target *is* differs between
+    the freeze and frontier growth, and each caller already says so.
+    """
+    if not isinstance(dep, dict):
+        return dep, None
+    _require(
+        "depends_on" in dep,
+        f"{where}: a dep object needs 'depends_on', got {sorted(dep)!r}",
+    )
+    reason = dep.get("reason")
+    _require(
+        reason is None or (isinstance(reason, str) and reason.strip() != ""),
+        f"{where}: dep reason must be a non-empty string when present",
+    )
+    return dep["depends_on"], (reason.strip() if reason else None)
 
 
 def _parse_scope(raw: dict[str, Any], where: str) -> tuple[str, ...]:
@@ -446,9 +676,11 @@ def _build_checklist(args: dict[str, Any], mode: str, run_id: str) -> Checklist:
         )
 
         dep_ids: list[str] = []
+        dep_reasons: list[tuple[str, str]] = []
         raw_deps = raw.get("deps") or []
         _require(isinstance(raw_deps, list), f"{where}: deps must be a list")
-        for dep in raw_deps:
+        for raw_dep in raw_deps:
+            dep, reason = _dep_entry(raw_dep, where)
             _require(
                 isinstance(dep, int) and not isinstance(dep, bool),
                 f"{where}: deps entries must be integers (indices), got {dep!r}",
@@ -458,6 +690,8 @@ def _build_checklist(args: dict[str, Any], mode: str, run_id: str) -> Checklist:
                 f"{where}: dep index {dep} must point at an earlier item",
             )
             dep_ids.append(item_id(run_id, dep))
+            if reason:
+                dep_reasons.append((item_id(run_id, dep), reason))
         _require(
             len(dep_ids) == len(set(dep_ids)), f"{where}: deps repeat an index"
         )
@@ -476,6 +710,7 @@ def _build_checklist(args: dict[str, Any], mode: str, run_id: str) -> Checklist:
                 verify=tuple(verifies),
                 scope=_parse_scope(raw, where),
                 parallel=parallel,
+                dep_reasons=tuple(dep_reasons),
             )
         )
 
@@ -500,6 +735,17 @@ def render_checklist_yaml(checklist: Checklist) -> str:
             f"    bears_on: {_q(item.bears_on)}",
             f"    deps: {deps}",
         ]
+        if item.dep_reasons:
+            # A separate block rather than turning `deps` into a list of maps:
+            # the SCHEMA.md §2 shape of `deps` stays exactly as documented, and
+            # reasons are the rare case (rendered only when stated, like
+            # parallel above).
+            lines.append("    dep_reasons:")
+            for target, reason in item.dep_reasons:
+                lines += [
+                    f"      - depends_on: {_q(target)}",
+                    f"        reason: {_q(reason)}",
+                ]
         if item.parallel:
             # Rendered only when true: checklist.yaml is what an operator reads
             # to see the plan, and "parallel: false" on every serial item would
@@ -566,8 +812,9 @@ def load_checklist(
         for item in checklist.items:
             for dep in item.deps:
                 conn.execute(
-                    "INSERT INTO item_dep (item_id, depends_on) VALUES (?, ?)",
-                    (item.id, dep),
+                    "INSERT INTO item_dep (item_id, depends_on, reason)"
+                    " VALUES (?, ?, ?)",
+                    (item.id, dep, item.reason_for(dep)),
                 )
             for pattern in item.scope:
                 conn.execute(
@@ -607,6 +854,27 @@ def _render_prompt(
         "give deps as zero-based indices of earlier items. Every agent item "
         "must carry at least one verify command that fails when the work is "
         "not done. The checklist will be frozen: plan the whole run now.\n\n"
+        "Dependencies. A dependency means the later item cannot be done or "
+        "verified until the earlier one's commit exists. That is the only "
+        "thing an edge may mean here.\n"
+        "- Independent fixes in different files are not dependencies. Five "
+        "defects in five modules are five items that can all start at once, "
+        "and listing them in an order does not make them ordered.\n"
+        "- A chain of unrelated work is the expensive mistake, not a tidy "
+        "one. The queue runs whatever is ready, so a chain means one item's "
+        "failure takes out everything behind it: run r_8d33e3b4185c chained "
+        "six items, its first blocked twenty-one minutes in, five items that "
+        "could all have run stayed pending, and the run exhausted and did "
+        "nothing for nine hours.\n"
+        "- Declare `scope` per item. It is what the harness compares: an edge "
+        "between two items whose declared scopes have no file in common is "
+        "refused at freeze and the whole checklist comes back to be planned "
+        "again.\n"
+        "- Real dependencies between items that touch no file in common do "
+        "exist: this item reads a document that one writes, or its verify "
+        "invokes a flag that one adds. Give those as {depends_on: <index>, "
+        "reason: '<why>'}. State the reason plainly; it is what an operator "
+        "reads to audit the claim.\n\n"
         "Writing verify commands — the checklist is FROZEN, so a verify that "
         "is itself wrong permanently blocks an item that was built correctly, "
         "and nothing downstream can correct it. A run has already been lost "
@@ -699,6 +967,10 @@ def plan(
 
     checklist = _build_checklist(call.arguments, interpretation.mode, run_id)
     validate_checklist(checklist)
+    # The sixth check, after the five structural ones and before any side
+    # effect: a checklist refused here writes no file and no rows, so PLAN can
+    # simply be run again (r_8d33e3b4185c).
+    validate_dependency_justification(checklist)
 
     checklist_path = root / CHECKLIST_FILENAME
     stamp = render_stamp(run_id, generated_at, regenerable=False)
@@ -729,12 +1001,14 @@ def _existing_checklist(conn: sqlite3.Connection, run_id: str, mode: str) -> Che
         " WHERE run_id = ? ORDER BY ordinal",
         (run_id,),
     ).fetchall():
-        deps = tuple(
-            dep
-            for (dep,) in conn.execute(
-                "SELECT depends_on FROM item_dep WHERE item_id = ?", (iid,)
-            )
-        )
+        dep_rows = conn.execute(
+            "SELECT depends_on, reason FROM item_dep WHERE item_id = ?", (iid,)
+        ).fetchall()
+        deps = tuple(dep for dep, _ in dep_rows)
+        # Or a re-render after grow_frontier would drop the justification from
+        # checklist.yaml while the row kept it, which is the reading operator's
+        # only sight of it (same reason as `parallel` below).
+        dep_reasons = tuple((dep, reason) for dep, reason in dep_rows if reason)
         # rowid order is insertion order; verify ids are hashes, so ORDER BY
         # id would scramble the authored sequence (same as loop._pinned).
         verify = tuple(
@@ -770,6 +1044,7 @@ def _existing_checklist(conn: sqlite3.Connection, run_id: str, mode: str) -> Che
                 # Or a re-render after grow_frontier would silently drop the
                 # declaration from checklist.yaml while the row kept it.
                 parallel=bool(parallel),
+                dep_reasons=dep_reasons,
             )
         )
     return Checklist(mode=mode, items=tuple(items))
@@ -815,6 +1090,9 @@ def grow_frontier(
       ``bears_on`` non-empty on every item ("items that cannot state it do
       not enter the frontier") — run on existing + new together, so growth
       gets the same scrutiny as the freeze.
+
+    The five, and not ``validate_dependency_justification``: the reasoning is
+    at the call site below, where the rule is deliberately not run.
 
     Validation precedes every side effect. New rows land ``state='pending'``
     and are frozen in the same transaction (on an open run frozen means the
@@ -875,9 +1153,11 @@ def grow_frontier(
         )
 
         dep_ids: list[str] = []
+        dep_reasons: list[tuple[str, str]] = []
         raw_deps = raw.get("deps") or []
         _require(isinstance(raw_deps, list), f"{where}: deps must be a list")
-        for dep in raw_deps:
+        for raw_dep in raw_deps:
+            dep, reason = _dep_entry(raw_dep, where)
             if isinstance(dep, int) and not isinstance(dep, bool):
                 _require(
                     0 <= dep < position,
@@ -891,6 +1171,8 @@ def grow_frontier(
                     f" got {dep!r}",
                 )
                 dep_ids.append(dep)
+            if reason:
+                dep_reasons.append((dep_ids[-1], reason))
         _require(len(dep_ids) == len(set(dep_ids)), f"{where}: deps repeat")
 
         new_items.append(
@@ -905,11 +1187,27 @@ def grow_frontier(
                 verify=_parse_verifies(raw, where),
                 scope=_parse_scope(raw, where),
                 parallel=parallel,
+                dep_reasons=tuple(dep_reasons),
             )
         )
 
     merged = Checklist(mode=mode, items=existing.items + tuple(new_items))
     validate_checklist(merged)
+    # The five, and not the sixth. `validate_dependency_justification` is a
+    # freeze-time rule and the argument for it does not carry here. Its whole
+    # cheapness is that at freeze no work has happened and PLAN can simply be
+    # run again; growth happens mid-run, with committed items behind it, so a
+    # refusal there discards a frontier extension that findings have already
+    # paid for. And the harm it prevents is specific to the freeze: a total
+    # order fixed up front over items that were never ordered, which is what
+    # left five runnable items pending in r_8d33e3b4185c. Growth adds a few
+    # items at a time and its edges are usually the honest disjoint-file case
+    # the `reason` field exists for (a new item follows from what an earlier
+    # inquiry established, sharing no file with it), so applying the rule here
+    # would make the escape hatch compulsory on the normal path and prove
+    # nothing. Reasons are still parsed, stored and rendered on this path: the
+    # column is one column, and an operator reading checklist.yaml should not
+    # find that half the graph can explain itself and half cannot.
 
     with conn:
         for item in new_items:
@@ -935,8 +1233,9 @@ def grow_frontier(
         for item in new_items:
             for dep in item.deps:
                 conn.execute(
-                    "INSERT INTO item_dep (item_id, depends_on) VALUES (?, ?)",
-                    (item.id, dep),
+                    "INSERT INTO item_dep (item_id, depends_on, reason)"
+                    " VALUES (?, ?, ?)",
+                    (item.id, dep, item.reason_for(dep)),
                 )
             for pattern in item.scope:
                 conn.execute(

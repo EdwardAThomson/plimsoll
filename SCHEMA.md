@@ -92,6 +92,54 @@ CREATE TABLE item_scope (                -- optional; no rows = unscoped
 );
 ```
 
+> **Amendment, 2026-08-02.** The `item_dep` block above stands as written and
+> gains one nullable column, `reason TEXT` (schema v16). Nothing else about the
+> table changes: the primary key, the two foreign keys and the v3 freeze
+> triggers are untouched, and the triggers already cover the new column because
+> they fire on the table and name no columns.
+>
+> Source: run `r_8d33e3b4185c`. PLAN was given five unrelated defects in five
+> modules, produced six items, and chained them into a total order (#1 on #0,
+> #2 on #1, #3 on #2, #4 on #3, plus a closing gate on all five). Its own
+> declared scopes said the four chain edges were fiction: five disjoint sets of
+> files whose only shared pattern was `tests/`, which every item declared. Item
+> #0 blocked twenty-one minutes in, five items that could all have run sat
+> `pending` behind it, the queue had nothing runnable, the run exhausted, and
+> the machine did nothing for nine hours. One item's failure took out five
+> independent ones for no reason at all.
+>
+> So §2's validation list gains one more, in its own call and its own error type
+> (`plan.validate_dependency_justification`, `plan.UnjustifiedDependency`)
+> because it differs in kind from the five: those are structural facts about
+> the graph, this is a judgement about plausibility. For each dependency edge,
+> discard the patterns every item in the checklist declares (they cannot
+> distinguish one pair from another, so sharing one is not evidence), then
+> compare what is left. If both items still declare a scope and the remaining
+> patterns do not intersect, the checklist is refused, naming the offending
+> edges and both scopes. An item that declares no scope, or is left with none
+> after the discard, says nothing: scope is optional and absence is not
+> evidence. That is also what keeps the closing-gate shape expressible, since a
+> final item that runs the whole suite legitimately depends on everything and
+> legitimately declares little or no scope.
+>
+> `reason` is the escape hatch that rule needs to be honest. Genuine
+> dependencies between items with disjoint files exist: A writes a document B
+> reads, or A adds a flag B's test invokes without B editing the file that
+> defines it. An edge that would otherwise be refused is allowed if PLAN states
+> why. Enforcement is deliberately weak (a model will write a plausible
+> sentence if asked for one), and that is the trade: the mechanical rule
+> catches the pathological chain for free, and the reason field turns the rest
+> into something a reading operator can audit.
+>
+> Refusal is at **freeze** and nowhere else. The checklist is frozen so that
+> "4 of 6 complete" keeps meaning something, and the price of the freeze is
+> that a bad edge is permanent once work starts; refusing before any work has
+> happened costs one more PLAN call. `grow_frontier` runs the five validations
+> and not this one: it fires mid-run with committed items behind it, and its
+> edges are usually the honest disjoint-file case, so applying the rule there
+> would make the escape hatch compulsory on the normal path. Reasons are still
+> parsed, stored and rendered on that path.
+
 Invariants the code must hold, each traceable to a documented failure:
 
 - `consecutive_failures` is cleared **by success only**, never by promotion out
@@ -380,6 +428,21 @@ Validation before freeze, all fatal:
 4. `bears_on` non-empty on open runs
 5. `ordinal` is a topological order consistent with `deps`
 6. `scope`, where present, is a list of non-empty strings with no repeats
+
+> **Amendment, 2026-08-02.** The six above stand as written and are joined by a
+> seventh, which is run separately and is not one of them in character: no
+> dependency edge may join two items whose declared scopes have nothing in
+> common, unless the edge states a `reason`. The rule, the reasoning and the
+> evidence (run `r_8d33e3b4185c`) are with the `item_dep` amendment in §1. It
+> is a judgement about plausibility rather than a structural fact, so it raises
+> `plan.UnjustifiedDependency` from `plan.validate_dependency_justification`
+> rather than a `ChecklistValidationError` from `validate_checklist`, and it
+> runs at freeze only.
+>
+> A dep carrying a reason is emitted as `{depends_on: <index>, reason: "..."}`
+> in the `deps` list, and renders in `checklist.yaml` as a `dep_reasons:` block
+> beside `deps:`, written only for the deps that carry one. The `deps:` line
+> keeps the shape shown above.
 
 ### `ASSUMPTIONS.md` and `FINDINGS.md`
 
