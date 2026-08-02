@@ -3,16 +3,32 @@
 Writing the documentation at the start is easy; keeping it true for forty
 items is where it decays. Two mechanisms, both from SPEC.md §3:
 
-**Per item, mechanical and free.** The loop appends the item's dated entry to
-``DEVLOG.md`` itself (SPEC.md §7 artifact table: "written by: loop, per
-iteration" — the same idiom as ASSUMPTIONS.md at INTERPRET), and COMMIT will
-not complete unless the item id appears there. ``devlog_mentions`` is a
-``grep``, not a model call: the log is a structural obligation, not a good
-intention. The append happens *after* the item's staged footprint is captured
-(1b-4), so the log never shows up in a scope diff. The file is written under
-the SCHEMA.md §2 stamp discipline like every other document the harness
-produces, so its own SURVEY reads it back as harness-authored rather than as
-somebody's hand-written log (DIVERGENCES.md D7).
+**Per item, mechanical and free.** The loop records the item's dated entry in
+the ``devlog`` table and renders ``DEVLOG.md`` from it (SPEC.md §7 artifact
+table: "written by: loop, per iteration" — the same idiom as ASSUMPTIONS.md at
+INTERPRET), and COMMIT will not complete unless the entry is there.
+``devlog_mentions`` is a one-row query, not a model call: the log is a
+structural obligation, not a good intention. The record happens *after* the
+item's staged footprint is captured (1b-4), so the log never shows up in a
+scope diff. The file is written under the SCHEMA.md §2 stamp discipline like
+every other document the harness produces, so its own SURVEY reads it back as
+harness-authored rather than as somebody's hand-written log (DIVERGENCES.md
+D7).
+
+The table is the record and the file is a rendering of it (schema v18), which
+is what SCHEMA.md §2 already says of ``FINDINGS.md`` and ``ASSUMPTIONS.md`` and
+what SCHEMA.md §1 gives as the reason findings need nothing for a parallel
+build: "regenerated whole from the table on every insert". Until v18 this one
+document was a *store*, with every item reading the file, appending to it and
+rewriting it, and the four consequences are recorded in four places. It is the
+dominant merge-conflict source in ``scripts/commutability.py``'s measurement.
+A parallel
+item's entry lands at the run root, outside its ``parts/<item_id>/`` commit
+scope, so a later item commits it or a retry reverts it (LATER.md). Creating
+the file raced and lost entries. And the COMMIT gate grepped a file that a
+retry's ``git reset --hard`` or a ``git clean -fd`` can revert underneath it.
+Asking the table settles the last of those outright: the gate now reads what
+the run recorded rather than what survived in the worktree.
 
 **Every N items (default 5) and at run end, one cheap call.** ``run_audit``
 reads the operator files against the commits since the last audit — bounded
@@ -26,7 +42,7 @@ The window is derived from the event stream (``commit.made`` since the last
 ``audit.ran``), so it is restart-safe with no new table or column. When the
 run has no backend to call — the delegate executor owns transport (§16), or
 the window is empty — the audit degrades to mechanical mode: the per-window
-DEVLOG grep, honestly labelled ``mode: "mechanical"`` in the event.
+DEVLOG check, honestly labelled ``mode: "mechanical"`` in the event.
 
 Timestamps are parameters, never clocked here (project convention).
 """
@@ -34,6 +50,7 @@ Timestamps are parameters, never clocked here (project convention).
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import os
 import sqlite3
 import subprocess
@@ -112,7 +129,7 @@ def _stamp_time(now: int) -> str:
     return datetime.fromtimestamp(now, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-# --- the per-item half: DEVLOG append + grep ---------------------------------
+# --- the per-item half: the devlog record, its rendering, and the gate -------
 
 
 def _refuse_human_devlog(path: Path) -> RefusingHumanOverwrite:
@@ -136,14 +153,31 @@ def _read_all(fd: int) -> str:
 
 
 def _write_all(fd: int, text: str) -> None:
-    """``os.write`` is allowed to write short; a half-written entry is a lost
-    entry, and losing entries is the whole point of the lock above."""
+    """``os.write`` is allowed to write short; a half-written render is a file
+    nobody rendered, which is the outcome ``write_devlog``'s lock exists to
+    prevent and would be no better for being self-inflicted."""
     data = text.encode("utf-8")
     while data:
         data = data[os.write(fd, data) :]
 
 
-def append_devlog(
+def devlog_id(run_id: str, item_id: str) -> str:
+    """Mechanical ``d_<12 hex>``: derived, deterministic, never model-chosen.
+
+    Derived from the item rather than from a row count, unlike
+    ``findings.finding_id``. A finding has no natural key (a run may record
+    ten), so its id counts rows, and two workers counting at the same instant
+    would mint the same id. An entry has one: it is *this item's* entry, and
+    the table's ``UNIQUE (run_id, item_id)`` says so. Deriving from the key
+    makes the id stable across a retry that records the entry twice, so the
+    second write updates the first row rather than colliding with it.
+    """
+    digest = hashlib.sha256(f"{run_id}:devlog:{item_id}".encode()).hexdigest()
+    return f"d_{digest[:12]}"
+
+
+def record_devlog(
+    conn: sqlite3.Connection,
     root: str | Path,
     item_id: str,
     statement: str,
@@ -151,38 +185,124 @@ def append_devlog(
     *,
     run_id: str,
     now: int,
-) -> None:
-    """Append the item's dated entry — the loop writes the log, per iteration.
+) -> str:
+    """Record the item's dated entry and re-render the log; return the entry id.
 
     The body is the COMMIT step's summary: what the model says happened, dated
     and attributed by the harness. The date comes from the run's frozen ``now``
     so closed replays stay byte-identical.
 
+    Insert first, render second, in that order and for the reason
+    ``findings.record_finding`` has it: the row is the record, and a rendering
+    that cannot be written must not take the record down with it. The one
+    caller-visible consequence is worth stating, because it is an improvement
+    rather than a compromise. When an operator's own unstamped ``DEVLOG.md`` is
+    sitting at the run root, the render raises ``RefusingHumanOverwrite`` and
+    the entry is *still recorded*: the loop reports the refusal and the run's
+    log of what happened is intact, where before the entry was simply never
+    written anywhere.
+
+    Re-entrant per item by construction. An item that reaches COMMIT twice
+    updates its row rather than adding a second identical block to the file,
+    which is what ``UNIQUE (run_id, item_id)`` and the item-derived id are for.
+    """
+    body = summary.strip() or "(no summary)"
+    did = devlog_id(run_id, item_id)
+    with conn:
+        conn.execute(
+            "INSERT INTO devlog (id, run_id, item_id, statement, summary,"
+            " recorded_at) VALUES (?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT (run_id, item_id) DO UPDATE SET"
+            " statement = excluded.statement, summary = excluded.summary,"
+            " recorded_at = excluded.recorded_at",
+            (did, run_id, item_id, statement, body, now),
+        )
+    write_devlog(conn, run_id, root=root, generated_at=_stamp_time(now))
+    return did
+
+
+def render_devlog_body(conn: sqlite3.Connection) -> str:
+    """The DEVLOG.md body: one dated ``##`` block per row, oldest first.
+
+    Byte-for-byte the shape the appending writer produced, because SPEC.md §7
+    lists this file as an operator artifact and an operator should not be able
+    to tell that it is now an index: heading, blank line, the COMMIT summary,
+    blank line.
+
+    **Every row in the database, not this run's.** ``FINDINGS.md`` renders one
+    run because a finding is something a run established; ``DEVLOG.md`` is the
+    run root's dated narrative and has always accumulated across the runs
+    driven there, because the appending writer added to whatever file it found.
+    A ``WHERE run_id = ?`` here would delete the previous run's entries from the
+    file on the first item of the next one, which is exactly the operator-
+    visible change this is not allowed to make.
+
+    ``ORDER BY recorded_at, rowid``, and the tie-break is load-bearing for the
+    same reason it is in ``assumptions.render_assumptions_body``: ``now`` is
+    frozen for a whole run, so every entry in a closed replay shares a
+    ``recorded_at`` and ordering by the id alone would sort a run's history by
+    a hash. ``rowid`` is insertion order, which is the order the items
+    completed in.
+    """
+    rows = conn.execute(
+        "SELECT item_id, statement, summary, recorded_at FROM devlog"
+        " ORDER BY recorded_at, rowid"
+    ).fetchall()
+    if not rows:
+        # An empty table says so, as the other two renderings do. The loop
+        # never renders an empty log (it records the entry first), so this is
+        # what an operator sees only if they render one by hand.
+        return "Nothing logged yet.\n"
+    return "".join(
+        f"## {_date(at)} — {item_id} — {statement}\n\n{summary}\n\n"
+        for item_id, statement, summary, at in rows
+    )
+
+
+def write_devlog(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    root: str | Path,
+    generated_at: str,
+) -> Path:
+    """Regenerate ``<root>/DEVLOG.md`` whole, under the §2 stamp discipline.
+
     The file carries the SCHEMA.md §2 provenance stamp, like every other
     document the harness writes (DIVERGENCES.md D7). Without it the harness
     produced a file its own reader classified as human-authored and would
     therefore refuse to touch: ``survey.parse_stamp`` is the whole mechanism,
-    and no stamp means human means read-only. The two halves of the discipline
-    both apply here — the stamp goes on, and an existing file the parser does
-    not accept is somebody's hand-written log and is not ours to append to.
+    and no stamp means human means read-only. Both halves of the discipline
+    apply: the stamp goes on, and an existing file the parser does not accept
+    is somebody's hand-written log and is not ours to overwrite. ``run_id`` is
+    the run that rendered this copy, and ``regenerable: true``, which it now is
+    and was not before: this file *can* be rebuilt from the database, and a
+    stamp that said otherwise would be telling a reader the opposite of what is
+    true.
 
-    The one departure from ``findings.write_findings`` and
-    ``blocked.write_blocked`` is that DEVLOG.md accumulates rather than
-    regenerates: the stamp is written once, when the file is created, and
-    later entries append beneath it. So ``regenerable: false`` — the log is
-    model prose about work already committed, and no table can rebuild it —
-    and the ``run_id`` recorded is the run that started the log, not
-    necessarily the run appending today.
+    **The lock survives the change, and it now guards the render.** A whole-
+    file render from a database is idempotent, so two renders of the same rows
+    produce the same bytes. But "the same rows" is the assumption that does
+    not hold in a parallel batch, and idempotence is not atomicity. Two
+    concurrent renders without a lock fail in two ways. A shorter write over a
+    longer one leaves the tail of the longer file behind, because each writer
+    holds its own offset from zero, and the result is a file neither of them
+    rendered. And a worker that reads the table, is descheduled, and writes
+    after a worker that read later, publishes the older content last: the file
+    then permanently lacks the entry of the item that finished last, which is
+    the same symptom as the creation race this lock was added for, one layer
+    up.
 
-    **Creating the file is exclusive.** Deciding the file is absent and then
-    writing it whole is a check and an act with a gap between them, and a
-    parallel batch puts three items in that gap: each reads no file, each
-    writes the whole file, and the last one wins. Two items then fail
-    ``devlog_mentions`` and take a ``doc audit`` failure for work they did and
-    recorded correctly. Three threads barriered at this call lost an entry in
-    195 of 200 trials before the lock below existed. Appending to a file that
-    already exists was never at risk, and still is not: ``O_APPEND`` writes to
-    a regular file are atomic, which is why only creation raced.
+    Both are closed by reading the table *inside* the locked section. Every
+    writer inserts its row before it asks for a render, so whichever render
+    holds the lock last reads every row inserted before it acquired the lock,
+    and any row inserted after that point belongs to a writer whose own render
+    is still queued behind it. The file therefore converges on the whole table
+    once the batch quiesces, rather than on whichever writer happened to
+    finish last. That is a stronger property than the pre-v18 lock gave, and
+    it is stronger than ``FINDINGS.md`` and ``BLOCKED.md`` have today, where
+    (as PARALLEL-BUILD.md records) a lost race costs a stale rendering until
+    the next write.
 
     The lock is an ``fcntl.flock`` on ``DEVLOG.md`` itself rather than a
     ``threading`` lock like ``isolation.COMMIT_LOCK``, for two reasons. It
@@ -197,8 +317,6 @@ def append_devlog(
     mechanism guards the run itself in ``detached.py``. Both properties want a
     local filesystem, which the SQLite state layer wants anyway.
     """
-    body = summary.strip() or "(no summary)"
-    entry = f"## {_date(now)} — {item_id} — {statement}\n\n{body}\n\n"
     path = Path(root) / DEVLOG
     # Refuse a human's log before opening it for writing at all. The check
     # that counts is the one under the lock below; this one exists so an
@@ -209,41 +327,49 @@ def append_devlog(
         if parse_stamp(existing) is None:
             raise _refuse_human_devlog(path)
     # ``O_CREAT`` without ``O_EXCL``: absent and present are both ordinary
-    # here, and the file has to exist to be locked. Exclusivity comes from the
-    # flock, which every writer takes before it looks, so the check and the
-    # write are one act.
+    # here, and the file has to exist to be locked.
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         existing = _read_all(fd)
-        if existing.strip():
-            # A file the winner of the creation race made, or one an earlier
-            # run left. Either way it is stamped or it is not ours.
-            if parse_stamp(existing) is None:
-                raise _refuse_human_devlog(path)
-            os.lseek(fd, 0, os.SEEK_END)
-            _write_all(fd, entry)
-            return
-        # Absent or empty: create it stamped. Written whole rather than
-        # appended so a file of stray whitespace cannot displace the stamp
-        # from line 1, where the parser requires it.
-        stamp = render_stamp(run_id, _stamp_time(now), regenerable=False)
+        if existing.strip() and parse_stamp(existing) is None:
+            # Created between our check above and our lock, by a hand rather
+            # than by a harness. Whoever holds the lock re-reads through the
+            # descriptor it holds, so what is inspected is what is written.
+            raise _refuse_human_devlog(path)
+        # Read the table under the lock: the ordering argument above is what
+        # makes concurrent renders converge, and it depends on this line being
+        # inside the locked section rather than before it.
+        text = (
+            render_stamp(run_id, generated_at, regenerable=True)
+            + "\n"
+            + render_devlog_body(conn)
+        )
         os.ftruncate(fd, 0)
         os.lseek(fd, 0, os.SEEK_SET)
-        _write_all(fd, stamp + "\n" + entry)
+        _write_all(fd, text)
     finally:
         # Closing the descriptor releases the flock; there is no unlock path
         # that can be skipped by an exception.
         os.close(fd)
+    return path
 
 
-def devlog_mentions(root: str | Path, item_id: str) -> bool:
-    """The COMMIT gate: a ``grep``, not a model call. Missing file ⇒ False."""
-    try:
-        text = (Path(root) / DEVLOG).read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return False
-    return item_id in text
+def devlog_mentions(conn: sqlite3.Connection, item_id: str) -> bool:
+    """The COMMIT gate: one row from the table, not a model call.
+
+    It asks the record rather than the rendering, which is the point of the
+    change. The file it used to grep can be reverted under it by a retry's
+    ``git reset --hard``, swept away by ``git clean -fd``, or rewritten by a
+    concurrent item, and each of those failed an item for work it had done and
+    recorded correctly. It is also narrower in the direction that matters: an
+    item id appearing inside *another* item's summary no longer satisfies the
+    gate.
+    """
+    row = conn.execute(
+        "SELECT 1 FROM devlog WHERE item_id = ? LIMIT 1", (item_id,)
+    ).fetchone()
+    return row is not None
 
 
 # --- the every-N half: one cheap call over a bounded window ------------------
@@ -343,15 +469,22 @@ def _model_findings(
     return _validate_findings(call.arguments)
 
 
-def _mechanical_findings(root: Path, window: list[str]) -> list[dict[str, str]]:
-    """No backend to call: the per-window DEVLOG grep is still owed."""
+def _mechanical_findings(
+    conn: sqlite3.Connection, window: list[str]
+) -> list[dict[str, str]]:
+    """No backend to call: the per-window DEVLOG check is still owed.
+
+    The finding text still names the file, because the file is what an
+    operator reading BLOCKED.md will go and look at, and an item absent from
+    the table is absent from the file it renders.
+    """
     return [
         {
             "question": AUDIT_QUESTIONS[0],
             "finding": f"item {item_id} committed but absent from {DEVLOG}",
         }
         for item_id in window
-        if not devlog_mentions(root, item_id)
+        if not devlog_mentions(conn, item_id)
     ]
 
 
@@ -386,7 +519,7 @@ def run_audit(
     if backend is not None and window:
         findings, mode = _model_findings(backend, model, root, window), "model"
     else:
-        findings, mode = _mechanical_findings(root, window), "mechanical"
+        findings, mode = _mechanical_findings(conn, window), "mechanical"
     if findings:
         _append_blocked(root, findings, now=now)
     # The event carries the findings themselves, not just their count: the

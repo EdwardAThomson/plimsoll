@@ -90,15 +90,22 @@ DEFAULT_MAX_PARALLEL = 4
 
 # The run root's own documents, written by the harness while an item runs and
 # so dirty in the worktree at the moment a parallel item commits. SPEC.md §7's
-# artifact table owns all four: `loop.run_item` appends the item's own DEVLOG
-# entry, `plimsoll finding` and `plimsoll assumption` are the recorders an
-# inquiry item is told to use (the step prompt's findings block), and
-# BLOCKED.md is re-rendered whenever any item parks. None of them is the
-# item's own writing, so counting them as escaped work would fire the report
+# artifact table owns all four: `loop.run_item` records the item's own DEVLOG
+# entry and re-renders the file, `plimsoll finding` and `plimsoll assumption`
+# are the recorders an inquiry item is told to use (the step prompt's findings
+# block), and BLOCKED.md is re-rendered whenever any item parks. None of them is
+# the item's own writing, so counting them as escaped work would fire the report
 # on every parallel item and teach an operator to ignore the one event that
 # means something. That a parallel item's scoped commit never takes these
 # either is a real and separate gap: the next serial item's `git add -A`
-# sweeps them up, and a serial retry's `git reset --hard` reverts them.
+# sweeps them up, and a serial retry's `git reset --hard` reverts them. What
+# that gap costs has changed for DEVLOG.md, which is a rendering of the
+# `devlog` table since schema v18: the entry itself is durable, the next
+# render restores it whole, and the COMMIT gate asks the table, so a reverted
+# file no longer fails the item that wrote it. FINDINGS.md and ASSUMPTIONS.md
+# have the same property through their own tables, and so does BLOCKED.md. The
+# gap that remains is which commit the file rides in, not whether the record
+# survives.
 HARNESS_DOCUMENTS = frozenset(
     {
         audit.DEVLOG,
