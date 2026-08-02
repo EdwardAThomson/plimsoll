@@ -180,14 +180,25 @@ class Worker:
     ``wrote`` records what it claims to have produced, relative to the tree it
     was handed. T6 compares that claim against what the commit actually
     carries; nothing else in the harness would notice the difference.
+
+    ``saw`` is where the *work* steps ran and ``landed_in`` where COMMIT did,
+    kept apart because they are two different tree and two different claims.
+    PREPARE and EXECUTE belong to the work phase and must not be handed the run
+    root; COMMIT belongs to the land phase and must be, since the diff it
+    summarises is applied there and the worktree it would otherwise be given is
+    about to be removed.
     """
 
     edit: Callable[[Path], list[str]]
     wrote: list[str] = field(default_factory=list)
     saw: list[Path] = field(default_factory=list)
+    landed_in: list[Path] = field(default_factory=list)
 
     def run_step(self, item_id: str, worktree: Path, payload: StepPayload) -> StepResult:
-        self.saw.append(Path(worktree))
+        if payload.step == "COMMIT":
+            self.landed_in.append(Path(worktree))
+        else:
+            self.saw.append(Path(worktree))
         if payload.step == "EXECUTE":
             self.wrote.extend(self.edit(Path(worktree)))
             return _note("wrote the work")
@@ -448,6 +459,12 @@ def test_t6_nothing_is_lost_moving_the_work_out_of_the_worktree(repo, db):
     assert worker.saw and all(seen != repo for seen in worker.saw)
     assert all(not seen.exists() for seen in worker.saw)
     assert _registered_worktrees(repo) == []
+    # And the landing did. COMMIT is a land-phase step: it ran in the run
+    # root, where its diff already is, and not in the worktree that is gone by
+    # the time this line reads it. It has no tools today, so nothing was lost
+    # while this was wrong; what was wrong was that the only thing keeping it
+    # harmless was the tool table, two modules away.
+    assert worker.landed_in == [repo]
 
     # Every shape arrived, in the tree and in the commit.
     assert (repo / "built.bin").read_bytes() == b"\x00\x01\xff\xfe binary payload \x00\n"

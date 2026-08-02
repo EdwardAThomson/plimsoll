@@ -39,10 +39,20 @@ one item equal to one commit. Serialising the commit is cheap; serialising the
 work is the thing worth avoiding.
 
 **Parallel is opt-in and per item** (`item.parallel`, schema v14, default 0).
-Build items are refused outright: their whole purpose is to change the shared
-tree, and a build item confined to a scratch directory has not built anything.
 Every run authored before this existed is serial by default, which is the
 direction a mistake should fail in.
+
+Build items were refused outright until 2026-08-02, on the ground that their
+whole purpose is to change the shared tree and a build item confined to a
+scratch directory has not built anything. That ground is still true and it was
+never an argument against concurrency: it is an argument against *this*
+isolation unit, which PARALLEL-BUILD.md §1 says was read for a year as an
+argument against the goal. Stage 2 admits build items by giving them the other
+unit: a worktree for the work, the run root for the landing, one at a time at
+a barrier (`LandingOrder`). It adds the one condition that unit needs, which
+is that the item declares what it touches (`_eligible`). A build item confined
+to a scratch directory still has not built anything, and nothing here does
+that to one.
 
 **The second unit: a git worktree for the work phase** (PARALLEL-BUILD.md
 stage 1). An item that is *not* confined to a part directory does its PREPARE
@@ -63,7 +73,9 @@ worktree isolates an item's **work** from the tree that holds the harness's
 own database, documents and verify commands, because a build item's
 deliverable is a diff to the repository itself — so it must not be visible
 until it has been verified. Stage 2 gives build items the worktree unit and
-leaves the part directory to inquiry items, which is what it is for.
+leaves the part directory to inquiry items, which is what it is for; and
+because the choice is one predicate, a batch is all of one kind or the other
+and the two units never meet in flight (`parallel_batch`).
 
 The worktree lives under the state dir (``<root>/.plimsoll/worktrees/<id>``),
 which carries a self-ignoring ``.gitignore`` (`db.ensure_state_dir`, contents
@@ -81,7 +93,7 @@ import shutil
 import sqlite3
 import sys
 import threading
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from plimsoll import assumptions, audit, blocked, capacity, db, findings
@@ -262,7 +274,16 @@ def is_work_tree_dir(root: str | Path, candidate: str | Path) -> bool:
 
 
 def is_parallel(conn: sqlite3.Connection, item_id: str) -> bool:
-    """Whether this item runs isolated in its own directory.
+    """Whether this item runs isolated in its own **directory**.
+
+    This is the part-directory question, not the concurrency question, and
+    since stage 2 the two are no longer the same. A parallel *build* item runs
+    concurrently and is not confined to ``parts/<id>/``: its deliverable is a
+    diff to the repository, so it gets the worktree unit instead (see this
+    module's docstring on why the two units are not rivals). ``is_concurrent``
+    below answers "may this run beside its siblings"; this one answers "is its
+    output confined to a directory inside the shared tree", and the answer for
+    a build item is still no, exactly as it was before stage 2.
 
     Read defensively: a row from a database predating the column has no such
     key, and serial is the safe answer for anything we cannot ask.
@@ -274,6 +295,48 @@ def is_parallel(conn: sqlite3.Connection, item_id: str) -> bool:
         return False
     parallel, kind = row
     return bool(parallel) and kind == "inquiry"
+
+
+def _eligible(parallel: object, kind: str, has_scope: bool) -> bool:
+    """Whether a ``(parallel, kind, has_scope)`` row may run beside siblings.
+
+    One place, because the dispatcher and the single-item predicate disagreeing
+    is how ``a5c13d0``'s bug happened: a column one half of the system honoured
+    and the other quietly ignored.
+
+    An **inquiry** item needs nothing but the flag; its isolation is the part
+    directory and its scope declaration is not what makes it safe.
+
+    A **build** item needs the flag *and* a declared scope (PARALLEL-BUILD.md
+    stage 2). The flag on a build item is a claim that this work is safe to do
+    while siblings do theirs, and an item that declares no scope has made that
+    claim in a form nothing can check, report on, or refuse. Three concrete
+    things go missing with the declaration: `loop._verify_artifacts` cannot
+    tell the harness's own verify droppings from the item's deliverables and so
+    commits them; the post-commit `scope.exceeded` diff, which at stage 2 is
+    the operator's only account of what an item touched versus what it said it
+    would, is not emitted at all; and `plan.validate_dependency_justification`
+    treats an unscoped item as saying nothing, so a checklist can assert
+    independence and duck the check that tests it in the same stroke. Refusing
+    at freeze costs one PLAN call; refusing here is the belt to that brace, for
+    a row written before this rule existed or by hand.
+    """
+    return bool(parallel) and (kind == "inquiry" or (kind == "build" and has_scope))
+
+
+def is_concurrent(conn: sqlite3.Connection, item_id: str) -> bool:
+    """Whether this item may run at the same time as its siblings.
+
+    The dispatcher's question. Defensive in the same direction `is_parallel`
+    is: an item we cannot read is serial.
+    """
+    row = conn.execute(
+        "SELECT parallel, kind,"
+        " EXISTS (SELECT 1 FROM item_scope WHERE item_id = item.id)"
+        " FROM item WHERE id = ?",
+        (item_id,),
+    ).fetchone()
+    return False if row is None else _eligible(row[0], row[1], bool(row[2]))
 
 
 def ensure_part_dir(root: str | Path, item_id: str) -> Path:
@@ -318,6 +381,19 @@ def parallel_batch(
     prevent. So: if the lowest-ordinal ready item is parallel, take the
     parallel run of ready items; otherwise the caller runs one item serially,
     exactly as before.
+
+    **One kind per batch** (PARALLEL-BUILD.md stage 2). The run stops at the
+    first item of a different kind as well as at the first serial one, because
+    the two isolations do not mix in flight. A parallel inquiry item writes
+    into ``parts/<id>/`` *in the run root*, throughout its work phase; a
+    parallel build item's landing runs that item's verify in the run root, at
+    the barrier, and §2's measurement is that a sibling **editing** the tree
+    during a verify costs eight extra failures in modules unrelated to the file
+    being edited, none of which reads as "a sibling edited the tree". The
+    barrier serialises landings against each other; it cannot serialise them
+    against an inquiry item's work, which has nowhere else to happen. So the
+    two kinds take separate batches, one after the other, and the queue's
+    ordinal order decides which goes first.
     """
     if sqlite3.threadsafety < 3:
         # The batch shares one connection across threads. CPython ships
@@ -326,13 +402,19 @@ def parallel_batch(
         # always correct; parallel on an unserialized driver is not.
         return []
     rows = conn.execute(
-        "SELECT id, parallel, kind FROM item"
-        " WHERE run_id = ? AND state = 'ready' ORDER BY ordinal",
+        "SELECT i.id, i.parallel, i.kind,"
+        " EXISTS (SELECT 1 FROM item_scope s WHERE s.item_id = i.id)"
+        " FROM item i WHERE i.run_id = ? AND i.state = 'ready' ORDER BY i.ordinal",
         (run_id,),
     ).fetchall()
     batch: list[str] = []
-    for item_id, parallel, kind in rows:
-        if not (parallel and kind == "inquiry"):
+    head_kind: str | None = None
+    for item_id, parallel, kind, has_scope in rows:
+        if not _eligible(parallel, kind, bool(has_scope)):
+            break
+        if head_kind is None:
+            head_kind = kind
+        elif kind != head_kind:
             break
         batch.append(item_id)
         if len(batch) >= limit:
@@ -349,3 +431,114 @@ def parallel_batch(
     if reason is not None:
         log(f"narrowing the batch to {allowed}: {reason}")
     return batch[:allowed] if allowed > 1 else []
+
+
+# How often a worker waiting at the barrier proves it is alive, in seconds.
+# The wait is bounded by a sibling's whole model session, which on this
+# project's own build items has a mean of 16.2 minutes (PARALLEL-BUILD.md §3),
+# and `progress` calls a loop that has not beaten for `HEARTBEAT_TTL_S` dead
+# rather than quiet. So the wait beats; it does not merely block.
+LANDING_TICK_S = 5.0
+
+
+class LandingOrder:
+    """The barrier a parallel batch's landings pass through, one at a time.
+
+    PARALLEL-BUILD.md stage 2: *"the landing phase runs in ordinal order at a
+    barrier, one item at a time, unchanged from stage 1."* Work happens in
+    per-item worktrees and cannot collide; landing happens in the run root and
+    would. The whole of the design's safety rests on nothing else touching the
+    run root while an item's verify runs there, so what is serialised is the
+    entire land phase (apply, verify, gate, DEVLOG, commit, scope diff) and
+    not merely the commit. Serialising only the commit would leave two verifies
+    running in one tree against each other's half-applied diffs, which §2
+    measured at eight extra failures in modules unrelated to the file being
+    edited, none of which reads as anything but an ordinary defect.
+
+    **Ordinal order, not completion order.** The item that finishes its work
+    first does not necessarily land first: it waits until every item before it
+    in the checklist has landed or given up. Completion order would be faster,
+    since a landing could overlap a slower sibling's model session where
+    ordinal order cannot, and it would cost the property SPEC.md §1 freezes
+    the checklist for. In ordinal order the history a run leaves is the checklist
+    in checklist order, ``git log`` reads as an index of it, and "4 of 6 done"
+    still describes the first four. The cost is bounded: a batch's wall clock
+    is the slowest work phase plus every landing, and ordinal order pays that
+    in the worst case rather than the average.
+
+    **Mutual exclusion is a consequence, not a second mechanism.** An item may
+    proceed only when every item before it has been released, and an item is
+    released only after its own landing is over, so the un-released item with
+    the lowest ordinal is the only one that can be inside. There is no separate
+    lock to keep in step with the ordering, and therefore no way for the two to
+    disagree.
+
+    **Release is unconditional and is the caller's ``finally``.** Every way
+    `loop.run_item` can end releases, including the endings that never reach a
+    landing at all (a pause, a parked credential, a ceiling trip), and
+    including an exception on its way to `lifecycle._drive_batch`. An item that
+    ends in its work phase never held the barrier and has nothing to give back,
+    but it must still stop being something its successors are waiting for, or
+    one parked item deadlocks the rest of the batch.
+    """
+
+    def __init__(self, order: Iterable[str]) -> None:
+        self._order = tuple(order)
+        self._position = {item_id: n for n, item_id in enumerate(self._order)}
+        self._released: set[str] = set()
+        self._cv = threading.Condition()
+
+    def _blocking(self, item_id: str) -> tuple[str, ...]:
+        """Items before ``item_id`` that have not landed or given up yet.
+
+        An id this barrier has never heard of sorts last, which is the
+        conservative direction: it waits for everybody rather than cutting in.
+        """
+        cut = self._position.get(item_id, len(self._order))
+        return tuple(i for i in self._order[:cut] if i not in self._released)
+
+    def pending_before(self, item_id: str) -> tuple[str, ...]:
+        """Who ``item_id`` would have to wait for, read without waiting."""
+        with self._cv:
+            return self._blocking(item_id)
+
+    def wait_for_turn(
+        self,
+        item_id: str,
+        *,
+        tick: Callable[[], object] | None = None,
+        poll_s: float = LANDING_TICK_S,
+    ) -> int:
+        """Block until it is ``item_id``'s turn; return how many it waited for.
+
+        ``tick`` is called while waiting and its return value discarded. It is
+        the run driver's control poll, which beats the loop's heartbeat: a
+        worker sitting at the barrier for a sibling's whole model session is
+        the longest this harness is ever deliberately idle, and an idle loop
+        that stops beating is indistinguishable from a dead one. The verb the
+        poll returns is deliberately not acted on here: an item that has
+        finished its work and is queued to land is past the point where a pause
+        can abandon it cheaply, and the next poll after the landing is where
+        the operator's verb is answered.
+        """
+        behind = len(self.pending_before(item_id))
+        while True:
+            with self._cv:
+                if not self._blocking(item_id):
+                    return behind
+                self._cv.wait(poll_s)
+                clear = not self._blocking(item_id)
+            if clear:
+                return behind
+            if tick is not None:
+                tick()
+
+    def release(self, item_id: str) -> None:
+        """Stop being something the rest of the batch is waiting for.
+
+        Idempotent, and never raises: it runs in a ``finally``, where a failure
+        would turn a recorded park into a crash and strand every sibling.
+        """
+        with self._cv:
+            self._released.add(item_id)
+            self._cv.notify_all()

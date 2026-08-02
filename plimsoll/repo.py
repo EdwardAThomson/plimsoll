@@ -27,6 +27,7 @@ stage depends on reads in one sitting.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -87,6 +88,46 @@ def _git_bytes(root: Path, *args: str, stdin: bytes | None = None) -> bytes:
         env=safety.agent_env(dict(os.environ)),
     )
     return proc.stdout
+
+
+class TransferConflict(RuntimeError):
+    """``git apply`` refused an item's patch: the tree moved under its work.
+
+    The failure PARALLEL-BUILD.md stage 2 makes reachable, and the reason it
+    is a type rather than the ``CalledProcessError`` it was. At stage 1 exactly
+    one item was ever in flight, so the base never moved and this could not
+    happen; at stage 2 a sibling landing first is the normal case and §3's own
+    measurement says how often two build items of one checklist collide (6 of
+    55 pairs on the fixrun, in code, and 39 of 55 counting one shared ledger).
+    An uncaught ``CalledProcessError`` from here propagates through
+    `lifecycle._drive_batch` and kills the run, which is the one outcome a
+    measured, expected, retryable event must not have.
+
+    ``paths`` are the files ``git apply`` named, parsed out of its stderr, so
+    the recorded failure says *which* files the tree moved under rather than
+    only that it did. That text reaches the retry through
+    `attempt._prior_attempt`, which is most of what stage 3 is for.
+    """
+
+    def __init__(self, message: str, *, paths: tuple[str, ...] = ()) -> None:
+        super().__init__(message)
+        self.paths = paths
+
+
+# ``error: patch failed: plimsoll/loop.py:717`` and
+# ``error: plimsoll/loop.py: patch does not apply`` are the two shapes git
+# uses; both name the file first, which is the only part worth keeping.
+_APPLY_ERROR = re.compile(r"^error: (?:patch failed: )?([^:]+)(?::|$)", re.MULTILINE)
+
+
+def _conflicting_paths(stderr: str) -> tuple[str, ...]:
+    """The files ``git apply`` named, in the order it named them, deduplicated."""
+    seen: list[str] = []
+    for match in _APPLY_ERROR.finditer(stderr):
+        name = match.group(1).strip()
+        if name and name not in seen:
+            seen.append(name)
+    return tuple(seen)
 
 
 def reset_worktree(root: Path) -> None:
@@ -197,7 +238,15 @@ def transfer(main: Path, into: Path, from_tree: str, to_tree: str) -> None:
     ``git apply`` is all-or-nothing: it checks every hunk before writing any.
     A half-applied item — some files landed, some not, the verify then run
     against neither state — is the loss this whole phase exists to prevent, so
-    atomicity is the property being bought, not a convenience.
+    atomicity is the property being bought, not a convenience. That is also why
+    ``--3way`` is refused: it would rescue some of the applies that fail here,
+    and it rescues them by writing conflict markers into the working tree, so
+    the all-or-nothing property would be traded for a tree that is half one
+    item and half another with ``<<<<<<<`` in it. A refused patch is a
+    recorded failure and a retry; a merged one is a commit nobody can trust.
+
+    A refusal raises `TransferConflict` and leaves ``into`` untouched, which is
+    what lets `loop._land_phase` treat it as an ordinary recorded failure.
 
     ``main`` is where the diff is computed (any worktree of the repository
     will do; they share one object database) and ``into`` is where the patch
@@ -211,7 +260,14 @@ def transfer(main: Path, into: Path, from_tree: str, to_tree: str) -> None:
         # a guard rather than a case, because `git apply` exits 128 on empty
         # input and that would be a crash for a no-op.
         return
-    _git_bytes(Path(into), "apply", "--whitespace=nowarn", "-", stdin=patch)
+    try:
+        _git_bytes(Path(into), "apply", "--whitespace=nowarn", "-", stdin=patch)
+    except subprocess.CalledProcessError as exc:
+        stderr = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
+        raise TransferConflict(
+            stderr or "git apply refused the patch and said nothing",
+            paths=_conflicting_paths(stderr),
+        ) from exc
 
 
 @dataclass(frozen=True)
