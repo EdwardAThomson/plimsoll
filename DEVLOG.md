@@ -37,11 +37,19 @@ as an invoice.
 | `r_1d3d6236a5b1` spec-audit-r2 | 07-30 18:21 | 3/9 | $9.31 | abandoned: per-item cost cap, then a stall |
 | `r_5568723a3f33` spec-audit | 07-30 19:59 | 9/9 | $68.89 | **goal verified**; 69 findings, 15 divergences |
 | `r_f6dca96683df` comparison | 08-01 01:02 | 10/10 | $53.18 | **goal verified**; 20 axes, 100 verified citations |
-| `r_b2c588921361` fixrun | 08-01 16:52 | 8/17 | $22.64 | in flight: resolving the divergences |
-| `r_6323a6e98c87` debtrun | 08-01 22:08 | 0/11 | $2.99 | in flight: design debt, stale documents |
+| `r_b2c588921361` fixrun | 08-01 16:52 | 16/17 | $59.93 | operator stopped at the closing gate; ten divergences resolved |
+| `r_6323a6e98c87` debtrun | 08-01 22:08 | 11/11 | $25.16 | **goal verified**; `DESIGN-DEBT.md`, two stale `LATER.md` sections |
+| `r_8d33e3b4185c` nightrun | 08-02 01:18 | 0/6 | $0.00 | blocked at 01:40 on an unsatisfiable verify; dead nine hours |
 
-Reported total to date: **$187.01**, across 61 attempts of which 44 reported a
-figure at all.
+Reported total to date: **$246.47**.
+
+> **Amendment, 2026-08-02.** The fixrun and debtrun rows were written while
+> both runs were still in flight and understated them by a wide margin: fixrun
+> read 8/17 and $22.64 against a final 16/17 and $59.93, debtrun 0/11 and $2.99
+> against 11/11 and $25.16. Final figures read from each run's `state.db`. The
+> attempt tally in the note below is not restated, because five of the ten run
+> databases are no longer on disk and a total nobody can re-derive is worse
+> than one openly left as it was.
 
 > **Correction, 2026-08-01.** The first version of this section said a delegate
 > attempt "records no dollar figure" and called the totals metered spend. Both
@@ -188,6 +196,81 @@ one reads as current and answers a question nobody asked.
 
 ---
 
+### `r_8d33e3b4185c`: twenty-one minutes of work, nine and a half hours of nothing
+
+Six items covering five defects. It reached none of them.
+
+Item #0 did its work correctly. Four of its five verifies passed, including a
+negative control, and the suite in its clone stood at 802. The fifth verify
+greps `git log <baseline>..HEAD` for the item's own commit message, and no such
+commit can exist at that moment: `run_verify` is at `loop.py:1506`, `stage_all`
+at 1572 and `commit_item` at 1670, so the harness commits mechanically *after*
+verify passes. The assertion was unsatisfiable by construction and would have
+failed identically had the agent done everything perfectly, which it appears to
+have done.
+
+Attempt 1 was told nothing about attempt 0. It redid the same correct work and
+failed the same way. `verify.suspect` fired, saying in the event stream that
+the verify might be asserting something the item was never asked to satisfy,
+and no one was listening: the item parked, the queue exhausted, the loop exited
+at 01:40, and the operator found out at 11:00.
+
+The parking should have cost one item. It cost six, because PLAN had chained
+five unrelated defects in five different modules into a straight line, so items
+that shared nothing but `tests/` were all waiting on #0.
+
+Four separate defects in one twenty-one minute window, each of which had to be
+the one it was to produce this outcome. The whole of 2026-08-02 is the reply.
+
+---
+
+## 2026-08-02: what the failed run was worth
+
+Eight branches, 798 tests to 953, none of it produced by a run. Each defect
+below was found by watching runs fail rather than by reading the code, which is
+the pattern this file exists to record.
+
+| Fix | What was wrong |
+|---|---|
+| `fix/watcher-reach` | `watcher.py` was complete, correct, tested, and started by nothing. `--detach` now spawns one, and `run.exhausted` is an alert kind |
+| `fix/unjustified-deps` | freeze accepted a dependency edge between items whose declared scopes share nothing |
+| `fix/blind-retry` | nothing from a failed attempt ever reached the model; the failing verify's output was in the receipt row the whole time |
+| `fix/operator-window` | the EXHAUSTED banner had no currency check, and `progress` vouched for a `BLOCKED.md` it had never opened |
+| `fix/amend-door` | `--negative-control` was optional, stored, and never run |
+| `fix/freeze-judgements` | three refusals at freeze, reported as one: unjustified edges, a verify asserting on its own commit, and D13's missing controls |
+| `fix/part-escape` | a parallel item's writes outside `parts/<id>/` were committed by nothing and destroyed by the next reset |
+| `fix/safe-path` | every run was driven by the code it was editing, and so was the watcher deciding whether it was alive |
+
+Three findings from that work matter more than the fixes.
+
+**`verify.suspect` cannot reach a retry that could act on it.** It needs two
+identical failures and is only evaluated at the retry limit, which under the
+default limit of 2 is the end of the final attempt. The signal that says "the
+verify may be the culprit" is emitted exactly when no attempt remains. The
+retry prompt now carries the correction path whenever a verify failed at all,
+rather than waiting for a heuristic that cannot fire in time.
+
+**`_amend_block` had never rendered on a closed run.** It hangs off
+`_findings_block`, which returns empty unless the run is open. Closed runs have
+the frozen checklists that need an amendment door, and `5be7909` opened
+findings to them for exactly that reason. The instruction describing the door
+was shown only to the runs that did not need it. That, and not agent
+inattention, is the best explanation for why `amend-verify` has never once been
+used by a run under its own steam.
+
+**A required flag broke the door the same day it was built.** Making
+`--negative-control` required left both places the step prompt describes
+`amend-verify` rendering the old three-flag form, so every agent-initiated
+amendment would have been refused on the first try. The test that now guards it
+reads the required set off the argparse parser rather than a copy of it.
+
+All three are the same shape as the eleven instances `LATER.md` already lists,
+and `plan.frozen`, declared in `SCHEMA.md` §3 and emitted by nothing until
+today, makes it twelve. The review-time question that file recommends, *what
+invokes this?*, would have caught every one.
+
+---
+
 ## Open
 
 - `DESIGN-DEBT.md` does not exist yet; `r_6323a6e98c87` is writing it.
@@ -200,3 +283,28 @@ one reads as current and answers a question nobody asked.
   package uses that copy. Nothing warns. See `r_6323a6e98c87` above.
 - The two live runs are not archived under `evidence/`, because their documents are
   still being written. Archive them when they end.
+
+> **Amendment, 2026-08-02.** Four of those five are closed and the list is kept
+> as it stood rather than edited, so what was open on 2026-08-01 stays legible.
+> `DESIGN-DEBT.md` exists. The EXHAUSTED banner has its currency check
+> (`fix/operator-window`). The wrong-copy hazard is fixed for the processes the
+> harness spawns and disclosed for the ones it does not (`fix/safe-path`), which
+> is the closest thing to a fix available: nothing can stop an operator standing
+> in a clone and typing `plimsoll`, so `progress` and the run log now say which
+> package is executing. `evidence/` still holds neither fixrun nor debtrun, and
+> nightrun produced no documents worth archiving, having shipped no items.
+
+What is open now, in the order I would take it:
+
+- **D12, the memory store** (SPEC.md §6). Three of four mechanisms absent, the
+  largest known gap, and a phase of work rather than a patch.
+- **D15, `loop.py`**. The ledger recorded 1,594 lines and marked it "worse". It
+  is 2,123 today, because four of this week's fixes landed in it. The
+  §11 god-file clause has been losing for a fortnight.
+- **A parallel item's own DEVLOG and FINDINGS writes leave its part directory**,
+  so they are committed by a later item or reverted by a retry. See `LATER.md`.
+- **The default retry limit of 2** is what makes `verify.suspect` unreachable.
+  Raising it to 3 makes the heuristic usable and costs every genuinely failing
+  item another full attempt. Undecided, deliberately.
+- **The GitHub repository still does not exist.** Licence and NOTICE are in
+  place; nothing is blocking it.
