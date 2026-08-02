@@ -344,6 +344,17 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"interpret: {interp.decision}, {interp.mode}", flush=True)
 
         try:
+            # `model=model`, like INTERPRET above it and the loop below it.
+            # Omitted here, `plan_until_accepted` and `plan` took their
+            # `model: str = "faux-1"` default and PLAN's `Turn` recorded
+            # `faux-1` on every live run. The call still reached the right
+            # model — the backend was constructed with it and prices the
+            # reply, so `PlanResult.usage` (model and cost alike) was always
+            # truthful — which is exactly why this survived: the wrong value
+            # went into a field nothing in `plan()` reads back, and would have
+            # become visible only once something did. That is the shape
+            # LATER.md calls unreachable machinery, wearing its other face: a
+            # fact recorded wrongly where no consumer has yet arrived.
             plan_until_accepted(
                 args.prompt,
                 interp,
@@ -353,6 +364,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 root=root,
                 generated_at=generated_at,
                 created_at=now,
+                model=model,
                 environment=env_block,
             )
         except ChecklistRefused as exc:
