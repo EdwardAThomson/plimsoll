@@ -1211,6 +1211,46 @@ the harness has remembered. That is affordable at tens of entries and not at
 thousands, so the probe forces a retention policy the store alone would not
 need — which is why it belongs in the same piece of work rather than after it.
 
+> **Amendment, 2026-08-02.** The four parts above stand as written and gain the
+> thing they lack, which is a statement of intent. This is deliberately not
+> being taken now, and it is "not yet" rather than "not ever": it is the
+> largest known gap in the system, `DIVERGENCES.md` D12 is open and stays open,
+> and `LATER.md` records the failure it defends against, a cached negative
+> capability that silently redirects a build into workarounds, every one of
+> which looks like diligence in the log.
+>
+> Two reasons for not now. It is a phase of work rather than a patch, which
+> D12's own row already says. And `plimsoll/loop.py` stood at 2,123 lines on
+> 2026-08-02, against SPEC.md §11's ban on a god-file and D15's status of
+> `worse`, so retrieval at payload assembly would land today in the one file
+> the ledger already records as moving the wrong way. A split was commissioned
+> the same day and is in flight on branch `fix/loop-split`; this waits behind
+> it.
+>
+> The staging worth recommending, given that. First the split, so payload
+> assembly is a module with its own tests rather than a region of `loop.py`.
+> Then the store as a schema migration: one table scoped per repository rather
+> than per user, because what is worth remembering is what this tree taught the
+> last run, each row carrying its class, the probe command for a volatile one,
+> and the finding or commit that established it, with no free-text write from a
+> step, on the same evidence discipline the `finding` table already has. Then
+> the probe pass at the first step of a run, re-deriving every volatile entry
+> before it can enter a payload: that is the half nobody in the review set has
+> built and the half SPEC.md §6 is actually about, and shipping the store
+> without it closes the gap plimsoll shares with everyone while leaving the
+> interesting one open. Retrieval at payload assembly comes last, because it is
+> the piece that has to be argued against §4's closed payload, and because
+> until the probe exists retrieval hands a step exactly the cached belief that
+> cost fractal eleven hours. §6's hierarchy and its every-iteration index come
+> after that: a per-repository store with a working probe already answers the
+> failure §6 was written for, and neither of those two does.
+>
+> Re-checked against this tree today rather than carried over: `plimsoll/db.py`
+> creates ten tables and none of them holds memory, and
+> `plimsoll/environment.py:16` says in the module's own words that it "holds no
+> cache at all" and that "The durable/volatile *store* is still unbuilt", which
+> is the volatile half of §6 satisfied by remembering nothing.
+
 ## Provider and model breadth
 
 <!-- axis: Provider and model breadth -->
@@ -1279,6 +1319,38 @@ nothing until someone actually wants a second provider. The right entry in
 DESIGN-DEBT.md is therefore "known, costed, and not scheduled", with the
 capability record flagged as the part that must land first if it is ever
 scheduled at all.
+
+> **Amendment, 2026-08-02.** The paragraph above proposes the entry; this makes
+> it. Provider and model breadth is deliberately not being taken now. It is
+> "not yet" on a trigger rather than "not ever", and the trigger is external:
+> someone wanting a second provider. Nothing about the harness gets better on
+> the day a registry lands with one route behind it.
+>
+> The decision was already taken and this section never cites where. SPEC.md
+> §11 lists "a provider abstraction layer" among the things deliberately not
+> being built, on the ground of "one provider until a second is needed", and
+> §16 pins the whole executor design to running on a subscription rather than a
+> metered key. So the position here is a restatement, not a new ruling, and the
+> only thing added is the sequencing the paragraph above asks for: the
+> capability record (context window, tool support, whether usage is reported
+> and in what unit) lands first, because plimsoll's bounds are already
+> backend-aware and a registry that cannot carry that fact per model makes
+> every cost ceiling quietly wrong for each new route.
+>
+> Not "not ever", because what settled it is a fact about the account this
+> harness runs on rather than about its design. The same calculation comes out
+> differently for an operator with a metered key and a reason to route
+> elsewhere.
+
+> **Correction, 2026-08-02.** "It is the one axis in this file where the gap is
+> deliberate rather than accidental", above, is not right. SPEC.md §11's
+> "Deliberately not building" list carries three entries that land on axes in
+> this file: the provider abstraction layer, "MCP support (add later if a tool
+> needs it", and "vector memory, RAG over the repo, semantic search". The
+> tool-extension axis below is therefore deliberate on the same authority, and
+> the sentence should be read as "the axis whose deliberateness this file
+> states", which was true of this file and never true of the project. The rest
+> of the paragraph, including the costing, stands.
 
 ## A tool-extension ecosystem over an open protocol
 
@@ -1361,6 +1433,29 @@ the honest sequencing is to settle the permission argument first and only then
 build item 1. Item 3 is a day of investigation that might make items 1 and 2
 unnecessary, which makes it the cheapest thing to do first.
 
+> **Amendment, 2026-08-02.** Deliberately not being taken now, and the decision
+> is older than this section: SPEC.md §11 lists "MCP support (add later if a
+> tool needs it" among the things deliberately not built, citing `[Pi]`'s
+> argument that skills-as-CLI is simpler and right for this scope. This section
+> reads as an unanswered gap only because it never cites §11, so a reader in
+> three months would take silence for oversight. It is "not yet", and §11's own
+> wording gives the condition: a tool that needs it. None has. The two tools
+> are read and write, and every other capability a step has is delivered as a
+> shell command, which is the skills-as-CLI position in practice. `plimsoll
+> finding` and `plimsoll amend-verify` are the evidence that it holds: both are
+> load-bearing capabilities handed to a step as argv, with no tool schema and
+> no protocol between them and the step.
+>
+> One thing this does not decide, and the section is right about it. Item 2,
+> the permission model, is not postponed by declining item 1. Today's safety
+> argument is that the tool set is closed and auditable by reading one dict,
+> and nothing about that argument is written down anywhere as a constraint on
+> what may be added later. Declining to build the client leaves the question
+> unanswered rather than answering it. Item 3 stays the cheapest thing that
+> would change this position, because the delegate already owns its own tool
+> loop and brings its own extensions, so the gap may be closed in practice on
+> the only executor any run has used.
+
 ## Structural code context: a repo map that selects what the model sees
 
 <!-- axis: Structural code context: a repo map that selects what the model sees -->
@@ -1423,6 +1518,34 @@ the real cost: whichever way it is answered, one of two properties the project
 currently advertises gets weaker. Committing the map as an artefact keeps
 determinism but adds a generated file to every item's diff, and the scope diff
 would flag it on every item that touched code.
+
+> **Amendment, 2026-08-02.** Deliberately not being taken now, and this is the
+> one of the four deferred today that is partly "not ever". Nothing above is
+> withdrawn: aider's map is a mechanical answer to a question plimsoll answers
+> with a paragraph written by the previous step, and that comparison stands.
+>
+> Unlike the two axes above, no earlier decision covers this one. SPEC.md §11
+> rules out "vector memory, RAG over the repo, semantic search", and a
+> tree-sitter plus PageRank map is none of those three: it is a static symbol
+> graph, not embeddings and not retrieval over prose. So §11 does not decide
+> it, nothing else did, and the silence here was silence rather than a
+> judgement. What is decided now is the narrow half: the ranked map is ruled
+> out **as a payload field**, permanently and not for now, because the closed
+> payload is an established difference in this project's favour and a field
+> whose content depends on the state of the tree at assembly time takes the
+> fixed, small and auditable property away to buy relevance. The artefact form
+> this section proposes, generated, committed and cited by path, is not ruled
+> out and stays the only shape that would be accepted.
+>
+> Not being built in that form either, for now, and the reason is that nothing
+> has needed it. An item declares its scope, the harness diffs the tree against
+> that scope after the item and emits `scope.exceeded` (SPEC.md §16), and
+> freeze now refuses a dependency between items whose declared scopes share
+> nothing. Declared scope is the cheap answer to "what should this step see"
+> and it is already load-bearing. What would change the position is an item
+> whose scope spans more of the tree than one step can read, or the harness
+> being asked to build in a language nobody here reads, which is also the point
+> at which the grammar-per-language cost above stops being hypothetical.
 
 ## The stall signal never reaches the progress rendering
 
