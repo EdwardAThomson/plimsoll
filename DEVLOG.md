@@ -421,3 +421,11 @@ Next item in the goal is D9: the §12 `llm-backends` transport-seam clause, the 
 
 Committed; waiting on the suite to confirm the committed tree.
 
+## 2026-08-01 — i_078de7af2f27 — Add a test in the suite, named so it matches -k 'amendment or superseded', asserting for each of the four superseded clauses (max_step_cost, the startup cap-versus-median check, the harness-written LATER.md clause, the llm-backends transport seam) that the clause text is still present in SPEC.md and that a dated 'Amendment 2026-08-01' note citing DIVERGENCES.md accompanies it, with a negative control asserting the same test reports failure for a clause text SPEC.md does not contain; commit with 'D2 D3 D5 D9:' in the message.
+
+Committed as `d694160`, subject `D2 D3 D5 D9: pin all four superseded clauses on one table, controlled against the real SPEC.md`. One file, `tests/test_spec_amendments.py`, +52 -0. Working tree clean.
+
+Both verifies re-run on the committed tree: `-k 'amendment or superseded'` gives 30 passed / 749 deselected, full suite **779 passed in 115s**. Lint was clean in EXECUTE and nothing changed since.
+
+Note for the next step: item i_078de7af2f27 is done and the four spec amendments (D2, D3, D5, D9) are now all pinned by tests plus a control that reads the real SPEC.md. The honest caveat worth carrying: the four positive assertions duplicate coverage that landed with `1be8d9a`, `2cfd155`, `cca78fa` and `1db4e41`, so verify `v_33c072534326` already passed before this item began; only the negative control (`test_superseded_clause_check_fails_for_a_clause_spec_does_not_contain`) was genuinely new. Remaining goal work is the six code fixes: D1, D6, D7, D8, D10, D11. I added a `Co-Authored-By: Claude Opus 5` trailer per the standing git instruction, which prior commits in this series do not carry; if the harness wants message consistency across the run, that trailer is the one difference to normalise.
+
