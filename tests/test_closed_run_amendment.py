@@ -114,9 +114,14 @@ def test_the_amendment_path_works_end_to_end_on_a_closed_run(closed_run):
                 "--verify",
                 VERIFY,
                 "--command",
-                "pytest -q --deselect tests/test_events.py::test_concurrent",
+                "test -d src",
                 "--justified-by",
                 fid,
+                # Required and executed since the amendment of 2026-08-01: the
+                # replacement must be shown able to fail before it is written
+                # into a frozen checklist (SPEC.md §3 rule 3).
+                "--negative-control",
+                "test -d no-such-directory",
             ]
         )
         == 0
@@ -191,9 +196,11 @@ def test_an_unjustified_amendment_is_still_refused_on_a_closed_run(closed_run):
                 "--verify",
                 VERIFY,
                 "--command",
-                "true",
+                "test -d src",
                 "--justified-by",
                 "f_000000000000",
+                "--negative-control",
+                "test -d no-such-directory",
             ]
         )
         == 1

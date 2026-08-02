@@ -32,6 +32,26 @@ findings use for corrections. The freeze triggers still refuse every ordinary
 insert, update and delete: schema v13 rebuilds only the insert trigger, to
 admit a row carrying both links and nothing else.
 
+**The evidence is executed, not asserted.** The finding gate above is a
+substring test written by the same agent whose work the verify is failing, and
+on its own it charges a paragraph for a test replacement. SPEC.md §3 rule 3,
+as narrowed by the amendment of 2026-08-01 (divergence D13), requires a
+negative control on every ``build`` item's verify because "a verification that
+has never failed is not evidence", and a verify installed through this door
+escaped that rule entirely, since ``verify_cmd.negative_control`` is nullable
+and nothing here ever looked at it. So a replacement now ships a control, and
+both commands are *run here*, before the row exists: the control must fail and
+neither may come back 126 or 127, the two exits that mean nothing ran.
+
+The replacement is not required to pass. An item reaches this door parked, and
+parked usually means its work is unfinished as well as its test wrong; demanding
+exit 0 at amendment time would refuse the honest correction made before the
+remaining work is done. Worse, it would select replacements *for passing
+against the current tree*, which is the failure this whole module is a defence
+against. Passing is the ordinary verify path's question, asked against a tree
+SHA and written into a receipt. What is asked here is the question that path
+cannot ask afterwards: can this test fail, and can the shell run it at all.
+
 The structural half of the rule is in the database, where it cannot be argued
 with. The evidential half is here, where a refusal can say what is missing.
 """
@@ -50,10 +70,21 @@ __all__ = [
     "AlreadyAmended",
     "UnjustifiedAmendment",
     "UselessAmendment",
+    "UncontrolledAmendment",
+    "ControlDidNotFail",
+    "NothingRan",
     "amend_verify",
     "live_verifies",
     "superseded_ids",
 ]
+
+# The two shell exits that mean "nothing ran", not "this failed". POSIX: 126 is
+# found-but-not-executable, 127 is not-found. They matter in both directions
+# here. A control that only "fails" because it is a typo proves nothing about
+# the replacement, which is SPEC.md §3 rule 3 defeated by a spelling mistake; a
+# replacement the shell cannot start would re-park the item on its next attempt
+# with no diagnosis, having spent the one door the freeze allows.
+NOTHING_RAN = (126, 127)
 
 
 class AmendError(Exception):
@@ -74,6 +105,24 @@ class UnjustifiedAmendment(AmendError):
 
 class UselessAmendment(AmendError):
     """An amendment that changes nothing spends the door for no reason."""
+
+
+class UncontrolledAmendment(AmendError):
+    """No negative control, or one that is a copy of the replacement.
+
+    SPEC.md §3 rule 3: a verification that has never failed is not evidence.
+    A replacement installed without one would be the only verify in the run
+    exempt from the rule, and it would be the one the run had most reason to
+    doubt.
+    """
+
+
+class ControlDidNotFail(AmendError):
+    """The control exited 0, so nothing here shows the replacement can fail."""
+
+
+class NothingRan(AmendError):
+    """The shell could not run the command (126/127); an exit, but not a result."""
 
 
 def verify_id(item_id: str, seq: int) -> str:
@@ -143,22 +192,71 @@ def _justifying_finding(
         )
 
 
+def _prove(
+    root: str | Path, *, command: str, negative_control: str, timeout_s: int
+) -> tuple[int, int]:
+    """Run the control, then the replacement; return ``(control, replacement)``.
+
+    The control goes first for two reasons. It is the price, so refusing on it
+    costs nothing beyond itself; and if the control passes, the replacement's
+    exit code answers no question worth the wall clock (a verify command is
+    routinely a whole test suite, and this runs under the operator's terminal
+    or a delegate's tool call rather than the loop's own budget).
+
+    Execution borrows ``loop._run_shell`` rather than reimplementing it: that
+    is where SPEC.md §3's verify envelope lives: the userns sandbox with
+    ``.env`` masked where the kernel allows it, ``safety.agent_env()`` either
+    way, and a hang converted to exit 124 instead of an exception. A second
+    copy here would give amendment-time execution a weaker sandbox than the
+    verify path it is standing in for, which is the wrong direction for the
+    one command in this codebase an agent chooses in order to be judged by it.
+    Imported inside the function, as ``unpark`` imports ``queue``: ``loop``
+    pulls in most of the package and ``amend`` is reached from the CLI.
+    """
+    from plimsoll.loop import _run_shell
+
+    root = Path(root)
+    control_exit, _ = _run_shell(negative_control, root, timeout_s)
+    if control_exit in NOTHING_RAN:
+        raise NothingRan(
+            f"the negative control exited {control_exit}: the shell could not run"
+            f" `{negative_control}` at all. A control that fails because nothing"
+            " ran is not a control"
+        )
+    if control_exit == 0:
+        raise ControlDidNotFail(
+            f"the negative control `{negative_control}` exited 0. It must fail,"
+            " or nothing here shows the replacement can (SPEC.md §3 rule 3)"
+        )
+    replacement_exit, _ = _run_shell(command, root, timeout_s)
+    if replacement_exit in NOTHING_RAN:
+        raise NothingRan(
+            f"the replacement exited {replacement_exit}: the shell could not run"
+            f" `{command}` at all. Its failing is fine here and its passing is"
+            " the verify path's question, but it has to be runnable"
+        )
+    return control_exit, replacement_exit
+
+
 def amend_verify(
     conn: sqlite3.Connection,
     path: str | Path,
     run_id: str,
     *,
+    root: str | Path,
     verify_cmd_id: str,
     command: str,
     justified_by: str,
+    negative_control: str,
     now: int,
-    negative_control: str | None = None,
     assertion_regex: str | None = None,
 ) -> str:
     """Replace one verify with a corrected one; return the new verify id.
 
     Validation happens before any side effect, so a refused amendment leaves
-    the checklist exactly as it was.
+    the checklist exactly as it was. The order is deliberate: every refusal
+    the database can answer comes first, and only a request that has already
+    earned the door spends wall clock on ``_prove``.
     """
     old = conn.execute(
         "SELECT v.id, v.item_id, v.command, v.timeout_s, i.state"
@@ -181,6 +279,23 @@ def amend_verify(
             f"the replacement for {verify_cmd_id} is byte-identical to what it"
             " replaces; an amendment that changes nothing is not a correction"
         )
+    if not isinstance(negative_control, str) or not negative_control.strip():
+        raise UncontrolledAmendment(
+            f"the replacement for {verify_cmd_id} carries no negative control;"
+            " --negative-control must give a command that fails against a"
+            " deliberately broken input, because a verification that has never"
+            " failed is not evidence (SPEC.md §3 rule 3, amended 2026-08-01)"
+        )
+    negative_control = negative_control.strip()
+    if negative_control == command:
+        # A control identical to the replacement is the same command twice: it
+        # cannot distinguish "this test can fail" from "this tree is broken",
+        # and running it proves only that the shell is deterministic. Same
+        # shape as the byte-identical refusal above, one level down.
+        raise UncontrolledAmendment(
+            f"the negative control for {verify_cmd_id} is byte-identical to the"
+            " replacement; a control has to differ from what it controls"
+        )
     if verify_cmd_id in superseded_ids(conn, item_id):
         heir = conn.execute(
             "SELECT id FROM verify_cmd WHERE supersedes = ?", (verify_cmd_id,)
@@ -190,6 +305,15 @@ def amend_verify(
             f" {heir[0]} instead if it too is wrong"
         )
     _justifying_finding(conn, run_id, justified_by, verify_cmd_id)
+    # Last, because it is the only step that costs more than a query. The
+    # timeout is the superseded row's, the same figure the loop would give the
+    # replacement when it runs it for real.
+    control_exit, replacement_exit = _prove(
+        root,
+        command=command,
+        negative_control=negative_control,
+        timeout_s=timeout_s,
+    )
 
     (seq,) = conn.execute(
         "SELECT COUNT(*) FROM verify_cmd WHERE item_id = ?", (item_id,)
@@ -222,6 +346,13 @@ def amend_verify(
             "supersedes": verify_cmd_id,
             "justified_by": justified_by,
             "command": command,
+            # Beyond SCHEMA.md §3's declared shape for this event, and
+            # deliberately: the finding is stored on the row, but without these
+            # two nothing anywhere records that the control was executed or
+            # what it returned, and an operator reading the amendment later
+            # could not tell an evidenced door from the paragraph it replaced.
+            "negative_control_exit": control_exit,
+            "replacement_exit": replacement_exit,
         },
     )
     return new_id

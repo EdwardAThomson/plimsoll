@@ -582,6 +582,7 @@ def cmd_amend(args: argparse.Namespace) -> int:
                 conn,
                 events_path(root),
                 run["id"],
+                root=root,
                 verify_cmd_id=args.verify,
                 command=args.command,
                 justified_by=args.justified_by,
@@ -840,7 +841,11 @@ def build_parser() -> argparse.ArgumentParser:
         " justified it. That finding must be established, must belong to this"
         " run, and must name the verify id, because the freeze is what makes"
         " a completion count mean anything and evidence is the only thing"
-        " worth opening it for.",
+        " worth opening it for. The replacement also ships a negative control"
+        " and both are run before anything is written: the control must fail"
+        " and neither may be unrunnable. The replacement need not pass here:"
+        " an item at this door is usually parked with work still owed, and"
+        " whether the new verify passes is the verify path's question.",
     )
     amd.add_argument("directory", help="the run's root")
     amd.add_argument(
@@ -857,9 +862,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     amd.add_argument(
         "--negative-control",
-        default=None,
-        help="optional: a command that must exit non-zero, proving the new"
-        " verify can fail (SPEC.md §3)",
+        required=True,
+        help="a command that must exit non-zero, proving the replacement can"
+        " fail (SPEC.md §3 rule 3). It is run here, before the amendment is"
+        " written, and the amendment is refused if it passes",
     )
     amd.set_defaults(func=cmd_amend)
 
