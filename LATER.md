@@ -362,6 +362,77 @@ exits non-zero and proves nothing. No mechanical check can see that. The
 discrimination between a wrong test and correct-code-fails remains the
 operator's, exercised by reading amendments after the fact.
 
+**2026-08-02, decided: the default retry limit stays at 2, and `verify.suspect`
+stays out of reach at that limit.** `queue.DEFAULT_MAX_RETRIES` is 2
+(`plimsoll/queue.py:44`), resolved for every item through
+`queue.effective_max_retries` (`:120`). `queue.verify_looks_suspect` (`:679`)
+needs two recorded failures whose text is identical (`:703`), so at a limit of
+2 the earliest moment it can be true is inside `record_failure` at the park
+(`:772`), which is the end of the final attempt. It is also asked at the top of
+every retry (`loop._prior_attempt`, `plimsoll/loop.py:1379`), and there at this
+limit only one failure has been recorded, so it returns `None`: the retry
+evaluation is real and cannot fire, which is a sharper statement than "only
+evaluated at the retry limit" and is the shape this file calls unreachable
+machinery. The `verify.suspect` event is emitted and read by nothing;
+`progress.py` and `watcher.py` contain no reference to it.
+
+Raising the limit to 3 would make the heuristic reachable and would cost a full
+extra attempt on every genuinely failing item. The cost is smaller than it was
+argued at: on `r_8d33e3b4185c` the two failed attempts of `i_c140e5bbe4ac` took
+397 and 530 seconds (its `attempt` rows in that run's `state.db`), so a third
+attempt is about nine minutes per failing item rather than the fifteen to
+twenty this decision was first put at. Across the run databases under
+`~/Projects/scratch` no failed attempt anywhere runs longer than 834 seconds,
+and most are between three and nine minutes, so the extra attempt is minutes
+rather than the quarter hour. It stays at 2 anyway, because the
+heuristic is no longer the only route to the correction path:
+`StepPayload._correction_block` (`plimsoll/loop.py:375`) renders `plimsoll
+finding` then `plimsoll amend-verify` whenever the previous attempt failed a
+verify at all, gated only on the failing verify's id being known (`:403`), and
+its docstring records that gating it on `verify_looks_suspect` was rejected for
+exactly the reason above. The suspect sentence, when it does fire, is an
+escalation on top of a door the agent has already been shown.
+
+What would change the answer is evidence that a third attempt earns its cost,
+and no run has produced any: the retry prompt only began carrying the
+correction path at `8598011` (2026-08-02 12:04) and no run has been started
+since, so nothing has yet reached the limit having been told about it. Until
+then the honest reading is that
+`verify.suspect` is a signal whose only reachable use is the operator reading
+the stream afterwards, and that an item wanting the heuristic in time must set
+`item.max_retries` to 3 for itself.
+
+**2026-08-02, decided: the judgement half is accepted as unclosable rather than
+left open.** The paragraph above lists what remains, and this records the
+position taken on it. It is a decision, not a shrug: no mechanical check can
+distinguish a true finding from a plausible one, so there is no version of the
+gate that closes this and no work item that would. The three components are
+each doing the most they can. The finding gate at `plimsoll/amend.py:198` is
+`verify_cmd_id not in f"{claim}\n{evidence}"`, and its own comment calls it
+"Mechanical, not a judgement about relevance": it stops any established finding
+unlocking any verify, and claims nothing more. The control gate at `:232`
+refuses exit 0 and refuses 126 and 127, so `false` passes it, which is correct
+for a check of whether the replacement can fail and useless as a check of
+whether it tests the right thing. And the finding is written by the agent whose
+work the verify is failing, which no rule inside the run can change, because
+there is no second party inside a run.
+
+What was bought instead is that the amendment is auditable after the fact, and
+that is the honest ceiling rather than a consolation. Nothing is destroyed, the
+superseded row and its receipts survive, `justified_by` travels on the new row
+forever, and `verify.amended` records `negative_control_exit`,
+`replacement_exit` and `after_run_ended` (SCHEMA.md §3, amended 2026-08-02), so
+a reader can reconstruct what was replaced, on what evidence, whether the
+control was really run and whether the run was still live. The consequence to
+keep visible is unchanged: an agent able to compose an established finding
+naming the verify can still amend the test that is failing it. That is now a
+thing a reader can catch rather than a thing the harness prevents.
+
+What would change this decision is a second party to the amendment, an operator
+approval or a separate agent that did not do the work, since that is the only
+change that moves who is judging. That is a change to the autonomy model rather
+than to this door, which is why it is not filed here as a fix to it.
+
 ## A parallel item's own DEVLOG and FINDINGS writes leave its part directory
 
 Found 2026-08-02 by the agent that fixed the surrounding defect, and left
