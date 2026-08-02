@@ -119,8 +119,8 @@ class TestExhaustionCurrency:
     def test_control_a_resumed_run_stops_reporting_exhaustion(self, env):
         """r_b2c588921361, in miniature, and the assertion the run needed.
 
-        The operator supplies what the parked item was owed and unblocks it —
-        the real `queue.unblock`, the same call the CLI makes — and the queue
+        The operator supplies what the parked item was owed and unblocks it
+        (the real `queue.unblock`, the same call the CLI makes), and the queue
         has something to do again. Against the pre-fix code this fails: the
         banner was raised once and had no way of ever being lowered, so the
         window went on reporting a dead run through six hours of work.
@@ -321,7 +321,7 @@ class TestWhoseBlockedFile:
         """Block reasons carry the failing verify verbatim, and this one is
         printed into a banner rather than into a fenced document. It is
         clipped and wrapped, so a heredoc cannot push the rest of the report
-        off the screen — the concern `render_blocked_body` fences for, in the
+        off the screen, the concern `render_blocked_body` fences for, in the
         one place fencing is not available."""
         conn, path, root = env
         _exhaust(conn, path, root)

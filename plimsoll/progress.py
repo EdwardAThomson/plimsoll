@@ -311,7 +311,7 @@ def _alarms(
 def _what_is_owed(
     conn: sqlite3.Connection, run: sqlite3.Row, root: str | None
 ) -> list[str]:
-    """Where to read what the run is owed — or why the file at the root is not it.
+    """Where to read what the run is owed, or why the file at the root is not it.
 
     This line used to be one sentence: "Nothing further happens unaided. See
     BLOCKED.md." It named a path and vouched for nothing. Run r_6323a6e98c87
@@ -324,7 +324,7 @@ def _what_is_owed(
     reads the §2 stamp, and when the answer is "not ours" the report says
     which file, why, and then the thing that was always available without any
     file at all: the parked items and their reasons, out of the database that
-    is authoritative over BLOCKED.md anyway (SCHEMA.md §2 — SQLite is
+    is authoritative over BLOCKED.md anyway (SCHEMA.md §2: SQLite is
     authoritative and the file is a rendering).
 
     With no root there is nothing to probe, so nothing is vouched for. The
@@ -347,7 +347,7 @@ def _what_is_owed(
     if not parked:
         # Not an omission: an exhausted queue with nothing parked is a real
         # and confusing state, and saying so beats printing an empty list.
-        return [*lines, "    nothing is parked — the queue emptied some other way"]
+        return [*lines, "    nothing is parked, the queue emptied some other way"]
     for item in parked:
         reason = _clip(item["block_reason"] or "no reason recorded", CLAIM_PREVIEW_CHARS, False)
         lines += _wrap(
