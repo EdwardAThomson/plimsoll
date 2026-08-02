@@ -109,8 +109,16 @@ def _seed_exhausted_run(root: Path) -> None:
 class TestArgv:
     def test_argv_names_the_run_and_the_pid_to_outlive(self):
         argv = detached.watcher_argv("/tmp/x", RUN_ID, until_pid=4242)
-        assert argv[:3] == [sys.executable, "-m", "plimsoll.watcher"]
-        assert argv[3] == "/tmp/x"
+        # `-P` since 2026-08-02: the watcher is spawned with `cwd=root` like
+        # the loop child and had the same defect
+        # (tests/test_detached_safepath.py).
+        assert argv[:4] == [
+            sys.executable,
+            detached.SAFE_PATH,
+            "-m",
+            "plimsoll.watcher",
+        ]
+        assert argv[4] == "/tmp/x"
         assert argv[argv.index("--run-id") + 1] == RUN_ID
         assert argv[argv.index("--until-pid") + 1] == "4242"
 
