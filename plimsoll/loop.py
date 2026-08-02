@@ -69,6 +69,16 @@ section comments already named:
 re-exported below, so no caller and no test had to change. ``run_item`` — the
 narrative that claims an item, drives the three steps, verifies, gates, ticks
 and commits — stays here, because that narrative *is* this module.
+
+**The work/land split** (PARALLEL-BUILD.md stage 1). That narrative is now
+told in three functions rather than one, cut at the seam it already had:
+``_work_phase`` (PREPARE and EXECUTE, in a per-item git worktree),
+``_land_phase`` (apply, verify, gate, DEVLOG, commit, scope diff, in the run
+root), and ``run_item``, which claims the item, owns the worktree's lifetime
+and hands one phase to the other. The cut is at ``queue.start_verifying``,
+which is where the item stops being the model's and starts being the
+harness's. `repo` holds the git of both sides; nothing above this module
+learns that the work happened somewhere else.
 """
 
 from __future__ import annotations
@@ -281,6 +291,27 @@ def run_item(
     ``record_precondition_unmet``; gate anomaly → ``record_halt``; anything
     else non-zero (or a stale receipt) → ``record_failure``.
 
+    **Two phases with an explicit hand-off** (PARALLEL-BUILD.md stage 1). The
+    line above is cut in half at the verify, which is a seam the narrative
+    already had: everything up to ``start_verifying`` is the *work* and
+    everything after it is the *landing*. `_work_phase` runs PREPARE and
+    EXECUTE in a per-item git worktree (`repo.open_work_tree`); `_land_phase`
+    applies what came out of it into the run root (`repo.transfer`) and then
+    verifies, gates, records the DEVLOG entry, commits and reports the scope
+    diff there, unchanged. This function keeps the narrative and owns the
+    worktree's lifetime, which is exactly one call: it is opened after the
+    claim and given back in a ``finally``, on every ending and on the way out
+    of an exception.
+
+    Nothing about this is visible to an operator, and that is the whole of the
+    stage. What it buys is that the model's two sessions stop running in the
+    tree that holds the harness's database, its documents and its verify
+    commands — the hazard class ``fix/safe-path`` (`396ef35`) closed for
+    spawned children and could not close for the agent itself — and that the
+    apply-and-verify mechanic every later stage depends on is exercised
+    serially, at ``max_parallel=1``, where exactly one item is in flight, the
+    base never moves and no conflict is possible by construction.
+
     Every one of those that parks the item re-renders BLOCKED.md through
     ``park_recorded`` before returning, so what an item is owed is legible
     while the run carries on rather than only when the queue runs dry. SPEC.md
@@ -389,20 +420,26 @@ def run_item(
         beat_now=beat_now,
         control=control,
     )
-    if prior is not None:
-        # Any ended attempt makes this a retry — reset, reclaimed or failed —
-        # EXCEPT a transport-exhausted abandon: §4, a retry resumes, never
-        # restarts. The model's written work is the state being resumed;
-        # wiping it is NullClaw's bug. Pause and every other abandon still
-        # reset — their debris could make the retry's verify pass spuriously.
-        outcome, error = prior
-        if not _is_transport_abandon(outcome, error):
-            # Scoped for a parallel item: `git reset --hard` here would delete
-            # a sibling's in-flight work with no record it ever existed.
-            if item_scope is None:
-                reset_worktree(root)
-            else:
-                isolation.reset_part(root, item_id)
+    # Any ended attempt makes this a retry — reset, reclaimed or failed —
+    # EXCEPT a transport-exhausted abandon: §4, a retry resumes, never
+    # restarts. The model's written work is the state being resumed; wiping it
+    # is NullClaw's bug. Pause and every other abandon still reset — their
+    # debris could make the retry's verify pass spuriously.
+    if prior is not None and not _is_transport_abandon(*prior):
+        # Scoped for a parallel item: `git reset --hard` here would delete
+        # a sibling's in-flight work with no record it ever existed.
+        if item_scope is None:
+            # Still the run root, and still for the same reason, but under the
+            # work/land split what it discards is different: a previous
+            # attempt's *landed* diff. An apply that succeeded and then failed
+            # its verify leaves that diff here, and the retry's verify would
+            # otherwise run against it. The half-work the model wrote no
+            # longer needs discarding at all — it was in a worktree that did
+            # not outlive the attempt, and the new one is seeded from the tree
+            # this line has just cleaned.
+            reset_worktree(root)
+        else:
+            isolation.reset_part(root, item_id)
 
     # Toolchain preflight (SPEC.md §8, 1b-6): a verify naming an absent binary
     # can never pass, so park it exit-2-style now and spend zero executor
@@ -444,9 +481,81 @@ def run_item(
     # recorder. PREPARE and EXECUTE share this context; COMMIT gets its own
     # `_pinned` below, without it.
     pinned = _pinned(conn, run_id, item_id, root, _prior_attempt(conn, item_id))
+    # An item is confined to a part directory or given a worktree, never both
+    # and never neither: `isolation.scope_of` decides, and that module's
+    # docstring says why the two units are not rivals. A parallel item's
+    # deliverable is a directory its siblings read, so hiding it in a worktree
+    # would break the join item that depends on it.
+    work = (
+        repo.WorkTree(path=root, seed=repo.content_tree(root), root=root)
+        if item_scope is not None
+        else repo.open_work_tree(root, item_id)
+    )
+    try:
+        state = _work_phase(att, work=work, executor=executor, pinned=pinned)
+        if state is None:
+            return _land_phase(
+                att,
+                statement=statement,
+                work=work,
+                executor=executor,
+                pinned=pinned,
+                item_scope=item_scope,
+                now=now,
+            )
+        if state == "transport_exhausted":
+            # SPEC.md §4, 1b-8: exhaustion abandons with release semantics and
+            # the model's written work is the state the retry resumes. Under
+            # the split that work is in the worktree, and the worktree does
+            # not outlive this call — so it is landed here, unverified and
+            # uncommitted, which is exactly the tree the pre-split loop left
+            # behind for the same reason. The next attempt seeds from it and
+            # resumes rather than restarts. Nothing else lands: a pause, a
+            # ceiling trip, an exhausted credential and an empty extraction
+            # all reset on retry today, and dropping the worktree is that
+            # reset.
+            if work.isolated:
+                repo.transfer(root, root, work.seed, repo.content_tree(work.path))
+        return state
+    finally:
+        # Every ending gives the worktree back, including the ones already
+        # reporting a failure and including an exception on its way to
+        # `lifecycle._drive_batch`. A worktree left behind outlives the
+        # process in `.git/worktrees/`, and administrative state that outlives
+        # a crash is a thing the next run has to be able to ignore rather than
+        # a thing to accumulate.
+        if work.isolated:
+            repo.close_work_tree(root, item_id)
+
+
+def _work_phase(
+    att: ItemAttempt,
+    *,
+    work: repo.WorkTree,
+    executor: Executor,
+    pinned: PinnedContext,
+) -> str | None:
+    """PREPARE and EXECUTE, in the item's own worktree; ``None`` when they ran.
+
+    The first half of PARALLEL-BUILD.md stage 1's split. Everything here is
+    the model's: two sessions, their bounds, the §4 ladder and the §5 ceiling
+    check after each. Nothing here touches the run root, which is the point of
+    the stage — the tree the harness keeps its database, its documents and its
+    verify commands in is not the tree an agent is editing while it works.
+    Note what is *not* here: no verify, no receipt, no commit, no harness
+    document. Those are the land phase's, they happen in the real tree, and
+    keeping them there is what leaves SPEC.md §9 and the receipt gate exactly
+    as they were.
+
+    A return value is an ending: the attempt was released, parked or recorded
+    as a failure, and `run_item` returns it unchanged. ``None`` means the work
+    is done and there is something to land.
+    """
     try:
         prepare = executor.run_step(
-            item_id, root, assemble_payload("PREPARE", pinned, carry=_orientation(root))
+            att.item_id,
+            work.path,
+            assemble_payload("PREPARE", pinned, carry=_orientation(work.path)),
         )
     except TransientBackendError as exc:
         return att.release_exhausted(exc)
@@ -462,7 +571,9 @@ def run_item(
         return att.pause_item()
     try:
         execute = executor.run_step(
-            item_id, root, assemble_payload("EXECUTE", pinned, carry=prepare.text)
+            att.item_id,
+            work.path,
+            assemble_payload("EXECUTE", pinned, carry=prepare.text),
         )
     except TransientBackendError as exc:
         return att.release_exhausted(exc)
@@ -476,16 +587,57 @@ def run_item(
         return att.abort_over_cap(tripped, from_running=True)
     if att.pause_requested():
         return att.pause_item()
+    return None
 
+
+def _land_phase(
+    att: ItemAttempt,
+    *,
+    statement: str,
+    work: repo.WorkTree,
+    executor: Executor,
+    pinned: PinnedContext,
+    item_scope: Path | None,
+    now: int,
+) -> str:
+    """Apply, verify, gate, DEVLOG, commit, scope diff — in the real tree.
+
+    The second half of PARALLEL-BUILD.md stage 1's split, and the half that
+    was chosen over the alternatives (§3.C): **the gate is still earned in the
+    real whole tree, after the apply.** The verify runs where it always ran,
+    `receipts.worktree_sha` hashes what it always hashed, and the tick is
+    granted against the tree that is about to be committed. Running the verify
+    in the worktree instead would be cheaper and would make the receipt attest
+    to a tree that never enters history, which is the quiet lie the gate
+    exists to prevent and the reason designs B and D were refused.
+
+    The apply is the first act, because everything after it is the existing
+    tail unchanged. It is a patch between two tree objects (`repo.transfer`)
+    whose base is ``work.seed`` — the run root as it stood when the worktree
+    was opened — and not the run root as it stands now. The difference is the
+    difference between carrying this item's delta and imposing this item's
+    whole view of the repository: with the seed, a file that appeared in the
+    run root while the work phase ran is left alone; with the run root read
+    late, it would be silently deleted, because the worktree does not have it.
+    At stage 1 nothing should appear there and the two bases agree. Something
+    did anyway (``test_committed_edit_survives_failed_retry_and_debris_does_not``
+    drives an executor that commits in the run root), and at stage 2 a sibling
+    landing first makes it the normal case.
+    """
+    conn, path, root, item_id = att.conn, att.path, att.root, att.item_id
     queue.start_verifying(conn, path, item_id, reason="EXECUTE finished")
+    if work.isolated:
+        repo.transfer(root, root, work.seed, repo.content_tree(work.path))
     # The item's footprint the instant before the harness runs anything of its
     # own in the tree. Everything that appears between here and the gate below
     # was created by a command *this process* ran, not by the item's agent:
-    # EXECUTE has returned and nothing else touches the worktree in between.
-    # See `_verify_artifacts` for what is then done with that fact.
+    # the work phase is over, its diff has just been applied, and nothing else
+    # touches the tree in between. See `_verify_artifacts` for what is then
+    # done with that fact.
     before_verify = repo.footprint(root)
     command, exit_code = run_verify(
-        conn, path, run_id, item_id, attempt, root, now=now, item_scope=item_scope
+        conn, path, att.run_id, item_id, att.attempt, root, now=now,
+        item_scope=item_scope,
     )
 
     if exit_code == 2:
@@ -496,7 +648,7 @@ def run_item(
                 conn,
                 path,
                 item_id,
-                attempt,
+                att.attempt,
                 now=now,
                 command=command,
                 transport_retries=att.transport,
@@ -555,7 +707,7 @@ def run_item(
 
     commit_payload = assemble_payload(
         "COMMIT",
-        _pinned(conn, run_id, item_id, root),
+        _pinned(conn, att.run_id, item_id, root),
         carry=(
             f"verify: exit 0 — all {len(pinned.verify_commands)} command(s)"
             " passed\n"
@@ -563,7 +715,7 @@ def run_item(
         ),
     )
     try:
-        commit_step = executor.run_step(item_id, root, commit_payload)
+        commit_step = executor.run_step(item_id, work.path, commit_payload)
     except TransientBackendError as exc:
         # Still in 'verifying' — release accepts that too (the COMMIT step
         # runs there), and the passed verify's receipt survives the abandon.
@@ -600,7 +752,8 @@ def run_item(
     # what is refused is the rendering, not the record.
     try:
         audit.record_devlog(
-            conn, root, item_id, statement, commit_step.text, run_id=run_id, now=now
+            conn, root, item_id, statement, commit_step.text,
+            run_id=att.run_id, now=now,
         )
     except RefusingHumanOverwrite as exc:
         return att.record_failure(f"doc audit: {exc}")
@@ -618,7 +771,7 @@ def run_item(
     append_event(
         conn,
         path,
-        run_id,
+        att.run_id,
         "commit.made",
         item_id=item_id,
         data={
@@ -644,7 +797,7 @@ def run_item(
         append_event(
             conn,
             path,
-            run_id,
+            att.run_id,
             "scope.exceeded",
             item_id=item_id,
             data={
@@ -665,7 +818,7 @@ def run_item(
             append_event(
                 conn,
                 path,
-                run_id,
+                att.run_id,
                 "scope.exceeded",
                 item_id=item_id,
                 data={
