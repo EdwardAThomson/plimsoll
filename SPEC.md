@@ -1490,6 +1490,26 @@ text channel, safe only because both call sites validate every field and refuse
 malformed arguments. Without it the delegate path can build items but cannot
 produce the checklist that gives it items to build.
 
+> **Correction, 2026-08-02.** `LATER.md`'s section "INTERPRET and PLAN need a
+> `Backend`, which §16 got wrong" points at a clause this section no longer
+> states, and a reader arriving from that section will look for it and not
+> find it. The clause was not amended beside; it was rewritten in place by
+> `01d2b10` (2026-07-29 18:33, "Entry point, delegate backend, environment
+> probe"), the same commit that built `DelegateBackend`. The quotation in the
+> paragraph above is the whole surviving trace of the original wording, which
+> is luck rather than discipline: the rule that a superseded clause stays with
+> a note beside it was written later, and an in-place rewrite of a spec clause
+> is the thing that rule exists to prevent. Recorded here so the change has a
+> date and a commit attached to it instead of only a paraphrase.
+>
+> Re-checked against this tree today, and the replacement paragraph is
+> accurate: `plimsoll/delegate_backend.py:99` defines `DelegateBackend`,
+> `:146` synthesizes the `ToolCall` from the lone JSON object,
+> `plimsoll/interpret.py:412` selects the `emit_spec` call out of the response
+> and `plimsoll/plan.py:1310` the `emit_checklist` call, each raising
+> `MissingToolCall` when there is none. So `LATER.md`'s section is history and
+> names no live defect in this section.
+
 **Usage must be parsed, not inherited.** `claude -p --output-format json`
 reports usage and `total_cost_usd` — fractal read cost from this exact surface.
 `llm-backends`' wrapper throws it away, so `DelegateExecutor` parses the JSON
