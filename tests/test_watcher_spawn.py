@@ -153,7 +153,7 @@ def stub_preamble(monkeypatch):
     test is unchanged; what is removed is two model calls.
     """
     monkeypatch.setattr(cli, "interpret", lambda *a, **k: _FakeInterp())
-    monkeypatch.setattr(cli, "plan", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "plan_until_accepted", lambda *a, **k: None)
 
 
 def _run_detached(tmp_path, *extra):

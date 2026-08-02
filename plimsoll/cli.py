@@ -44,7 +44,12 @@ from plimsoll.executor import DelegateExecutor
 from plimsoll.findings import FINDINGS_FILENAME, FindingError, record_finding
 from plimsoll.interpret import RefusingHumanOverwrite, interpret
 from plimsoll.lifecycle import run_loop
-from plimsoll.plan import plan
+from plimsoll.plan import (
+    MAX_PLAN_ATTEMPTS,
+    ChecklistRefused,
+    PlanError,
+    plan_until_accepted,
+)
 from plimsoll.presets import Preset
 from plimsoll.survey import survey
 
@@ -338,17 +343,35 @@ def cmd_run(args: argparse.Namespace) -> int:
             )
         print(f"interpret: {interp.decision}, {interp.mode}", flush=True)
 
-        plan(
-            args.prompt,
-            interp,
-            backend,
-            conn,
-            run_id=run_id,
-            root=root,
-            generated_at=generated_at,
-            created_at=now,
-            environment=env_block,
-        )
+        try:
+            plan_until_accepted(
+                args.prompt,
+                interp,
+                backend,
+                conn,
+                run_id=run_id,
+                root=root,
+                generated_at=generated_at,
+                created_at=now,
+                environment=env_block,
+            )
+        except ChecklistRefused as exc:
+            # The end of the road for this run, and it has to read like one.
+            # Handled here rather than at the `main` boundary alone because
+            # only this frame knows the two things the operator needs: that
+            # PLAN was asked again and refused again, and that the refusal
+            # came before any work, so re-running the same command costs
+            # nothing but the preamble. `main` still catches PlanError as the
+            # backstop under this, for the other five types and for any call
+            # site that does not think to.
+            raise CliError(
+                f"PLAN was refused at freeze on all {MAX_PLAN_ATTEMPTS}"
+                " attempts and the run did not start. No checklist was frozen,"
+                " no item rows were written and no work was done, so nothing"
+                " needs undoing: re-run the same command, or sharpen the"
+                " prompt first. The last refusal, in full:\n\n"
+                f"{exc}"
+            ) from exc
         count = conn.execute(
             "SELECT count(*) FROM item WHERE run_id = ?", (run_id,)
         ).fetchone()[0]
@@ -1022,6 +1045,20 @@ def main(argv: list[str] | None = None) -> int:
         return int(args.func(args))
     except CliError as exc:
         print(f"harness: {exc}", file=sys.stderr)
+        return 1
+    except PlanError as exc:
+        # The backstop, and the reason it is here rather than only at the one
+        # call site: `PlanError` has nine direct subclasses (fifteen counting
+        # the six §2 structural ones under `ChecklistValidationError`), raised
+        # from two phases, PLAN itself and frontier growth mid-run
+        # (`ClosedRunGrowth`, `RuledOutStatement`), and every one of them
+        # reached the operator as a stack trace. A typed error
+        # that carries a written explanation and prints a traceback instead is
+        # the explanation thrown away. `cmd_run` converts the refusal it can
+        # say more about into `CliError` above; everything else lands here
+        # with its own message and the same exit code as every other typed
+        # failure, because the operator's response is the same in both cases.
+        print(f"harness: plan: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print("\nharness: interrupted", file=sys.stderr)
