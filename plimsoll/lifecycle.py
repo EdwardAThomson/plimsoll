@@ -44,7 +44,18 @@ from concurrent import futures
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from plimsoll import audit, blocked, bounds, db, isolation, loop, presets, queue, stall
+from plimsoll import (
+    audit,
+    blocked,
+    bounds,
+    capacity,
+    db,
+    isolation,
+    loop,
+    presets,
+    queue,
+    stall,
+)
 from plimsoll import executor as executor_mod
 from plimsoll.db import ensure_state_dir, state_dir
 from plimsoll.events import append_event
@@ -326,7 +337,25 @@ def end_run(
 def _emit_run_started_once(
     conn: sqlite3.Connection, path: str | Path, run_id: str
 ) -> None:
-    """``run.started`` exactly once per run — a resume must not duplicate it."""
+    """``run.started`` exactly once per run — a resume must not duplicate it.
+
+    This is also where the machine's capacity is pinned, because it is the one
+    place every entry into a run passes through exactly once. ``environment``
+    probes the toolchain at run start and pins it into the prompt; memory and
+    CPU are the same class of run-start fact and were recorded nowhere, so
+    "what did the machine look like when this failed" could not be answered
+    from run r_b2c588921361's own data. The pin goes in this event's ``data``
+    and not on the ``run`` row: it is an observation of a moment, which is what
+    the stream is for, and it needs no column.
+
+    Pinned once, and only once: a resumed run keeps the reading its first start
+    took rather than gaining a second, which is right, because a fact that
+    changes every time it is read is not something a stream should overwrite.
+    The narrowing decisions made later re-probe (``capacity.affordable_workers``
+    says why), so nothing downstream reads this. It is a record for whoever
+    asks afterwards why a run was slow, and it is deliberately not a §5
+    ceiling: it bounds nothing and stops nothing.
+    """
     (count,) = conn.execute(
         "SELECT COUNT(*) FROM event WHERE run_id = ? AND type = 'run.started'",
         (run_id,),
@@ -355,6 +384,12 @@ def _emit_run_started_once(
             # the stream states which one owned the tool loop.
             "executor": executor,
             "ceiling": ceiling,
+            # What machine this ran on. A different question from `ceiling`
+            # directly above it, and kept a separate key for that reason: the
+            # ceiling is spend the operator chose, capacity is the machine
+            # nobody chose, and a run can be well inside the first and out of
+            # the second.
+            "capacity": capacity.probe().pinned(),
         },
     )
 
