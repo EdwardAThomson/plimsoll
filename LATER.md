@@ -277,6 +277,47 @@ Related and operator-side rather than harness-side: this container has no
 being contained. Setting a cgroup limit would convert an invisible host-wide
 problem into a visible contained one.
 
+**2026-08-02: two of the three are closed** (`fix/capacity`, merged at
+`e1ef413`). `run.started` now carries a `capacity` key: memory available and
+its probe, CPUs and their probe, and the two constants (`worker_memory_mb`,
+`headroom_mb`) the narrowing applies, so a reader can reconstruct why a batch
+was cut rather than only that it was (`capacity.Capacity.pinned`,
+`plimsoll/capacity.py:117`; the emission is `plimsoll/lifecycle.py:392`). It is
+pinned in the stream rather than on the `run` row, because it is an observation
+of a moment and needs no column, and it is pinned once
+(`lifecycle._emit_run_started_once` returns early when a `run.started` already
+exists, `:363`), so a resumed run keeps the reading it started under. Nothing
+downstream reads it: `capacity.affordable_workers` re-probes at dispatch
+(`plimsoll/capacity.py:245`), because the machine changes under a run while a
+budget does not. The ceiling/capacity conflation is closed in vocabulary, which
+is where it lived: `capacity.py:33` and `bounds.py:39` each disclaim the other,
+and `isolation.DEFAULT_MAX_PARALLEL` is no longer called a ceiling nor
+justified in spend terms (`plimsoll/isolation.py:80`).
+
+`WORKER_MEMORY_MB` is still a guess and is left as one on purpose. Measuring it
+means sampling a delegate step's whole process-tree peak RSS across enough real
+steps to be a distribution rather than an anecdote, which needs a live run
+under observation; a number from any other source would read as measured while
+being exactly as unfounded. It is now pinned with `worker_memory_measured`
+false, so a run's own data admits which half of the arithmetic was assumed.
+What would close it: a step-level peak-RSS sampler on the delegate path,
+feeding a rolling estimate that replaces the constant once it has samples, with
+the constant as the cold-start value.
+
+Still open and narrower: the narrowing itself is still only stderr.
+`isolation.py:234` logs "narrowing the batch to {allowed}" and no event records
+it, because every event type is a SCHEMA.md §3 registry entry and adding one
+was out of scope for the change that pinned the facts. A reader can infer that
+a run *could* have been narrowed from the run-start pin plus the batch sizes,
+but not that it *was*, or when. Narrower still, and noticed while checking the
+above: the `capacity` key is not declared in SCHEMA.md's `run.started` row,
+which still reads "mode, preset, model, backend, executor, ceiling", and the
+word does not appear in that document at all. The precedent for closing that is
+`81d0bde`, which declared the three keys `verify.amended` grew the same day.
+The operator-side cgroup gap from the original note is unchanged: this
+container still has no `memory.max`, and `/sys/fs/cgroup/memory.max` reads
+`max` today.
+
 ## A frozen verify that is wrong has no correction path
 
 Found 2026-07-29 on the first real `plimsoll run`. PLAN authored a verify
