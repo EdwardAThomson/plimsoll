@@ -399,3 +399,21 @@ All three verifies re-run on the final tree: **768 passed** (765 before, +3 from
 
 Unchanged: the goal's "684-test suite" is a stale floor (768 now), and the full suite takes about 130s, over the default 120s command timeout.
 
+## 2026-08-01 — i_7086f3638b44 — D5: leave §7's harness-written LATER.md clause in place in SPEC.md and add an amendment note beside it, headed 'Amendment 2026-08-01', citing DIVERGENCES.md, recording that LATER.md is operator-maintained because its entries are judgements about scope the operator should be making, and that hand maintenance has worked throughout; fill the D5 Decision cell in DIVERGENCES.md; commit with 'D5:' in the message.
+
+Nothing left to commit: the item's work landed in EXECUTE and the tree is clean.
+
+---
+
+**COMMIT note — i_7086f3638b44 (D5)**
+
+Verify passed 3/3; working tree clean; no staged diff, so no new commit was made.
+
+Item complete on two commits, both matching `D5:`:
+- `cca78fa` D5: amend §7's LATER.md writer to the operator, keeping the clause (SPEC.md +16, DIVERGENCES.md Decision cell, tests/test_spec_amendments.py +56)
+- `86b4e74` D5: cite the amending commit in the ledger row (status → `**amended** \`cca78fa\``)
+
+The sha cited in the D5 ledger row resolves to the amending commit itself. Suite at 771 passing, no existing test altered.
+
+Next item in the goal is D9: the §12 `llm-backends` transport-seam clause, the last of the four spec amendments, on the same form as D2/D3/D5. `tests/test_spec_amendments.py` already has `amendment_defect` reusable for it, and `parts/clauses/notes.md` carries the transcribed reasoning and the clause's line number.
+
