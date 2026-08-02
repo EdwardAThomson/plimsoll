@@ -1,0 +1,502 @@
+"""One item attempt: what it spent, and every recorded way it can end.
+
+Split out of ``loop.py`` (SPEC.md §11, DIVERGENCES.md D15). ``run_item`` is a
+narrative — claim, three steps, verify, gate, commit — and almost every line of
+it that was not that narrative was one of these: fold a step's usage into the
+running totals, ask whether the §5 ceiling has tripped, or end the attempt in
+one of the seven recorded ways SCHEMA.md admits. They were closures over
+``run_item``'s locals, which is why they could not be read without reading the
+whole function and why every new failure path was written inside it.
+
+``ItemAttempt`` holds exactly the state those closures shared — the accumulated
+spend, the transport-retry count, the step results, and the identifiers each
+recorder needs — so the endings can be read as a set. What they have in common
+is worth seeing together: which of them park sticky and which ride the §3
+breaker, which re-render BLOCKED.md, and which pass through ``start_verifying``
+first because the recorder they call requires that state.
+
+Also here: what the *previous* attempt left behind (``_prior_attempt``), which
+is a read of the same two tables the recorders write, and the cost and served-
+model arithmetic the endings all share.
+
+Timestamps are parameters, never clocked here (project convention).
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from plimsoll import blocked, bounds, queue, receipts
+from plimsoll.events import append_event
+from plimsoll.interpret import RefusingHumanOverwrite
+from plimsoll.loop_errors import EmptyExtraction
+from plimsoll.payload import RETRY_OUTPUT_CHARS, PriorAttempt
+from plimsoll.step import StepResult
+from plimsoll.turn import AuthFailure, TransientBackendError, Usage
+
+# SPEC.md §4: past the bounded in-conversation backoff, transport exhaustion
+# abandons the attempt (release semantics — nothing failed) with this reason
+# prefix. The retry reads the prefix back to skip the worktree reset, so work
+# the model already wrote survives; SCHEMA.md pins the attempt outcomes, and
+# 'abandoned' + this prefix is how exhaustion rides them without a migration.
+TRANSPORT_EXHAUSTED = "transport exhausted"
+
+
+def _attempt_cost(usages: list[Usage]) -> float | None:
+    """Attempt-level ``cost_usd``: sum of the metered usages, or ``None``.
+
+    ``None`` when *no* usage carries a cost — the CLI/subscription path,
+    where the attempt row stays NULL per SCHEMA.md. When priced and unpriced
+    usages mix (a rung-4 fallback crossing models), the sum of the known
+    costs is a floor on real spend, and a floor must still reach the cost
+    cap — so partial knowledge sums rather than degrading to NULL (1b-15).
+    """
+    metered = [u.cost_usd for u in usages if u.cost_usd is not None]
+    if not metered:
+        return None
+    return sum(metered)
+
+
+def _served_model(usages: list[Usage]) -> str | None:
+    """What actually answered, as opposed to what was asked for.
+
+    ``attempt.model`` is written at attempt start from the configured value,
+    before any call happens, so on the delegate path it held the CLI alias
+    ('opus') and nothing recorded the id that served. A model silently
+    resolving elsewhere left no trace, in the column whose whole purpose is
+    making runs comparable.
+
+    ``None`` when nothing reported one: an unreported model is not evidence
+    that the requested one served, and filling intent in here would erase the
+    only signal a substitution could ever produce.
+
+    Where an attempt crossed models (a §4 rung-4 fallback), every distinct id
+    is kept, comma separated, rather than one winning. "Which model did this
+    attempt use" has more than one true answer there, and picking a favourite
+    would hide exactly the event the fallback exists to survive.
+    """
+    seen = dict.fromkeys(u.model for u in usages if u.model)
+    return ", ".join(seen) or None
+
+
+def _tick(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    item_id: str,
+    attempt_id: str,
+    *,
+    now: int,
+    cost_usd: float | None,
+    input_tokens: int,
+    output_tokens: int,
+    transport_retries: int = 0,
+    model_served: str | None = None,
+) -> None:
+    """The single path from verify-passed to done; runs only behind a gate
+    verdict of ``ok`` (core-plan #12)."""
+    queue.record_success(
+        conn,
+        path,
+        item_id,
+        attempt_id,
+        now=now,
+        cost_usd=cost_usd,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        transport_retries=transport_retries,
+        model_served=model_served,
+    )
+
+
+def _is_transport_abandon(outcome: str, error: str | None) -> bool:
+    """SPEC.md §4's one release-semantics abandon, told apart by its prefix.
+
+    Two readers need this and they must never disagree: ``run_item`` skips the
+    worktree reset for it (a retry resumes, never restarts), and
+    ``_prior_attempt`` must not render it as a failure. SCHEMA.md pins the
+    attempt outcomes, so the reason prefix is the entire discriminator between
+    a transport abandon and a paused or reclaimed one.
+    """
+    return outcome == "abandoned" and (error or "").startswith(TRANSPORT_EXHAUSTED)
+
+
+def _prior_attempt(conn: sqlite3.Connection, item_id: str) -> PriorAttempt | None:
+    """The last ended attempt, as much of it as the retry needs to be told.
+
+    Reads the failing verify's output out of the ``receipt`` row for that
+    attempt. It is there for every completed execution, pass or fail:
+    ``run_verify`` writes the receipt *before* it breaks on a non-zero exit,
+    and schema v15 gave the row ``output_tail``/``output_truncated``
+    (`240b10a`). Only the ``receipt.written`` *event* is gated on exit 0, which
+    is why an event stream shows receipts for the passing verifies of a failed
+    item and none for the failing one, and why it looked as though nothing kept
+    what a failing verify said. ``blocked._last_failing_output`` has read the
+    same rows since v15.
+
+    ``None`` for an attempt that is neither a recorded failure nor a transport
+    abandon (a pause, a claim expiry). Nothing failed there and the worktree
+    was reset, so the retry is starting from the last commit with nothing to
+    be told; saying "attempt 2 of 2" would be wrong besides, since neither
+    outcome touches ``consecutive_failures``.
+    """
+    row = conn.execute(
+        "SELECT id, outcome, error FROM attempt WHERE item_id = ? AND ended_at IS NOT NULL"
+        " ORDER BY seq DESC LIMIT 1",
+        (item_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    attempt_id, outcome, error = row
+    if _is_transport_abandon(outcome, error):
+        return PriorAttempt(kind="interrupted")
+    if outcome != "failed":
+        return None
+    failures, max_retries = conn.execute(
+        "SELECT consecutive_failures, max_retries FROM item WHERE id = ?",
+        (item_id,),
+    ).fetchone()
+    # `consecutive_failures` is what the breaker counts and what
+    # `effective_max_retries` is compared against, so the attempt number is
+    # derived from the same pair `record_failure` will judge this attempt on.
+    receipt = conn.execute(
+        "SELECT verify_cmd_id, command, exit_code, output_tail, output_truncated"
+        " FROM receipt WHERE attempt_id = ? AND exit_code <> 0"
+        " ORDER BY ran_at DESC, rowid DESC LIMIT 1",
+        (attempt_id,),
+    ).fetchone()
+    if receipt is None:
+        # A failure with no failing receipt: an empty extraction, a doc-audit
+        # miss, a refused tick. The recorded error is then the whole of what
+        # is known, and there is no verify to name or to offer to amend.
+        return PriorAttempt(
+            kind="failed",
+            attempt_no=failures + 1,
+            limit=queue.effective_max_retries(max_retries),
+            error=error or "",
+        )
+    verify_cmd_id, command, exit_code, output_tail, output_truncated = receipt
+    recorded = output_tail or ""
+    shown, _ = receipts.output_tail(recorded, RETRY_OUTPUT_CHARS)
+    return PriorAttempt(
+        kind="failed",
+        attempt_no=failures + 1,
+        limit=queue.effective_max_retries(max_retries),
+        error=error or "",
+        verify_id=verify_cmd_id,
+        command=command,
+        exit_code=exit_code,
+        output=shown,
+        output_chars=len(recorded),
+        output_truncated=bool(output_truncated),
+        suspect=queue.verify_looks_suspect(conn, item_id),
+    )
+
+
+@dataclass
+class ItemAttempt:
+    """The open attempt's running accounts, and the recorders that end it.
+
+    One instance per ``run_item`` call, built after ``queue.start_attempt``.
+    ``spent``, ``transport`` and ``results`` accumulate across the three steps
+    (``step_done``); every ending below reads them, which is precisely why
+    these were closures and why they are one object now rather than eight
+    functions taking eleven arguments each.
+
+    The endings, and what distinguishes them: ``pause_item`` and
+    ``release_exhausted`` are releases — nothing failed and no attempt was
+    consumed. ``record_failure`` and ``record_empty`` ride the §3 breaker.
+    ``abort_over_cap`` and ``park_auth`` park sticky without touching the
+    failure counter, because a retry into the same bound or the same rejected
+    credential is the one response guaranteed not to work.
+    """
+
+    conn: sqlite3.Connection
+    path: str | Path
+    run_id: str
+    item_id: str
+    attempt: str
+    root: Path
+    # The run's configured model, for the ``transport.retry`` events below.
+    # What actually served is `_served_model`'s question, not this one.
+    model: str
+    claim_id: str
+    ceiling: bounds.ItemCeiling
+    # The item's wall-clock zero, on the same clock ``beat_now`` reads.
+    started_at: int
+    beat_now: Callable[[], int]
+    control: Callable[[], str | None] | None = None
+    spent: float = 0.0
+    transport: int = 0
+    results: list[StepResult] = field(default_factory=list)
+
+    @property
+    def usages(self) -> list[Usage]:
+        """Every usage this attempt has accumulated, across all steps so far."""
+        return [u for r in self.results for u in r.usages]
+
+    def step_done(self, result: StepResult, *, beat: bool = True) -> None:
+        """Fold one step into the item's running spend and transport record.
+
+        ``beat`` refreshes the claim's heartbeat (1b-11): a surviving step is
+        this worker's proof of life, so ``reclaim_stale`` on a restarted
+        driver never steals a claim that is still being worked. COMMIT sets
+        it False — that step runs in ``verifying``, which the reclaim scan
+        never touches and ``queue.heartbeat`` rejects.
+        """
+        if beat:
+            queue.heartbeat(
+                self.conn, self.item_id, claim_id=self.claim_id, now=self.beat_now()
+            )
+        self.results.append(result)
+        # None is unmetered: it cannot count toward a dollar cap (consistent
+        # with bounds.py's IS NOT NULL sums), so the cap sees the metered
+        # floor of real spend, never an invented figure.
+        self.spent += sum(u.cost_usd for u in result.usages if u.cost_usd is not None)
+        self.transport += result.transport_retries
+        # 1b-15: a metering backend that missed its price table announces the
+        # gap in the event stream — once per distinct model per step — so an
+        # unmetered attempt on a metered backend is visible, never a silent
+        # zero. The purely unmetered path (CLI/delegate) emits nothing.
+        unpriced: dict[str, tuple[int, int]] = {}
+        for u in result.usages:
+            if u.unpriced_model:
+                prompt, completion = unpriced.get(u.model, (0, 0))
+                unpriced[u.model] = (
+                    prompt + u.prompt_tokens,
+                    completion + u.completion_tokens,
+                )
+        for unpriced_model, (prompt, completion) in unpriced.items():
+            append_event(
+                self.conn,
+                self.path,
+                self.run_id,
+                "pricing.unknown_model",
+                item_id=self.item_id,
+                data={
+                    "model": unpriced_model,
+                    "prompt_tokens": prompt,
+                    "completion_tokens": completion,
+                },
+            )
+        for _ in range(result.transport_retries):
+            append_event(
+                self.conn,
+                self.path,
+                self.run_id,
+                "transport.retry",
+                item_id=self.item_id,
+                data={
+                    "condition": "rate limit / transient 5xx",
+                    "action": "backed off and retried",
+                    "model_before": self.model,
+                    "model_after": self.model,
+                },
+            )
+        # Rungs 2–4 (1b-14): one event per ladder action, the record's own
+        # fields — a fallback that changed the model is visible in the stream,
+        # never inferred from confusing output (§4).
+        for record in result.ladder:
+            append_event(
+                self.conn,
+                self.path,
+                self.run_id,
+                "transport.retry",
+                item_id=self.item_id,
+                data={
+                    "condition": record.condition,
+                    "action": record.action,
+                    "model_before": record.model_before,
+                    "model_after": record.model_after,
+                },
+            )
+
+    def over_ceiling(self) -> str | None:
+        """The §5 ceiling check, in the unit this run's backend charges in.
+
+        Called after every step: the cap "aborts cheaply", never winding down
+        through the remaining, more expensive steps. Elapsed is measured at
+        step boundaries only, which is the finest granularity the executor
+        seam allows (§16 gives a delegate step its own interior) — and why §5
+        makes stall detection, not this, the primary signal on a subscription
+        run.
+        """
+        return self.ceiling.trip_reason(
+            spent_usd=self.spent, elapsed_s=self.beat_now() - self.started_at
+        )
+
+    def park_recorded(self, state: str, *, at: float) -> str:
+        """Re-render BLOCKED.md whenever a recorder parked this item (D6).
+
+        SPEC.md §7's artifact table makes the harness write BLOCKED.md "on
+        exit 2 or attempt exhaustion", and the §3 bounds table ends every
+        retry ladder with "2 attempts, then BLOCKED.md". Only the queue's own
+        exhaustion ever wrote it, so an item could park on either of the two
+        named paths and the file would say nothing until the run ended —
+        which on an open run is never. The recorders are the only things that
+        know a park happened (``record_failure`` returns ``'blocked'`` only at
+        the limit, ``'ready'`` on the way there), so the write hangs off their
+        return value rather than off a second reading of the item row.
+
+        Whole-file from the item table, through the one writer the
+        queue-exhaustion path already uses: the document is a rendering of
+        current state and never an accreted history, so two parks in one run
+        leave one file rather than two halves that disagree.
+
+        ``RefusingHumanOverwrite`` is swallowed for the reason
+        ``lifecycle._record_exhausted`` swallows it: the park is already
+        durable in the item row and the ``blocked.raised`` event, and writing
+        a file must never be what stops an item being parked. It is a live
+        path, not a defensive one — ``audit._append_blocked`` appends doc-audit
+        findings to this same file unstamped, so any audited run reaches here
+        with a file this writer is obliged to refuse.
+        """
+        if state != "blocked":
+            return state
+        try:
+            blocked.write_blocked(
+                self.conn, self.run_id, root=self.root, generated_at=blocked.stamp_time(at)
+            )
+        except RefusingHumanOverwrite:
+            pass
+        return state
+
+    def record_failure(self, error: str) -> str:
+        """An ordinary recorded failure, on the §3 breaker: retry from the last
+        commit, then ``blocked`` with this error on the attempt row.
+
+        The four callers — a non-zero verify, a refused tick, and both halves
+        of the doc audit — differ only in what they put in ``error``, and all
+        four park through ``park_recorded`` at the same instant they record,
+        so the stamp on BLOCKED.md is the one the attempt row carries.
+        """
+        at = self.beat_now()
+        return self.park_recorded(
+            queue.record_failure(
+                self.conn,
+                self.path,
+                self.item_id,
+                self.attempt,
+                now=at,
+                error=error,
+                transport_retries=self.transport,
+            ),
+            at=at,
+        )
+
+    def abort_over_cap(self, reason: str, *, from_running: bool) -> str:
+        """SPEC.md §5: the item cap aborts *that item*, records it, the loop
+        continues — and the item parks ``blocked(sticky)``, not ``ready``.
+
+        This used to go through ``record_failure``, which made the abort an
+        ordinary retryable failure. In production item #3 of an open delegate
+        run therefore aborted on the cost cap, was retried byte-identically,
+        and aborted again at the same figure: two attempts and roughly $11 of
+        notional spend for nothing. A ceiling trip is not transient. The next
+        attempt would run the same item, the same way, into the same bound, so
+        retrying is the one response guaranteed not to work — the same
+        reasoning #28712 and ``record_halt`` already apply to a lying verify.
+        Sticky and immediate: the failure counter is untouched (no attempt is
+        consumed on the way to a park that was never going to clear itself),
+        and clearing it takes an operator raising the cap or unblocking, both
+        of which are decisions the harness does not have the standing to make.
+        """
+        if from_running:
+            queue.start_verifying(self.conn, self.path, self.item_id, reason=reason)
+        return queue.record_halt(
+            self.conn,
+            self.path,
+            self.item_id,
+            self.attempt,
+            now=self.beat_now(),
+            reason=reason,
+            transport_retries=self.transport,
+        )
+
+    def pause_requested(self) -> bool:
+        return self.control is not None and self.control() == "pause"
+
+    def pause_item(self) -> str:
+        """SPEC.md §7 pause: abandon the attempt with its usage, release the claim."""
+        usages = self.usages
+        queue.release(
+            self.conn,
+            self.path,
+            self.item_id,
+            now=self.beat_now(),
+            reason="pause requested",
+            cost_usd=_attempt_cost(usages),
+            input_tokens=sum(u.prompt_tokens for u in usages),
+            output_tokens=sum(u.completion_tokens for u in usages),
+            transport_retries=self.transport,
+            model_served=_served_model(usages),
+        )
+        return "paused"
+
+    def release_exhausted(self, exc: TransientBackendError) -> str:
+        """§4 past the ladder's cheapest rung: the step's bounded backoff is
+        spent and the backend is still down. Nothing failed — abandon the
+        attempt with the completed steps' usage, release the claim, and leave
+        the worktree exactly as the model left it: the transport reason prefix
+        tells the retry to skip the reset and resume from the written state."""
+        usages = self.usages
+        queue.release(
+            self.conn,
+            self.path,
+            self.item_id,
+            now=self.beat_now(),
+            reason=f"{TRANSPORT_EXHAUSTED}: {exc}",
+            cost_usd=_attempt_cost(usages),
+            input_tokens=sum(u.prompt_tokens for u in usages),
+            output_tokens=sum(u.completion_tokens for u in usages),
+            transport_retries=self.transport,
+            model_served=_served_model(usages),
+        )
+        return "transport_exhausted"
+
+    def record_empty(self, exc: EmptyExtraction, *, from_running: bool) -> str:
+        """SPEC.md §3 (1b-9): the step's second modality miss in a row. The
+        requery already happened inside the step; recording rides the §3
+        breaker — retry from the last commit, then ``blocked`` — with the raw
+        response logged in the attempt's error field."""
+        if from_running:
+            queue.start_verifying(
+                self.conn, self.path, self.item_id, reason="empty extraction"
+            )
+        return self.record_failure(f"empty extraction: {exc.raw}")
+
+    def park_auth(self, exc: AuthFailure, *, from_running: bool) -> str:
+        """§4 rung 3, rotations exhausted: the credential is rejected and no
+        replacement exists. "If none left, ``blocked`` with the reason" — a
+        sticky park waiting on a credential, not a failure the counter sees:
+        a retry re-presents the same rejected key."""
+        if from_running:
+            queue.start_verifying(self.conn, self.path, self.item_id, reason="auth failure")
+        return queue.record_auth_blocked(
+            self.conn,
+            self.path,
+            self.item_id,
+            self.attempt,
+            now=self.beat_now(),
+            reason=str(exc),
+            transport_retries=self.transport,
+        )
+
+    def tick(self) -> None:
+        """The verify passed and the gate said ``ok``: record the success with
+        everything this attempt spent getting there."""
+        usages = self.usages
+        _tick(
+            self.conn,
+            self.path,
+            self.item_id,
+            self.attempt,
+            now=self.beat_now(),
+            cost_usd=_attempt_cost(usages),
+            input_tokens=sum(u.prompt_tokens for u in usages),
+            output_tokens=sum(u.completion_tokens for u in usages),
+            transport_retries=self.transport,
+            model_served=_served_model(usages),
+        )
