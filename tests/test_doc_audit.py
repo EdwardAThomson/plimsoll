@@ -2,10 +2,13 @@
 
 The item text's three clauses, each covered here:
 
-- **Per item: COMMIT blocks unless the item id appears in DEVLOG.md — a
-  grep.** The loop appends the dated entry itself and the gate checks it;
-  with the append disabled the item records an ordinary failure and no
-  commit is made.
+- **Per item: COMMIT blocks unless the item's entry is there.** The loop
+  records the dated entry itself and the gate checks it; with the recorder
+  disabled the item records an ordinary failure and no commit is made. Since
+  schema v18 the entry is a `devlog` row and DEVLOG.md is its rendering, so
+  the gate is a one-row query rather than a grep of a file a worktree reset
+  can revert; `tests/test_devlog_index.py` is where that change is held to
+  account, and what is checked here is the DOC AUDIT contract on top of it.
 - **Every 5 items and at run end: one cheap call** over the artifacts and
   the commits since the last audit — the window is event-derived, so it
   never re-reads audited history.
@@ -109,40 +112,46 @@ def _audit_events(path) -> list[dict]:
     return [e["data"] for e in read_events(path) if e["type"] == "audit.ran"]
 
 
-# --- unit: append + grep -----------------------------------------------------
+# --- unit: record + gate -----------------------------------------------------
 
 
-class TestDevlogAppendAndGrep:
-    def test_append_writes_a_dated_entry(self, tmp_path):
+class TestDevlogRecordAndGate:
+    def test_record_writes_a_dated_entry(self, tmp_path, db):
         """The entry is the §2 stamp followed by the dated body (D7). This
         test previously asserted the whole file *was* the body: it encoded
         the unstamped write the divergence names."""
-        audit.append_devlog(
-            tmp_path, "i_aaaaaaaaaaaa", "do the thing", "it is done",
+        conn, _ = db
+        _mk_items(conn, ["i_aaaaaaaaaaaa"])
+        audit.record_devlog(
+            conn, tmp_path, "i_aaaaaaaaaaaa", "do the thing", "it is done",
             run_id=RUN_ID, now=NOW,
         )
         text = (tmp_path / "DEVLOG.md").read_text(encoding="utf-8")
         assert text.endswith(f"## {DATE} — i_aaaaaaaaaaaa — do the thing\n\nit is done\n\n")
         assert text.startswith("---\nharness:\n")
 
-    def test_append_accumulates_and_blank_summary_is_named(self, tmp_path):
-        audit.append_devlog(
-            tmp_path, "i_aaaaaaaaaaaa", "one", "first", run_id=RUN_ID, now=NOW
+    def test_entries_accumulate_and_blank_summary_is_named(self, tmp_path, db):
+        conn, _ = db
+        _mk_items(conn, ["i_aaaaaaaaaaaa", "i_bbbbbbbbbbbb"])
+        audit.record_devlog(
+            conn, tmp_path, "i_aaaaaaaaaaaa", "one", "first", run_id=RUN_ID, now=NOW
         )
-        audit.append_devlog(
-            tmp_path, "i_bbbbbbbbbbbb", "two", "  ", run_id=RUN_ID, now=NOW
+        audit.record_devlog(
+            conn, tmp_path, "i_bbbbbbbbbbbb", "two", "  ", run_id=RUN_ID, now=NOW
         )
         text = (tmp_path / "DEVLOG.md").read_text(encoding="utf-8")
         assert text.index("i_aaaaaaaaaaaa") < text.index("i_bbbbbbbbbbbb")
         assert "(no summary)" in text
 
-    def test_mentions_is_a_grep_and_missing_file_is_false(self, tmp_path):
-        assert audit.devlog_mentions(tmp_path, "i_aaaaaaaaaaaa") is False
-        audit.append_devlog(
-            tmp_path, "i_aaaaaaaaaaaa", "one", "done", run_id=RUN_ID, now=NOW
+    def test_the_gate_is_a_row_and_an_unrecorded_item_is_false(self, tmp_path, db):
+        conn, _ = db
+        _mk_items(conn, ["i_aaaaaaaaaaaa", "i_bbbbbbbbbbbb"])
+        assert audit.devlog_mentions(conn, "i_aaaaaaaaaaaa") is False
+        audit.record_devlog(
+            conn, tmp_path, "i_aaaaaaaaaaaa", "one", "done", run_id=RUN_ID, now=NOW
         )
-        assert audit.devlog_mentions(tmp_path, "i_aaaaaaaaaaaa") is True
-        assert audit.devlog_mentions(tmp_path, "i_bbbbbbbbbbbb") is False
+        assert audit.devlog_mentions(conn, "i_aaaaaaaaaaaa") is True
+        assert audit.devlog_mentions(conn, "i_bbbbbbbbbbbb") is False
 
 
 # --- per item: the provenance stamp on the log the harness writes ------------
@@ -154,9 +163,11 @@ class TestDevlogStampProvenance:
     nothing else — no stamp means human means read-only — so the assertions
     here are the classifier's, not a string match of our own invention."""
 
-    def test_devlog_entry_carries_a_stamp_the_classifier_accepts(self, tmp_path):
-        audit.append_devlog(
-            tmp_path, "i_aaaaaaaaaaaa", "do the thing", "it is done",
+    def test_devlog_entry_carries_a_stamp_the_classifier_accepts(self, tmp_path, db):
+        conn, _ = db
+        _mk_items(conn, ["i_aaaaaaaaaaaa"])
+        audit.record_devlog(
+            conn, tmp_path, "i_aaaaaaaaaaaa", "do the thing", "it is done",
             run_id=RUN_ID, now=NOW,
         )
         path = tmp_path / "DEVLOG.md"
@@ -165,9 +176,9 @@ class TestDevlogStampProvenance:
         assert stamp["generated_by"] == GENERATED_BY
         assert stamp["run_id"] == RUN_ID
         assert stamp["generated_at"] == "2025-07-29T00:00:00Z"  # from now, not clocked
-        # Not regenerable: the log accumulates model prose about work already
-        # committed, and no table can rebuild it.
-        assert stamp["regenerable"] is False
+        # Regenerable since schema v18, and truthfully so: the `devlog` table is
+        # the record and this file is rebuilt from it on every entry.
+        assert stamp["regenerable"] is True
         # The classification itself, not just the parse: this is what SURVEY
         # calls to decide whether the file is ours to write.
         provenance, classified = _classify(path)
@@ -175,28 +186,37 @@ class TestDevlogStampProvenance:
         assert classified == stamp
         assert SurveyEntry(path="DEVLOG.md", provenance=provenance, stamp=stamp).read_only is False
 
-    def test_stamp_is_written_once_and_survives_later_appends(self, tmp_path):
-        for item_id in ("i_aaaaaaaaaaaa", "i_bbbbbbbbbbbb", "i_cccccccccccc"):
-            audit.append_devlog(
-                tmp_path, item_id, "one", "done", run_id=RUN_ID, now=NOW
+    def test_one_stamp_per_render_and_no_entry_is_dropped(self, tmp_path, db):
+        conn, _ = db
+        ids = ["i_aaaaaaaaaaaa", "i_bbbbbbbbbbbb", "i_cccccccccccc"]
+        _mk_items(conn, ids)
+        for item_id in ids:
+            audit.record_devlog(
+                conn, tmp_path, item_id, "one", "done", run_id=RUN_ID, now=NOW
             )
         text = (tmp_path / "DEVLOG.md").read_text(encoding="utf-8")
-        assert text.count("generated_by:") == 1  # stamped at creation, not per entry
+        assert text.count("generated_by:") == 1  # one stamp, on line 1, per render
         assert parse_stamp(text) is not None
-        assert all(i in text for i in ("i_aaaaaaaaaaaa", "i_bbbbbbbbbbbb", "i_cccccccccccc"))
+        assert all(i in text for i in ids)
 
-    def test_unstamped_devlog_is_classified_human_and_not_appended_to(self, tmp_path):
+    def test_unstamped_devlog_is_classified_human_and_not_written_over(
+        self, tmp_path, db
+    ):
         """Negative control: the stamp is doing the work, not the filename. A
         hand-written DEVLOG.md classifies human, and the writer refuses it the
-        way every other document writer does."""
+        way every other document writer does. What is refused is the
+        rendering; the entry itself is recorded, which
+        `tests/test_devlog_index.py` covers."""
+        conn, _ = db
+        _mk_items(conn, ["i_aaaaaaaaaaaa"])
         path = tmp_path / "DEVLOG.md"
         original = "# My log\n\nI wrote this by hand.\n"
         path.write_text(original, encoding="utf-8")
         assert parse_stamp(original) is None
         assert _classify(path) == ("human", None)
         with pytest.raises(RefusingHumanOverwrite):
-            audit.append_devlog(
-                tmp_path, "i_aaaaaaaaaaaa", "one", "done", run_id=RUN_ID, now=NOW
+            audit.record_devlog(
+                conn, tmp_path, "i_aaaaaaaaaaaa", "one", "done", run_id=RUN_ID, now=NOW
             )
         assert path.read_text(encoding="utf-8") == original
 
@@ -239,11 +259,11 @@ class TestCommitGate:
         assert "i_aaaaaaaaaaaa" in committed
 
     def test_gate_blocks_when_the_entry_is_missing(self, repo, db, monkeypatch):
-        """Append disabled ⇒ the grep misses ⇒ an ordinary recorded failure
+        """Recorder disabled ⇒ the gate misses ⇒ an ordinary recorded failure
         riding the §3 breaker, with no commit made and no tick granted."""
         conn, path = db
         _mk_items(conn, ["i_aaaaaaaaaaaa"])
-        monkeypatch.setattr(audit, "append_devlog", lambda *a, **k: None)
+        monkeypatch.setattr(audit, "record_devlog", lambda *a, **k: None)
         state = loop.run_item(
             conn, path, "i_aaaaaaaaaaaa",
             FauxBackend(script=_passing_item("one")), repo, now=NOW,
@@ -375,12 +395,13 @@ class TestAuditCadence:
 class TestModes:
     def test_mechanical_mode_with_no_backend(self, repo, db):
         """The delegate path (§16) has no backend to call: the audit degrades
-        to the per-window DEVLOG grep and says so in the event."""
+        to the per-window DEVLOG check and says so in the event."""
         conn, path = db
+        _mk_items(conn, ["i_logged000001", "i_missing00001"])
         append_event(conn, path, RUN_ID, "commit.made", item_id="i_logged000001", data={})
         append_event(conn, path, RUN_ID, "commit.made", item_id="i_missing00001", data={})
-        audit.append_devlog(
-            repo, "i_logged000001", "logged", "done", run_id=RUN_ID, now=NOW
+        audit.record_devlog(
+            conn, repo, "i_logged000001", "logged", "done", run_id=RUN_ID, now=NOW
         )
         count = audit.run_audit(
             conn, path, RUN_ID, repo, backend=None, model="faux-1", now=NOW

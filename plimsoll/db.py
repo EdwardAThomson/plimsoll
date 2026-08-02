@@ -28,7 +28,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 
 STATE_DIR = ".plimsoll"
 # Run roots created before the tool was named carry `.harness/`. They are read
@@ -618,6 +618,57 @@ ALTER TABLE item_dep ADD COLUMN reason TEXT;
 # The event this admits is emitted before any item row exists in any case.
 _DDL_V17 = _DDL_V8
 
+# Schema v18: DEVLOG.md becomes a rendering, like FINDINGS.md and ASSUMPTIONS.md.
+#
+# It was the last operator document that was a *store*: every item read the
+# file, appended its entry and rewrote it, so the file was the record and there
+# was nothing behind it. Four recorded problems came out of that one fact. It is
+# the dominant merge-conflict source for any future parallelism (36 of 39
+# colliding pairs in `scripts/commutability.py`'s measurement were one shared
+# ledger). A parallel item's entry is written at the run root, outside
+# `parts/<item_id>/`, so it is committed by a later item or reverted by a retry
+# (`LATER.md`, the part-directory escape section). Creation of the file raced
+# and lost entries until an `fcntl.flock` was added on 2026-08-02. And the
+# COMMIT gate `audit.devlog_mentions` grepped a file that a `git reset --hard`
+# or a `git clean -fd` can revert underneath it, failing an item for work it did
+# and recorded correctly.
+#
+# `SCHEMA.md:177-179` already states the answer for this shape: "Findings need
+# nothing at all: they already go through SQLite, and `FINDINGS.md` is
+# regenerated whole from the table on every insert." So the table is the record
+# and the file is a rendering of it, and the gate asks the table.
+#
+# `UNIQUE (run_id, item_id)`: one entry per item per run, which is what the file
+# has always held, since the loop writes one entry at the one COMMIT that
+# completes an item. It is also what makes the write idempotent under a retry.
+# An item that reaches COMMIT twice (its first pass refused a human-authored
+# file, say) updates its row rather than rendering the same block twice, and the
+# id derives from the item rather than from a row count, so two workers cannot
+# mint the same id for different entries or two ids for the same entry.
+#
+# A pure `CREATE TABLE`, with no event-table rebuild: this adds no event type.
+# `commit.made` already carries the fact that the item committed, and the row
+# itself is the durable record the file was standing in for. The freeze triggers
+# are unaffected and, as in v17, by construction rather than by luck: every one
+# of them fires on a checklist table (`item`, `item_dep`, `item_scope`,
+# `verify_cmd`, `attempt`), none on `devlog`, and a foreign key into the frozen
+# `item` table is a read of it, not a write to it. So an entry is recorded
+# against an item that is necessarily frozen by then, exactly as `finding` and
+# `assumption` rows already are.
+_DDL_V18 = """
+CREATE TABLE devlog (                    -- DEVLOG.md is a rendering
+  id          TEXT PRIMARY KEY,          -- d_<12 hex>
+  run_id      TEXT NOT NULL REFERENCES run(id),
+  item_id     TEXT NOT NULL REFERENCES item(id),
+  statement   TEXT NOT NULL,             -- the item's, verbatim: the entry's heading
+  summary     TEXT NOT NULL,             -- what COMMIT said happened
+  recorded_at INTEGER NOT NULL,          -- the run's frozen `now`; the entry's date
+  UNIQUE (run_id, item_id)
+);
+
+CREATE INDEX idx_devlog_item_id ON devlog(item_id);
+"""
+
 _MIGRATIONS: dict[int, str] = {
     1: _DDL_V1,
     2: _DDL_V2,
@@ -636,6 +687,7 @@ _MIGRATIONS: dict[int, str] = {
     15: _DDL_V15,
     16: _DDL_V16,
     17: _DDL_V17,
+    18: _DDL_V18,
 }
 
 TABLES = (

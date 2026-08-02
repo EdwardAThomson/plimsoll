@@ -178,6 +178,16 @@ set reads their directories and produces the merged artifact. Findings need
 nothing at all — they already go through SQLite, and `FINDINGS.md` is
 regenerated whole from the table on every insert.
 
+> **Amendment, 2026-08-02 (`DEVLOG.md`).** The paragraph above stands as
+> written, and its last sentence is now true of the devlog too. `DEVLOG.md` was
+> the counter-example: it did *not* go through SQLite, every item appended to
+> it, and it is therefore the shared document a parallel batch collides on.
+> Schema v18 gives it the treatment this sentence describes: a `devlog` table
+> (§1, amended above), regenerated whole into `DEVLOG.md` on every insert. So
+> a parallel item's entry is durable before the file is touched at all, and
+> losing the race to write the file costs a rendering the next item restores
+> rather than an entry. The join needs nothing new for it either.
+
 - `item_scope` is a **side table, never a column on `item`**, and carries the
   same freeze triggers as the checklist: once `item.frozen=1`, insert, update
   and delete all `RAISE(ABORT)`. Declared scope is immutable with the rest of
@@ -326,6 +336,53 @@ CREATE TABLE assumption (                -- ASSUMPTIONS.md is a rendering
   recorded_at   INTEGER NOT NULL
 );
 ```
+
+> **Amendment, 2026-08-02 (`devlog`).** Both blocks above stand as written and
+> are joined by a third table of the same character, `devlog` (schema v18).
+> `DEVLOG.md` becomes a rendering of it, exactly as `FINDINGS.md` and
+> `ASSUMPTIONS.md` are renderings of the two above.
+>
+> ```sql
+> CREATE TABLE devlog (                    -- DEVLOG.md is a rendering
+>   id          TEXT PRIMARY KEY,          -- d_<12 hex>
+>   run_id      TEXT NOT NULL REFERENCES run(id),
+>   item_id     TEXT NOT NULL REFERENCES item(id),
+>   statement   TEXT NOT NULL,             -- the item's, verbatim: the entry's heading
+>   summary     TEXT NOT NULL,             -- what COMMIT said happened
+>   recorded_at INTEGER NOT NULL,          -- the run's frozen `now`; the entry's date
+>   UNIQUE (run_id, item_id)
+> );
+> ```
+>
+> Until v18 this was the last operator document that was itself the record:
+> every item read the file, appended its entry and wrote it back. Four recorded
+> problems came out of that one fact. It is the dominant merge-conflict source
+> for any future parallelism (`scripts/commutability.py` measured 36 of 39
+> colliding pairs on one shared ledger, and `PARALLEL-BUILD.md` stage 4
+> proposes this change for that reason). A parallel item's entry is written at
+> the run root, outside `parts/<item_id>/`, so it is committed by a later item
+> or reverted by a retry (`LATER.md`, the part-directory escape section).
+> Creating the file raced and lost entries until an `fcntl.flock` was added the
+> same morning. And the COMMIT gate `audit.devlog_mentions` grepped a file that
+> a retry's `git reset --hard` or a `git clean -fd` can revert underneath it,
+> failing an item for work it did and recorded correctly. The gate now asks
+> this table, which settles the last of those outright.
+>
+> Three differences from `finding` and `assumption`, each forced by what an
+> entry is. `item_id` is `NOT NULL`: an entry is *an item's* entry, and the
+> COMMIT gate is a question about an item. `UNIQUE (run_id, item_id)` holds the
+> one-entry-per-item shape the file has always had, and makes a second COMMIT
+> on a retried item update its row rather than print the item twice; the id is
+> derived from `run_id` and `item_id` rather than from a row count for the same
+> reason, and because two workers counting rows at the same instant would mint
+> the same id. And **the rendering is not scoped to a run** (see §2 below).
+>
+> No new event type, and so no event-table rebuild: `commit.made` already
+> carries that the item committed, and the row is the durable record the file
+> was standing in for. The v3 freeze triggers are unaffected: they fire on the
+> checklist tables and none fires on `devlog`, and a foreign key into the frozen
+> `item` table is a read of it, not a write to it, so an entry is recorded
+> against a frozen item exactly as `finding` and `assumption` rows already are.
 
 `finding.evidence` and `obtained_by` are `NOT NULL` on purpose. An inquiry item
 verifies that the work happened, so a claim with no recorded route to its

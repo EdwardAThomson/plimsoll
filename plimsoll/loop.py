@@ -583,24 +583,28 @@ def run_item(
         # a recorded park, not a retraction.
         return att.abort_over_cap(tripped, from_running=False)
 
-    # DOC AUDIT, per-item half (SPEC.md §3, 1b-13): the loop writes the dated
-    # DEVLOG entry itself — after the staged footprint was captured, so the
-    # log never enters a scope diff — and COMMIT will not complete unless the
-    # item id appears in it. The grep is a structural obligation; a miss is
-    # an ordinary recorded failure riding the §3 breaker, still in
-    # 'verifying' with the tick never granted.
+    # DOC AUDIT, per-item half (SPEC.md §3, 1b-13): the loop records the dated
+    # DEVLOG entry itself and re-renders DEVLOG.md from the table, after the
+    # staged footprint was captured so the log never enters a scope diff,
+    # and COMMIT will not complete unless the entry is there. The gate is a
+    # structural obligation; a miss is an ordinary recorded failure riding the
+    # §3 breaker, still in 'verifying' with the tick never granted. It asks
+    # the `devlog` table rather than the file (schema v18), so a worktree
+    # reset or a concurrent writer can no longer revert the evidence of an
+    # obligation the item actually met.
     # A DEVLOG.md the §2 parser does not accept is human-authored and
     # read-only (D7), which is a fact about the project, not a crash: the
     # refusal joins the same recorded-failure ladder as a missing entry,
     # naming the refusal so the operator is not sent looking for an id that
-    # was never allowed to be written.
+    # was never allowed to be written. The entry is in the table either way:
+    # what is refused is the rendering, not the record.
     try:
-        audit.append_devlog(
-            root, item_id, statement, commit_step.text, run_id=run_id, now=now
+        audit.record_devlog(
+            conn, root, item_id, statement, commit_step.text, run_id=run_id, now=now
         )
     except RefusingHumanOverwrite as exc:
         return att.record_failure(f"doc audit: {exc}")
-    if not audit.devlog_mentions(root, item_id):
+    if not audit.devlog_mentions(conn, item_id):
         return att.record_failure(f"doc audit: item id missing from {audit.DEVLOG}")
 
     att.tick()
