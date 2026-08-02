@@ -540,6 +540,16 @@ the next item's commit sweeps it, and a retry's worktree reset reverts the file.
 with no backend to call, the audit degrades to the per-window `DEVLOG.md` grep
 and says so, rather than presenting a thin check as a full one.
 
+> **Amendment, 2026-08-02.** `verify.amended` carries three further keys, and
+> the row above is left as it stood so the growth is legible. `--negative-control`
+> is now required by `amend-verify`, and it is executed before the amendment is
+> written: `negative_control_exit` and `replacement_exit` record what the two
+> commands returned, without which nothing anywhere distinguishes an evidenced
+> amendment from the paragraph it replaced. `after_run_ended` is true when the
+> amendment corrects a run rather than being made by one, which is now legal
+> and which a reader should not have to reconstruct from timestamps. The
+> precedent is `finding.recorded` gaining `supersedes` the same way.
+
 Three rules, each from a bug in the source notes:
 
 1. **Every alerting condition has an event.** The watcher reads this file and
