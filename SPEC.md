@@ -998,6 +998,27 @@ ruling on its own scope is ruling on what its own definition of done leaves
 out, which is the drift §1's frozen checklist exists to stop. Nothing in the
 code changed for D5: the operator asked for a spec amendment.
 
+**Amendment 2026-08-02 (D6, widened).** Source: `DIVERGENCES.md`, row D6. The
+`BLOCKED.md` row above stands as written except in its last column: the harness
+writes it on **every sticky park**, not only on exit 2 or attempt exhaustion.
+Only that row changes; `ASSUMPTIONS.md`, `LATER.md`, `DEVLOG.md` and
+`FINDINGS.md` keep the writers the D5 note left them. Three paths join the two
+named: a §5 item-ceiling trip, a §4 rung-3 credential exhaustion, and a gate
+anomaly (an assertion-count drop, or a negative control that passed). All three
+end `blocked(sticky)`, which is one of this section's own watcher alert
+conditions, and none of them clears without an operator. This is an amendment
+rather than a wider reading of the original two because D6 changed what the
+file is: it made `BLOCKED.md` a whole-file rendering of current state, written
+mid-run. Once it is that, a park that does not re-render leaves the file not
+merely incomplete but wrong, presenting a complete-looking "Parked" ledger with
+the item that just parked missing from it. That is this section's opening
+failure, "the check reported nothing and that looked like all-clear". Nothing
+else catches it: `blocked.foreign_report` refuses a file belonging to another
+run, and a stale file of this run's own carries this run's id in its stamp and
+passes. Pinned by `tests/test_exhausted.py::TestTheOtherThreeParks`, whose
+control asserts that a release (a pause, a transport-exhausted abandon) still
+writes nothing.
+
 `FINDINGS.md` is empty on a pure build run and is the deliverable on a research
 one. Each entry carries the claim, the evidence, and how the evidence was
 obtained — the last of which is what its receipt verified. A claim without a
