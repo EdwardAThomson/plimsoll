@@ -511,6 +511,7 @@ from "I stopped receiving" is the failure P6 names.
 | `run.ended` | end_reason, items_done, items_total | one of two legal reasons |
 | `interpret.completed` | mode, disposition, acceptance_count | SPEC.md written |
 | `plan.frozen` | item_count, commit_sha | checklist loaded and frozen |
+| `plan.refused` | attempts, problems, refusals | freeze refused every attempt; no checklist froze and the run did not start |
 | `item.state_changed` | from, to, reason | every transition, no exceptions |
 | `item.claimed` / `item.reclaimed` | claim_id, prior_heartbeat_at | claim taken / stale claim recovered |
 | `attempt.started` / `attempt.ended` | seq, outcome, wall_ms, cost_usd | per attempt |
@@ -549,6 +550,43 @@ and says so, rather than presenting a thin check as a full one.
 > amendment corrects a run rather than being made by one, which is now legal
 > and which a reader should not have to reconstruct from timestamps. The
 > precedent is `finding.recorded` gaining `supersedes` the same way.
+
+> **Amendment, 2026-08-02.** `plan.refused` is new (schema v17) and is the row
+> added above; nothing else in the table changes. Freeze refuses a checklist on
+> three judgements and `plan_until_accepted` re-asks PLAN up to
+> `MAX_PLAN_ATTEMPTS` times, so an accepted checklist records its attempt
+> history on `plan.frozen`. A checklist refused on *every* attempt froze
+> nothing, so there was no `plan.frozen` to record it on, and the run died with
+> a message on stderr and **no stream at all**: `run.started` belongs to the
+> loop the run never reaches, `interpret.completed` is registered here and
+> written by no code, so `.plimsoll/events.jsonl` did not exist and why the run
+> stopped survived only in whatever terminal it was typed into. `attempts` is how many
+> PLAN calls were made, `problems` is the final refusal (the one an operator
+> acts on), `refusals` is every attempt's problems in order, because three
+> refusals that repeat one problem and three that name nine are different
+> diagnoses. The event is written by `plan.plan_until_accepted` immediately
+> before the refusal is re-raised, so it cannot be a caller's to remember.
+>
+> Rule 1 below is why it exists and the awkward part is worth stating: PLAN
+> runs in the foreground process, before `--detach` forks and before any
+> watcher is started, so **nothing is listening at the moment this is
+> written**. The event is still the right call. Rule 1 is about the record
+> being *readable*, not about a listener being attached: `.plimsoll/events.jsonl`
+> outlives the terminal, and the operator who returns to a directory containing
+> a `.plimsoll/` and no `checklist.yaml` has, until now, no way to learn what
+> happened without re-running the prompt. The stream is also the durable record
+> the note on `audit.ran` above already insists on for the same reason.
+>
+> The watcher is deliberately **not** taught this type, and that is not an
+> omission to fix later. `watcher.scan` alerts on conditions arising in a run
+> it is supervising; a watcher is only ever started after the preamble
+> succeeds (`cli._watch`, on the `--detach` hand-off), so a run that emits
+> `plan.refused` is precisely a run that never gets one. A `PLAN_REFUSED`
+> alert kind would be an arm of `scan` that no stream reaching `scan` can
+> contain: unreachable machinery, which is this project's characteristic
+> defect, and adding it would make the watcher's alert set a worse description
+> of what it actually detects. If a future run ever plans from inside a
+> supervised process, that is the change that earns the alert.
 
 Three rules, each from a bug in the source notes:
 

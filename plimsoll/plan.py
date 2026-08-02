@@ -43,6 +43,10 @@ Decisions scoped to this item:
   if something re-plans, and until this existed nothing did: the refusal
   reached ``cmd_run`` as a traceback and the run died with INTERPRET already
   paid for. Every attempt is pre-freeze, so the one-way freeze is untouched.
+  A run refused on every attempt emits ``plan.refused`` (schema v17) and then
+  raises: no checklist froze, so there is no ``plan.frozen`` to carry the
+  history, and a preamble death that reached the stream not at all was a run
+  whose only account of itself was a line on somebody's terminal.
 - **YAML is hand-rendered** with JSON-quoted scalars (JSON strings are valid
   YAML) — no PyYAML dependency, consistent with the survey stamp parser.
   The stamp is ``interpret.render_stamp(regenerable=False)``, which
@@ -1333,14 +1337,14 @@ def plan(
     # so: the preamble commit is made after PLAN returns
     # (cli._commit_preamble), and there is no sha to name yet.
     #
-    # `attempts`/`refusals` ride on this event rather than on a `plan.refused`
-    # of their own because the event `type` CHECK is generated from
-    # db.EVENT_TYPES and adding to it is a schema change. Emitted only on a
-    # real freeze, so the event never claims a checklist froze that did not;
-    # the terminal refusal is reported to the operator instead, who is at the
-    # terminal by construction (PLAN runs in the foreground process, before
-    # `--detach` forks and before any watcher exists, so there is nobody else
-    # to alert).
+    # `attempts`/`refusals` ride on this event, and stay here: they describe
+    # the freeze that happened, which is this event's subject. They once had
+    # to ride here, because the event `type` CHECK is generated from
+    # db.EVENT_TYPES and adding to it is a schema change; schema v17 made that
+    # change, so a run whose every attempt was refused now emits
+    # `plan.refused` from `plan_until_accepted` instead of writing nothing.
+    # This event is still emitted only on a real freeze, so it never claims a
+    # checklist froze that did not.
     append_event(
         conn,
         events_path(root),
@@ -1393,6 +1397,23 @@ def plan_until_accepted(
     for the caller to report. Nor is any of this the frozen-plan re-planning
     DESIGN-DEBT.md rules out: every attempt happens before the first row is
     written, so no freeze is ever reopened.
+
+    **A terminal refusal is written to the event stream before it is raised**
+    (``plan.refused``, schema v17). Every attempt refused means no checklist
+    froze, so there is no ``plan.frozen`` to hang the history on, and until v17
+    a run that died here left no stream at all: nothing before PLAN writes an
+    event (``run.started`` belongs to ``lifecycle``, which is never reached,
+    and ``interpret.completed`` is registered in SCHEMA.md §3 but emitted by
+    no code), so ``.plimsoll/events.jsonl`` did not exist and the only account
+    of why the run stopped was a message on a terminal that may since have
+    been closed. SCHEMA.md §3 rule 1 is that every alerting
+    condition has an event, and "the run did not start" is one, whether or not
+    anything was listening at the moment it was written.
+
+    Emitted here rather than in ``cli.cmd_run`` so it cannot be the caller's
+    to remember. Every route into PLAN's retry passes through this frame; a
+    refusal reported by only one of them is this project's signature failure
+    (LATER.md, "unreachable machinery") pointed the other way.
     """
     if attempts < 1:
         raise ValueError(f"attempts must be at least 1; got {attempts}")
@@ -1414,6 +1435,24 @@ def plan_until_accepted(
             )
         except ChecklistRefused as exc:
             if attempt == attempts:
+                history.append(exc.problems)
+                # `problems` is the last refusal, which is the one an operator
+                # acts on; `refusals` is every attempt in order, because three
+                # refusals that say the same thing and three that say different
+                # things are different diagnoses of the same run. Both are
+                # lists of the judgement text itself, not counts: a count says
+                # a run died in PLAN and the text says what to fix.
+                append_event(
+                    conn,
+                    events_path(root),
+                    run_id,
+                    "plan.refused",
+                    data={
+                        "attempts": attempt,
+                        "problems": list(exc.problems),
+                        "refusals": [list(refused) for refused in history],
+                    },
+                )
                 raise
             history.append(exc.problems)
     # `attempts >= 1` and the loop either returns or raises on its last pass.

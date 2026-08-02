@@ -28,7 +28,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 
 STATE_DIR = ".plimsoll"
 # Run roots created before the tool was named carry `.harness/`. They are read
@@ -232,6 +232,12 @@ EVENT_TYPES: tuple[str, ...] = (
     # v13. The one door in the freeze: a verify replaced because the run
     # proved its premise false, carrying the finding that proved it.
     "verify.amended",
+    # v17. PLAN refused at freeze on every attempt, so no checklist froze and
+    # the run never started. `plan.frozen` carries the attempt history of a
+    # freeze that happened; this carries the one that did not. Without it the
+    # terminal refusal existed only as a line on stderr, and a run that died
+    # in its preamble left an event stream with no trace of PLAN at all.
+    "plan.refused",
 )
 
 _EVENT_TYPE_SQL = ", ".join(f"'{t}'" for t in EVENT_TYPES)
@@ -596,6 +602,22 @@ _DDL_V16 = """
 ALTER TABLE item_dep ADD COLUMN reason TEXT;
 """
 
+# Schema v17: the registry admits ``plan.refused``, so the event table needs
+# v5's rebuild for the CHECK to accept it. Same shape as v8, v9 and v12, and
+# the same no-op on a fresh database, whose v2 copy already interpolates the
+# current registry.
+#
+# The freeze triggers are unaffected, and deliberately so rather than by luck:
+# every one of them (`trg_item_*`, `trg_item_dep_*`, `trg_item_scope_*`,
+# `trg_verify_cmd_*`, `trg_attempt_*`) fires on a checklist table, none fires
+# on `event`, and no trigger or foreign key anywhere references `event`. So
+# dropping and renaming it moves no rows through a trigger and leaves the
+# freeze exactly as immutable as it was. v13 had to rebuild a trigger because
+# it changed what `verify_cmd` would accept; this changes only what `type`
+# strings the event stream will admit, which is not a fact about the freeze.
+# The event this admits is emitted before any item row exists in any case.
+_DDL_V17 = _DDL_V8
+
 _MIGRATIONS: dict[int, str] = {
     1: _DDL_V1,
     2: _DDL_V2,
@@ -613,6 +635,7 @@ _MIGRATIONS: dict[int, str] = {
     14: _DDL_V14,
     15: _DDL_V15,
     16: _DDL_V16,
+    17: _DDL_V17,
 }
 
 TABLES = (

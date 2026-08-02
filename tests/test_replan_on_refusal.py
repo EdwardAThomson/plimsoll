@@ -285,11 +285,11 @@ class TestARefusalIsReplanned:
         """A reader of the run must be able to see PLAN was refused and re-asked.
 
         On `plan.frozen`, which SCHEMA.md §3 already registers and nothing
-        emitted until now. The event type CHECK is generated from
-        `db.EVENT_TYPES` and adding to it is a schema change, so the attempt
-        history rides on the freeze rather than on a type of its own, and it
-        is emitted only when a checklist really froze, so it never claims a
-        freeze that did not happen.
+        emitted until now. The attempt history stays here, on the event whose
+        subject is the freeze that happened, and it is emitted only when a
+        checklist really froze, so it never claims a freeze that did not.
+        A run refused on every attempt is `plan.refused`'s subject instead
+        (schema v17, `test_terminal_refusal.py`).
         """
         root = tmp_path / "project"
         cli_run(root, _script(REFUSED_ITEMS, ACCEPTED_ITEMS))
@@ -307,15 +307,22 @@ class TestARefusalIsReplanned:
         assert "no negative_control" in refused
         assert "depends on" in refused
 
-    def test_the_event_type_is_one_the_schema_already_admits(self):
-        """The constraint this had to work within, asserted rather than assumed.
+    def test_the_event_type_is_one_the_schema_admits(self):
+        """The constraint this works within, asserted rather than assumed.
 
-        `event.type` has a CHECK generated from this tuple, so an invented type
-        would be a schema change. The negative control is the CHECK itself,
-        exercised in `test_events.py`.
+        `event.type` has a CHECK generated from this tuple, so a type not in it
+        is a write that dies on the database. The negative control is the CHECK
+        itself, exercised in `test_events.py`.
+
+        This once also asserted `"plan.refused" not in EVENT_TYPES`, recording
+        why the attempt history rode on `plan.frozen` rather than on a refusal
+        event of its own. Schema v17 added that type, so the clause is gone
+        rather than inverted: what it was pinning was a constraint, not a
+        decision, and the decision it justified — the history belongs on the
+        event describing the freeze — did not change with it.
         """
         assert "plan.frozen" in EVENT_TYPES
-        assert "plan.refused" not in EVENT_TYPES
+        assert "plan.refused" in EVENT_TYPES
 
 
 class TestTheBound:
