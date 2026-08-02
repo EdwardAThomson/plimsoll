@@ -623,6 +623,18 @@ from "I stopped receiving" is the failure P6 names.
 | `watcher.heartbeat` | pid | watcher liveness; its absence is an alert |
 | `verify.suspect` | reason, error | every attempt failed identically — the *verify* may be the culprit, not the work |
 
+> **Amendment, 2026-08-02 (open-run growth).** `plan.frozen` also carries
+> `growth` on an open run: `{round, added, statements, ledger_size}`, written by
+> `plan.grow_frontier`. The frontier moving really is a freeze, since the added
+> rows are frozen in the same transaction, and it rides on this type rather than
+> one of its own because the `type` CHECK is generated from `db.EVENT_TYPES` and
+> adding to it is a migration. A reader tells the two apart by the presence of
+> the `growth` key: PLAN's own freeze has none. The round number is read back
+> from these events, so this is also the counter that bounds growth, which is
+> why a resume does not get a fresh budget. `run.ended` gains `growth` on an
+> open run, `{rounds, declined}`, saying which bound stopped the frontier and
+> why. `end_reason` is unchanged and still admits exactly two values.
+
 `audit.ran` carries `findings` — the entries themselves, `{question, finding}` —
 not just a count, because the audit's `BLOCKED.md` append is uncommitted until
 the next item's commit sweeps it, and a retry's worktree reset reverts the file.

@@ -36,7 +36,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from plimsoll import amend, bounds, detached, lifecycle, loop, queue, safety, watcher
+from plimsoll import amend, bounds, detached, lifecycle, loop, presets, queue, safety, watcher
 from plimsoll import environment as env_probe
 from plimsoll.db import open_db
 from plimsoll.events import events_path
@@ -50,7 +50,6 @@ from plimsoll.plan import (
     PlanError,
     plan_until_accepted,
 )
-from plimsoll.presets import Preset
 from plimsoll.survey import survey
 
 DEFAULT_DELEGATE_MODEL = "opus"
@@ -342,7 +341,14 @@ def cmd_run(args: argparse.Namespace) -> int:
             generated_at=generated_at,
             recorded_at=now,
             model=model,
-            preset=Preset.from_name(args.preset) if hasattr(Preset, "from_name") else None,
+            # `presets.resolve`, not a hasattr probe for a constructor that has
+            # never existed: `Preset.from_name` is absent, so this read `None`
+            # on every real run and INTERPRET's `auto_decide` gate was never
+            # applied. A `--preset dry` run recorded assumptions the operator
+            # had explicitly withheld the authority to record. Resolving here
+            # also means an unknown name raises `UnknownPreset` at the one
+            # place SPEC.md §1 says it must be loud.
+            preset=presets.resolve(args.preset),
             environment=env_block,
         )
         with conn:

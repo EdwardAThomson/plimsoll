@@ -174,6 +174,22 @@ Four is now eleven, which argues for the review-time question rather than
 against it: every one of these was found by asking what invokes this, and not
 one of them was found by a failing test.
 
+**2026-08-02: the twelfth, and the largest so far.** `plan.grow_frontier`
+(core-plan #20) had a validated implementation, an autonomy gate, a dead-end
+ledger consulted before it would accept a statement, and
+`tests/test_grow_frontier.py` over all of it. Its callers were
+`plimsoll/e2e_open.py` and the tests. Not `lifecycle.run_loop`, which reached
+"nothing ready, everything done" on an open run and ended it `goal_verified` on
+the checklist PLAN froze; not any CLI subcommand; not any step tool. So no real
+open run has ever extended its frontier, which is the defining feature of the
+mode, and `plan.ruled_out_ledger` was a second mechanism dead behind the first,
+since nothing that grows means nothing to gate. Found by the wayfinder
+comparison in `DESIGN-DEBT.md` asking *what invokes this*, exactly as this
+section recommends, and not by any failing test. Fixed on `981c01f`: `run_loop`
+asks at the boundary it already distinguishes, and every test in
+`tests/test_open_run_growth.py` starts at the run driver rather than at the
+function.
+
 ## `lifecycle.CLAIM_TTL_S` rests on the same wrong premise the heartbeat TTL did
 
 Noticed 2026-07-30 while fixing `progress.HEARTBEAT_TTL_S`. That constant was

@@ -1938,6 +1938,23 @@ failure class. It is the one this project has already named, `LATER.md:106`:
    Which of the three is right is a question about what open mode is for, and
    this section does not answer it.
 
+   > **Amendment, 2026-08-02, `981c01f`.** Answered, and none of the three was
+   > right. A step tool puts frontier growth inside an item's session, where the
+   > model holds one item's context and not the run's findings. A subcommand
+   > needs an operator, and an unattended open run is exactly the case the
+   > mechanism exists for. Deletion was the honest alternative only while the
+   > function had no reachable caller. The fourth option, which this list did
+   > not contain, is the run driver itself: `lifecycle.run_loop` already
+   > distinguishes "nothing ready, everything done" from "nothing ready, work
+   > parked", and on an open run the first of those is a question rather than
+   > an ending. Growth is asked there, bounded by `auto_grow` on the preset, by
+   > having findings to grow from at all, by three rounds counted off the event
+   > stream so a resume gets no fresh budget, and by the planner declining,
+   > which is the intended terminator. Deliberately not bounded by the stall
+   > detector or the §5 ceiling: SPEC.md says of both that they alert and the
+   > run continues, so gating growth on either would convert a signal into a
+   > stopper.
+
 **What it would cost**
 
 Item 1 is a day and it is already being spent. It has one real decision in it
