@@ -17,6 +17,7 @@ than pass it.
 
 from __future__ import annotations
 
+import argparse
 import json
 
 import pytest
@@ -323,6 +324,73 @@ def test_a_finding_of_a_live_run_is_not_marked_as_a_later_correction(tmp_path):
     assert _established(tmp_path) == 0
     text = (tmp_path / "FINDINGS.md").read_text(encoding="utf-8")
     assert "after the run ended" not in text
+
+
+def _finding_help_text() -> str:
+    """The `finding` subparser's own help and description, as argparse holds it.
+
+    Private argparse attributes on purpose: the subparser object and the help
+    line that lists it are reachable no other way, and reading them is the
+    difference between checking the text a user sees and checking a copy of it
+    kept in a test.
+    """
+    from plimsoll.cli import build_parser
+
+    parser = build_parser()
+    (sub,) = [
+        action
+        for action in parser._actions
+        if isinstance(action, argparse._SubParsersAction)
+    ]
+    (listed,) = [
+        choice for choice in sub._choices_actions if choice.dest == "finding"
+    ]
+    return f"{listed.help}\n{sub.choices['finding'].description}"
+
+
+# Each run shape `plimsoll finding` accepts, paired with the words the help
+# text has to use about it. The pairing is the whole point: delete a refusal
+# without updating the prose and the right-hand side fails; soften the prose
+# without checking the code and the left-hand side does. `--help` said "Open
+# runs only" for a day after 5be7909 made it false, which is how the text a
+# user reads becomes the last thing anybody checks.
+ACCEPTED_RUNS = (
+    ("live-open", {}, "open"),
+    ("live-closed", {"mode": "closed"}, "closed run"),
+    ("ended", {"ended": True}, "ended"),
+)
+
+# Sentences the help text must not contain, because none of them is true. The
+# first is the one that actually went stale.
+RESTRICTIONS_THAT_DO_NOT_EXIST = ("open runs only", "open-mode only", "open run only")
+
+
+def test_the_finding_help_and_what_it_accepts_cannot_drift_apart_control(tmp_path):
+    """The control for defect 3: the text and the behaviour, on one table.
+
+    `--help` said "Open runs only" from 5be7909 (which let closed runs record
+    findings, because `amend-verify` is paid for with one and wrong verifies
+    park on closed runs) until this landed, and nothing could notice. A
+    subcommand whose documented restriction does not exist is worse than an
+    undocumented one: an agent reads it and does not try, which is how a
+    correction path ends up built, tested and unused.
+
+    Both directions are locked. Every run shape the command accepts is
+    exercised here and must be named in the text, so deleting a refusal
+    without updating the prose fails; and no sentence claiming a restriction
+    may survive in the text, so softening the prose without checking the code
+    fails too.
+    """
+    text = _finding_help_text()
+    for name, shape, phrase in ACCEPTED_RUNS:
+        root = tmp_path / name
+        root.mkdir()
+        _mk_run(root, **shape)
+        assert _established(root) == 0, f"{name} run was refused"
+        assert len(_findings(root)) == 1
+        assert phrase in text, f"{name} runs are accepted but the help omits them"
+    for stale in RESTRICTIONS_THAT_DO_NOT_EXIST:
+        assert stale not in text.lower()
 
 
 def test_without_a_state_database_it_fails_loudly(tmp_path, capsys):

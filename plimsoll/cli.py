@@ -805,13 +805,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     find = sub.add_parser(
         "finding",
-        help="record what an open run established, or ruled out",
+        help="record what a run established, or ruled out",
         description="Record one finding against this directory's latest run."
-        " Open runs only: a finding is the open-mode unit of result (SPEC.md"
-        " §7), and it is what `plimsoll progress` renders and what the stall"
-        " check counts as progress. Every finding carries its evidence and the"
-        " route that obtained it; a ruled-out one also carries the obstruction"
-        " that closed the route.",
+        " Any run: a finding is the open-mode unit of result (SPEC.md §7), and"
+        " on an open run it is what `plimsoll progress` renders and what the"
+        " stall check counts as progress. A closed run records findings too"
+        " (5be7909), and so does a run that has already ended, because"
+        " `plimsoll amend-verify` is paid for with an established finding and a"
+        " verify proved wrong parks on exactly those runs. On those a finding"
+        " is not progress and earns no tick; it is evidence. Every finding"
+        " carries its evidence and the route that obtained it; a ruled-out one"
+        " also carries the obstruction that closed the route.",
     )
     find.add_argument("directory", help="the run's root")
     # Exactly one of the two SCHEMA.md §1 statuses, and no default: an
