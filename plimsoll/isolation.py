@@ -196,15 +196,16 @@ def part_pathspec(item_id: str) -> str:
 def work_tree_dir(root: str | Path, item_id: str) -> Path:
     """Where this item's work phase runs, when it gets a worktree at all.
 
-    Named per item rather than per attempt. A transport-exhausted abandon
-    resumes rather than restarts (SPEC.md §4), and under the work/land split
-    the state being resumed is this directory, so it has to outlive the
-    attempt that wrote it. `repo.open_work_tree` is idempotent for exactly
-    that reason.
+    Named after the item although the directory's life is one attempt: the
+    name has to identify what would be found there after a crash, and "the
+    item that was mid-flight" is that. Nothing resumes into it — SPEC.md §4's
+    resume is of the model's written *content*, which `loop.run_item` lands in
+    the run root before it releases the claim.
 
     The last path component is the item id, which is also the name
     ``git worktree`` records under ``.git/worktrees/``. Item ids are unique
-    per repository (`i_<12 hex>`), so two items never contend for one entry.
+    per repository (`i_<12 hex>`), so two items never contend for one entry,
+    and a retry reuses the name after the previous attempt gave it back.
     """
     return db.state_dir(root) / WORKTREES_DIRNAME / item_id
 
