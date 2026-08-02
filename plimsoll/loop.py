@@ -86,6 +86,7 @@ from plimsoll import (
     isolation,
     queue,
     receipts,
+    repo,
     safety,  # noqa: F401 — re-export
     scope,
     toolchain,
@@ -131,6 +132,7 @@ from plimsoll.repo import (
     _numstat_totals,  # noqa: F401 — re-export
     _orientation,
     commit_item,
+    commit_subject,  # noqa: F401 — re-export
     out_of_part_changes,
     reset_worktree,
     stage_all,
@@ -172,6 +174,75 @@ if TYPE_CHECKING:
 
 
 # --- the per-item loop ------------------------------------------------------
+
+
+def _verify_artifacts(
+    conn: sqlite3.Connection,
+    root: Path,
+    item_id: str,
+    before: tuple[str, ...],
+    item_scope: Path | None,
+) -> tuple[str, ...]:
+    """Discard what the harness's own verify commands left outside the item.
+
+    Item 1 of run r_bf597934b31e declared the scope
+    ``todo/__init__.py, todo/storage.py``, passed, and then had
+    ``scope.exceeded`` fired at it naming two ``.pyc`` files. Those were
+    written by the item's own third verify, ``python -m compileall -q todo``,
+    which the *harness* runs; the harness's ``git add -A`` then swept them into
+    the item's commit, so ``git show --stat`` for that commit is DEVLOG.md plus
+    two bytecode blobs. Item 5 of the same run got the same event naming a
+    ``.pyc`` for a test file another item had written, because its verify ran
+    the suite and recompiled it. Three faults from one ordering: the harness
+    dirties the tree, commits the dirt, and reports its own footprint as the
+    item's overreach.
+
+    The distinguishing fact is not "a verify made it". A verify that builds
+    the artefact the item was asked to deliver makes files too, and those must
+    still be committed. What separates them is what the item *said it was
+    for*: the declared scope, frozen with the checklist. A file that appears
+    while the harness is running verify commands and falls outside that
+    declaration is the harness's own droppings, not the item's work, and it is
+    removed before the commit sees it. A file that appears inside the
+    declaration is a deliverable however it came to exist, and nothing here
+    touches it.
+
+    Three consequences, all deliberate:
+
+    - An item that declared no scope is left exactly as it was. There is then
+      no statement in the system about what the item was supposed to touch, so
+      there is nothing to measure a dropping against, and the alternative is a
+      blacklist of filename patterns that would be wrong for some project on
+      its first day. ``scope.item_patterns`` returning nothing already means
+      "nothing to exceed, no event" (`scope.py`); it now also means nothing to
+      discard.
+    - Only what appeared *after* ``before`` was taken. A file the agent wrote
+      in EXECUTE and left outside its scope is genuinely the item's overreach:
+      it stays, it is committed, and ``scope.exceeded`` still names it, which
+      is the whole of what the 1b-4 diff is for.
+    - Serial items only. A parallel item's footprint cannot be read off the
+      whole tree, because a sibling writing at the same time appears in
+      exactly the same way as a verify's dropping, and deleting a sibling's
+      in-flight work is a far worse fault than the one being fixed here. The
+      defect does not arise there anyway: a parallel item's commit is scoped
+      to ``parts/<item_id>`` (`isolation.part_pathspec`), so a verify writing
+      outside it is not committed by anybody. What is left unfixed on that
+      path is the reporting half — `out_of_part_changes` can still name a
+      verify's dropping as an escape — and closing that needs a footprint
+      the harness cannot currently take without a per-item view of the tree.
+
+    Called after the gate, never before. ``receipts.check_gate`` compares the
+    tree against the SHA the receipt recorded, and that SHA covers untracked
+    files (`receipts.worktree_sha`), so removing anything first would expire
+    the item's own honestly earned receipt.
+    """
+    if item_scope is not None:
+        return ()
+    patterns = list(scope.item_patterns(conn, item_id))
+    if not patterns:
+        return ()
+    appeared = tuple(p for p in repo.footprint(root) if p not in before)
+    return repo.discard(root, scope.out_of_scope(appeared, patterns))
 
 
 def run_item(
@@ -407,6 +478,12 @@ def run_item(
         return att.pause_item()
 
     queue.start_verifying(conn, path, item_id, reason="EXECUTE finished")
+    # The item's footprint the instant before the harness runs anything of its
+    # own in the tree. Everything that appears between here and the gate below
+    # was created by a command *this process* ran, not by the item's agent:
+    # EXECUTE has returned and nothing else touches the worktree in between.
+    # See `_verify_artifacts` for what is then done with that fact.
+    before_verify = repo.footprint(root)
     command, exit_code = run_verify(
         conn, path, run_id, item_id, attempt, root, now=now, item_scope=item_scope
     )
@@ -440,6 +517,22 @@ def run_item(
         # receipt: suspicious on an unattended run, but a retry from the last
         # commit can legitimately re-earn the tick — a failure, not a halt.
         return att.record_failure(f"tick refused ({verdict.status}): {verdict.detail}")
+
+    # Before the footprint is captured, so the harness's own droppings are in
+    # neither the commit nor the scope diff. After the gate, so the receipt
+    # that earned this tick is not expired by our own tidying.
+    discarded = _verify_artifacts(conn, root, item_id, before_verify, item_scope)
+    if discarded:
+        # Said out loud rather than done quietly. This is the harness deleting
+        # files from the tree it is building, and an operator reading
+        # `run.log` is entitled to know which. It is not an event: SCHEMA.md
+        # §3 enumerates the event types and adding one is not this fix's to
+        # make.
+        isolation.log(
+            f"{item_id}: discarded {len(discarded)} file(s) created by this"
+            f" item's verify commands outside its declared scope:"
+            f" {', '.join(discarded)}"
+        )
 
     files, insertions, deletions, staged_paths = stage_all(
         root, None if item_scope is None else isolation.part_pathspec(item_id)
