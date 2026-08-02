@@ -461,6 +461,22 @@ is where it decays. A run that ends with an accurate checklist and a stale
 appears in `DEVLOG.md`. This is a `grep`, not a model call, and it makes the log
 a structural obligation rather than a good intention.
 
+> **Amendment 2026-08-02 (schema v18).** The clause above stands in its
+> substance and changes in its mechanism. COMMIT still will not complete unless
+> the item's entry exists, and the check is still mechanical and free rather
+> than a model call. It is no longer a `grep` of `DEVLOG.md`: the entry is a row
+> in the `devlog` table (SCHEMA.md §1, amended the same day) and the gate is a
+> one-row query against it, with `DEVLOG.md` regenerated whole from that table
+> as its rendering. The reason is that the file is not a durable record of the
+> item's own work: a retry's `git reset --hard`, a `git clean -fd`, or a
+> concurrent item rewriting the file can revert an entry an item wrote
+> correctly, and the item was then failed for the harness's own bookkeeping.
+> The new gate is also narrower in the useful direction, since an item id
+> appearing inside another item's prose no longer satisfies it. §7's artifact
+> table is unchanged: `DEVLOG.md` is still written by the loop, per iteration,
+> still carries the dated narrative and nothing else, and is still committed
+> with each item.
+
 **Every N items (default 5) and at run end, one cheap call.** Read the artifacts
 against the actual commits and answer four questions:
 

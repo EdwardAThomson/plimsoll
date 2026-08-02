@@ -504,6 +504,16 @@ about them by name. The four harness documents are currently excluded from the
 escape report by name, so the advisory signal stays useful, which means this
 gap is now silent again by deliberate choice rather than by oversight.
 
+> **Update, 2026-08-02.** Half of this is closed and the remaining half is
+> smaller. `DEVLOG.md` is a rendering of the `devlog` table since schema v18,
+> so a parallel item's entry is durable before the file is touched, the next
+> render restores the file whole, and the COMMIT gate asks the table rather
+> than the file. The entry can still ride into a later item's commit, which is
+> the fault that remains, but it can no longer be lost and the item that wrote
+> it can no longer be failed for having written it. What is left is which
+> commit the file rides in. `FINDINGS.md` was already a rendering of its own
+> table and is unaffected either way.
+
 ## The delegate commits, and nothing can stop it
 
 `payload.StepPayload._commit_block` (2026-08-02) tells every step that the
