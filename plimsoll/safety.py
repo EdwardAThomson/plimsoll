@@ -197,11 +197,13 @@ def assert_not_main_checkout(root: str | Path) -> None:
     **The harness's own work worktrees do not count** (PARALLEL-BUILD.md
     stage 1). Since the work phase runs in a per-item worktree under
     ``<root>/.plimsoll/worktrees/``, this root creates linked worktrees of its
-    own, and two of them outlive the moment they were made: one held across a
-    transport-exhausted abandon, so the next attempt can resume the work in
-    it, and any that a killed process left behind. Counting those would make
-    the run's own bookkeeping refuse the run's next launch, with a message
-    telling the operator to point at a worktree the harness had just deleted.
+    own. None of them is meant to outlive the ``run_item`` call that made it:
+    the worktree is per attempt, and even a transport-exhausted abandon lands
+    its partial work and gives the worktree back. So the ones this guard has
+    to ignore are the leftovers a killed process could not clean up. Counting
+    those would make the run's own bookkeeping refuse the run's next launch,
+    with a message telling the operator to point at a worktree the harness had
+    just deleted.
     The test is where the worktree lives, not what it is called
     (`isolation.is_work_tree_dir`): a name is a convention an operator could
     match by accident, and the state dir is the harness's by construction. An
