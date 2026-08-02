@@ -211,6 +211,74 @@ def test_d5_amendment_leaves_the_other_rows_and_the_tripwire_alone():
     )
 
 
+# D9: §12's opening decision, which hands provider handling to `llm-backends`.
+# The anchor is that sentence and not the section heading, because the seam
+# design further down the section is what the amendment explicitly preserves.
+D9_CLAUSE = "**Decision: `~/Projects/llm-backends` is the transport layer."
+
+
+def test_d9_transport_seam_clause_survives_its_amendment():
+    """The superseded decision is still in SPEC.md and carries a dated note."""
+    assert amendment_defect(SPEC.read_text(encoding="utf-8"), D9_CLAUSE, "D9") is None
+
+
+def test_d9_amendment_says_the_harness_drives_the_sdk_and_why():
+    """Verdict, reason, and the limit on the verdict.
+
+    DIVERGENCES.md's row calls this "a defensible choice badly described", so
+    the note has to carry the reason and not only the verdict: the
+    `claude_cli_interface` path drops the usage data this project exists to
+    record, which §16 already reasoned out under "Usage must be parsed, not
+    inherited". The last assertion is the honesty of the scope. `llm-backends`
+    is not unused — it still builds the Anthropic client — so a note saying
+    only "not the transport seam" would read as licence to drop a live import.
+    """
+    # Unwrapped: the note is hard-wrapped like the rest of SPEC.md and these
+    # phrases straddle line breaks.
+    note = " ".join(amendment_note(SPEC.read_text(encoding="utf-8"), D9_CLAUSE).split())
+    assert "`llm-backends` is not this harness's transport seam" in note
+    assert "The harness drives the provider SDK directly" in note
+    assert (
+        "the `claude_cli_interface` path drops the usage data this project"
+        " exists to record" in note
+    )
+    assert "Usage must be parsed, not inherited" in note
+    assert "still constructs the Anthropic client" in note
+
+
+def test_d9_amendment_leaves_the_seam_design_and_section_16_alone():
+    """Negative control on scope: two sentences are superseded, not §12.
+
+    The note sits directly above §12's gap table and a few lines above the
+    `Turn`/`Response`/`Usage` block, both of which the amendment says stand.
+    Those are what §12 got right and what the harness actually built, so an
+    amendment that quietly grew into retracting the section would fail here.
+    The §16 sentence is the reasoning the note cites; if it went, the note
+    would cite nothing. And the sentence the note names as superseded is
+    asserted present, since DIVERGENCES.md resolves nothing by deletion.
+    """
+    spec = SPEC.read_text(encoding="utf-8")
+    assert "class Turn:      messages, tools, model -> Response" in spec
+    for row in (
+        "| **Tool calling** | An agent loop *is* a tool-call loop.",
+        "| **Multi-turn messages** | Steps need history within an iteration;",
+        "| **Usage / cost per call** | Cost-per-shipped-item is this project's",
+    ):
+        assert row in spec, f"the amendment took {row!r} with it"
+    # Unwrapped for the same reason as above: both sentences are hard-wrapped.
+    unwrapped = " ".join(spec.split())
+    assert (
+        "`Turn` is the only thing that knows about tool schemas and message"
+        " history. Everything below it stays `llm-backends`' problem."
+        in unwrapped
+    )
+    assert (
+        "`llm-backends`' wrapper throws it away, so `DelegateExecutor` parses"
+        " the JSON itself rather than routing through `claude_cli_interface`."
+        in unwrapped
+    )
+
+
 # Negative controls for the checker itself. Each is the real arrangement with
 # exactly one half removed; if the checker passed these it would pass a
 # document that had quietly lost the thing it is here to protect.

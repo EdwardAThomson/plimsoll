@@ -1117,6 +1117,28 @@ a hard line limit and split when it is hit.
 **Decision: `~/Projects/llm-backends` is the transport layer. The harness does
 not touch provider handling.**
 
+**Amendment 2026-08-01 (D9).** Source: `DIVERGENCES.md`, row D9. `llm-backends`
+is not this harness's transport seam. The harness drives the provider SDK
+directly: `live_backend.LiveBackend` calls `messages.create` itself and keeps
+its own per-model price table, and on the delegate path `DelegateExecutor`
+parses `claude -p --output-format json` rather than routing through
+`claude_cli_interface`. The reason is the one §16 already records under "Usage
+must be parsed, not inherited": the `claude_cli_interface` path drops the usage
+data this project exists to record, and cost-per-shipped-item is the headline
+metric §12's own gap table names three paragraphs below. So this was a
+defensible choice badly described, and the description is what changes here.
+Exactly two sentences are superseded: the decision above, and "Everything below
+it stays `llm-backends`' problem" beneath the seam block. The gap table, the
+`Turn`/`Response`/`Usage` shape and the ruling that the new code lives in the
+harness rather than upstream all stand as written; the seam was built and is
+right, and only the claim about what lies below `Turn` was wrong. Nor is
+`llm-backends` unused, and nothing here licenses removing it: it still
+constructs the Anthropic client (`_get_anthropic_client`, for its key canon and
+its retry and timeout hardening) and still supplies the API key the live smoke
+reads. It is a provider-plumbing library the harness calls, not the layer
+everything below the seam is delegated to. Nothing in the code changed for D9:
+the operator asked for a spec amendment.
+
 What it already solves, and none of it is worth writing twice:
 
 - 6 API backends + 3 CLI-agent backends behind one registry and one dispatch
