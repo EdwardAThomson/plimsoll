@@ -77,6 +77,7 @@ from plimsoll import (
 )
 from plimsoll.db import LIVE_VERIFY_SQL
 from plimsoll.events import append_event
+from plimsoll.findings import fence_for
 from plimsoll.interpret import RefusingHumanOverwrite
 from plimsoll.turn import (
     AuthFailure,
@@ -145,6 +146,44 @@ class BlockedEntry:
     reason: str
 
 
+# How much of a failing verify's recorded output a retry's prompt carries.
+# `receipts.OUTPUT_TAIL_CHARS` (8000) is sized for a human reading BLOCKED.md
+# once; this slice is pinned context (SPEC.md §4), so it is re-billed on every
+# step of every retry and takes the shorter tail from the same end.
+RETRY_OUTPUT_CHARS = 2000
+
+
+@dataclass(frozen=True)
+class PriorAttempt:
+    """What the last ended attempt of this item left behind, for the retry.
+
+    ``kind`` is ``'failed'`` (a recorded failure, with the retry ladder's
+    position in ``attempt_no``/``limit``) or ``'interrupted'`` (a
+    transport-exhausted abandon: §4 release semantics, nothing failed and
+    nothing was judged). The two must never render as each other: telling a
+    resume that a verify failed would send it hunting a failure that did not
+    happen, which is the same lie as telling a fresh item it is a retry.
+
+    ``verify_id``/``command``/``exit_code``/``output`` are populated only when
+    the prior attempt died on a verify and a failing receipt for that attempt
+    exists. A failure can also be an empty extraction or a doc-audit miss,
+    where ``error`` is the whole of what is known and there is no verify to
+    name.
+    """
+
+    kind: str
+    attempt_no: int = 0
+    limit: int = 0
+    error: str = ""
+    verify_id: str = ""
+    command: str = ""
+    exit_code: int | None = None
+    output: str = ""
+    output_chars: int = 0  # what the receipt recorded, before this slice
+    output_truncated: bool = False  # ...and whether that record was itself a tail
+    suspect: str | None = None  # queue.verify_looks_suspect's own words
+
+
 @dataclass(frozen=True)
 class PinnedContext:
     """SPEC.md §4's exempt-from-condensing set — present in every payload."""
@@ -174,6 +213,24 @@ class PinnedContext:
     # told nothing about findings, because for it a receipt is the currency.
     mode: str = "closed"
     run_root: str = ""
+    # What the previous attempt of this item did, when there was one. `None`
+    # on a first attempt, and the render then adds nothing: an item that has
+    # never failed must not be told to look for a failure.
+    #
+    # Here rather than in `carry` because it must not be condensable away
+    # (§4's exempt set), and because a retry needs it in PREPARE, where the
+    # decision "redo the work or question the check" is actually taken, as
+    # well as in EXECUTE. `run_item` read the previous attempt from the very
+    # beginning and spent it on one decision, whether to reset the worktree;
+    # nothing from a failed attempt ever reached the model. Run
+    # r_8d33e3b4185c, item i_c140e5bbe4ac: attempt 0 did correct work and
+    # failed a verify that could not pass by construction, `verify.suspect`
+    # fired saying so, attempt 1 was told none of it, redid the identical
+    # work, failed identically, and the item parked. The correction path
+    # (`plimsoll finding` then `amend-verify`) had been reachable and
+    # describable for a day and has still never been walked, because nothing
+    # ever told an agent there was a reason to walk it.
+    prior_attempt: PriorAttempt | None = None
 
 
 @dataclass(frozen=True)
@@ -211,9 +268,147 @@ class StepPayload:
             f"## Current item\n{self.pinned.item_id} "
             f"[{self.pinned.state}] — {self.pinned.statement}\n\n"
             f"## Verify\n{verify}\n\n"
+            f"{self._prior_attempt_block()}"
             f"## Open blocked items (do not re-attempt)\n{blocked}\n\n"
             f"{self._findings_block()}"
             f"## {self.step} input\n{self.carry}\n"
+        )
+
+    def _prior_attempt_block(self) -> str:
+        """What the last attempt of this item did, for the attempt repeating it.
+
+        Empty on a first attempt (``prior_attempt is None``) and empty for
+        COMMIT. COMMIT has no tools, runs only after the verify has passed,
+        and summarizes work that is about to be committed: a failure it can
+        neither act on nor undo would only invite the commit body to
+        editorialise about the item's history, and every line here is
+        re-billed per step (§4). PREPARE and EXECUTE are where the choice
+        between "redo the work" and "the check is wrong" is actually made, so
+        they are the two that get it.
+
+        The failing verify is named by id as well as by command, so it lines
+        up with the ids in ``## Verify`` above and can be pasted straight into
+        ``amend-verify``. The output is fenced with a fence longer than any
+        backtick run inside it (``findings.fence_for``), for the reason
+        finding evidence is: recorded output must not be able to forge the
+        structure of the document that reports it.
+        """
+        prior = self.pinned.prior_attempt
+        if prior is None or self.step == "COMMIT":
+            return ""
+        if prior.kind == "interrupted":
+            # SPEC.md §4, 1b-8: transport exhaustion abandons an attempt with
+            # release semantics. No verify ran to judgement, so this must not
+            # read as a failure. What it must say is the thing `run_item`'s
+            # skipped reset creates and nothing else discloses: PREPARE's
+            # orientation lists *tracked* files, so work the last attempt
+            # wrote and never added is invisible, and an agent that cannot see
+            # it will write it again or write over it.
+            return (
+                "## Previous attempt (interrupted, not failed)\n"
+                "The last attempt of this item was abandoned because the "
+                "backend transport gave out. Nothing failed and no verify was "
+                "run to judgement. The worktree was deliberately NOT reset, so "
+                "it still holds whatever that attempt had written, including "
+                "files that are not tracked yet. Check what is already there "
+                "before writing it again.\n\n"
+            )
+        lines = [
+            f"## Previous attempt (this is attempt {prior.attempt_no} of"
+            f" {prior.limit})\n"
+            "This item has been attempted and failed. Doing the same work "
+            "again is the one response already known not to work, so read what"
+            " that attempt got before choosing what to do."
+        ]
+        if prior.verify_id:
+            lines.append(
+                f"- failed verify: [{prior.verify_id}] `{prior.command}`, exit"
+                f" {prior.exit_code}"
+            )
+        lines.append(f"- recorded as: {prior.error}")
+        if prior.output:
+            lines.append(f"- what that verify printed{self._output_note(prior)}:")
+            fence = fence_for(prior.output)
+            lines += [fence, prior.output.rstrip("\n"), fence]
+        if prior.suspect:
+            # The harness's own sentence, not a paraphrase: `record_failure`
+            # emits this same string as `verify.suspect` when the item parks,
+            # and two copies of a judgement drift.
+            lines.append(f"- the harness's own read: {prior.suspect}")
+        return "\n".join(lines) + "\n\n" + self._correction_block(prior)
+
+    @staticmethod
+    def _output_note(prior: PriorAttempt) -> str:
+        """How much of the output was cut, said rather than left to be inferred.
+
+        Two clips can stack: the receipt keeps the last
+        ``receipts.OUTPUT_TAIL_CHARS`` of the real stream, and this prompt
+        keeps the last ``RETRY_OUTPUT_CHARS`` of that. Both are disclosed,
+        because a tail that reads like a whole output is the failure mode
+        ``receipts.output_tail`` returns its `truncated` flag to prevent, and
+        an agent that thinks it has seen the start of a build log will draw
+        conclusions from a beginning that is not there.
+        """
+        shown = len(prior.output)
+        parts = []
+        if shown < prior.output_chars:
+            parts.append(
+                f"last {shown} of {prior.output_chars} recorded characters"
+            )
+        if prior.output_truncated:
+            parts.append(
+                f"the record is itself the last {receipts.OUTPUT_TAIL_CHARS}"
+                " characters of a longer stream"
+            )
+        return f" ({'; '.join(parts)})" if parts else ""
+
+    def _correction_block(self, prior: PriorAttempt) -> str:
+        """The `finding` → `amend-verify` path, with the failing id filled in.
+
+        Rendered whenever a retry follows a *verify* failure, not only when
+        ``queue.verify_looks_suspect`` has fired. That gate was the obvious
+        one and it is wrong: the heuristic needs two recorded failures with
+        identical text, and ``record_failure`` parks the item at the second
+        one, so under the default limit of 2 it cannot be true at the top of
+        any retry. Gating on it would have built the door, described the door,
+        and put it behind a condition that never holds at the moment it could
+        be used. That is `fb2c9f7`'s bug (verify ids the prompt asked for
+        and never showed) one level further in. The suspect sentence, when it
+        does fire, is rendered above this as an escalation rather than as the
+        key to it.
+
+        ``_amend_block`` says the same thing at length, but only on an open
+        run, because it hangs off ``_findings_block``. The July 33-against-29
+        incident was a *closed* run, and `5be7909` made findings recordable on
+        closed runs precisely so this path could be walked on a frozen
+        checklist, which is the only kind of run that section is about. So
+        this is the short form, both modes, and only on a retry: the audience
+        for it is an agent that has already watched a verify refuse its work,
+        and nobody else pays for it.
+
+        Framed as the narrow exception it is, in `_amend_block`'s own terms.
+        The temptation this must not create is an agent that reads a hard
+        verify as a wrong one.
+        """
+        if not prior.verify_id:
+            return ""
+        root = self.pinned.run_root or "<run root>"
+        return (
+            "Almost always a failing verify means the work is not finished, and"
+            " fixing the work is the job. Occasionally the verify is itself "
+            "wrong: it asserts a hand-computed constant, or assumes a shape the"
+            " world does not have, so no correct work can satisfy it. If you "
+            "establish that, correct it rather than giving up or weakening it:\n"
+            f"  1. plimsoll finding {root} --established --claim '<why "
+            f"{prior.verify_id} cannot be satisfied>' --evidence '<the output "
+            "above>' --obtained-by '<how you ran it>'. The claim or evidence "
+            f"MUST contain {prior.verify_id}.\n"
+            f"  2. plimsoll amend-verify {root} --verify {prior.verify_id} "
+            "--command '<the corrected check>' --justified-by <the f_... id "
+            "from step 1>\n"
+            "The replacement must test the same thing the original meant to "
+            "test. A weaker check that passes is worse than a blocked item, "
+            "because it reports success.\n\n"
         )
 
     def _findings_block(self) -> str:
@@ -1020,8 +1215,96 @@ def _tick(
     )
 
 
+def _is_transport_abandon(outcome: str, error: str | None) -> bool:
+    """SPEC.md §4's one release-semantics abandon, told apart by its prefix.
+
+    Two readers need this and they must never disagree: ``run_item`` skips the
+    worktree reset for it (a retry resumes, never restarts), and
+    ``_prior_attempt`` must not render it as a failure. SCHEMA.md pins the
+    attempt outcomes, so the reason prefix is the entire discriminator between
+    a transport abandon and a paused or reclaimed one.
+    """
+    return outcome == "abandoned" and (error or "").startswith(TRANSPORT_EXHAUSTED)
+
+
+def _prior_attempt(conn: sqlite3.Connection, item_id: str) -> PriorAttempt | None:
+    """The last ended attempt, as much of it as the retry needs to be told.
+
+    Reads the failing verify's output out of the ``receipt`` row for that
+    attempt. It is there for every completed execution, pass or fail:
+    ``run_verify`` writes the receipt *before* it breaks on a non-zero exit,
+    and schema v15 gave the row ``output_tail``/``output_truncated``
+    (`240b10a`). Only the ``receipt.written`` *event* is gated on exit 0, which
+    is why an event stream shows receipts for the passing verifies of a failed
+    item and none for the failing one, and why it looked as though nothing kept
+    what a failing verify said. ``blocked._last_failing_output`` has read the
+    same rows since v15.
+
+    ``None`` for an attempt that is neither a recorded failure nor a transport
+    abandon (a pause, a claim expiry). Nothing failed there and the worktree
+    was reset, so the retry is starting from the last commit with nothing to
+    be told; saying "attempt 2 of 2" would be wrong besides, since neither
+    outcome touches ``consecutive_failures``.
+    """
+    row = conn.execute(
+        "SELECT id, outcome, error FROM attempt WHERE item_id = ? AND ended_at IS NOT NULL"
+        " ORDER BY seq DESC LIMIT 1",
+        (item_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    attempt_id, outcome, error = row
+    if _is_transport_abandon(outcome, error):
+        return PriorAttempt(kind="interrupted")
+    if outcome != "failed":
+        return None
+    failures, max_retries = conn.execute(
+        "SELECT consecutive_failures, max_retries FROM item WHERE id = ?",
+        (item_id,),
+    ).fetchone()
+    # `consecutive_failures` is what the breaker counts and what
+    # `effective_max_retries` is compared against, so the attempt number is
+    # derived from the same pair `record_failure` will judge this attempt on.
+    receipt = conn.execute(
+        "SELECT verify_cmd_id, command, exit_code, output_tail, output_truncated"
+        " FROM receipt WHERE attempt_id = ? AND exit_code <> 0"
+        " ORDER BY ran_at DESC, rowid DESC LIMIT 1",
+        (attempt_id,),
+    ).fetchone()
+    if receipt is None:
+        # A failure with no failing receipt: an empty extraction, a doc-audit
+        # miss, a refused tick. The recorded error is then the whole of what
+        # is known, and there is no verify to name or to offer to amend.
+        return PriorAttempt(
+            kind="failed",
+            attempt_no=failures + 1,
+            limit=queue.effective_max_retries(max_retries),
+            error=error or "",
+        )
+    verify_cmd_id, command, exit_code, output_tail, output_truncated = receipt
+    recorded = output_tail or ""
+    shown, _ = receipts.output_tail(recorded, RETRY_OUTPUT_CHARS)
+    return PriorAttempt(
+        kind="failed",
+        attempt_no=failures + 1,
+        limit=queue.effective_max_retries(max_retries),
+        error=error or "",
+        verify_id=verify_cmd_id,
+        command=command,
+        exit_code=exit_code,
+        output=shown,
+        output_chars=len(recorded),
+        output_truncated=bool(output_truncated),
+        suspect=queue.verify_looks_suspect(conn, item_id),
+    )
+
+
 def _pinned(
-    conn: sqlite3.Connection, run_id: str, item_id: str, root: Path | None = None
+    conn: sqlite3.Connection,
+    run_id: str,
+    item_id: str,
+    root: Path | None = None,
+    prior_attempt: PriorAttempt | None = None,
 ) -> PinnedContext:
     goal, statement, state, mode = conn.execute(
         "SELECT r.goal, i.statement, i.state, r.mode FROM item i"
@@ -1055,6 +1338,7 @@ def _pinned(
         blocked=blocked,
         mode=mode,
         run_root=str(root) if root is not None else "",
+        prior_attempt=prior_attempt,
     )
 
 
@@ -1189,7 +1473,7 @@ def run_item(
         # wiping it is NullClaw's bug. Pause and every other abandon still
         # reset — their debris could make the retry's verify pass spuriously.
         outcome, error = prior
-        if not (outcome == "abandoned" and (error or "").startswith(TRANSPORT_EXHAUSTED)):
+        if not _is_transport_abandon(outcome, error):
             # Scoped for a parallel item: `git reset --hard` here would delete
             # a sibling's in-flight work with no record it ever existed.
             if item_scope is None:
@@ -1468,7 +1752,12 @@ def run_item(
 
     if pause_requested():
         return pause_item()
-    pinned = _pinned(conn, run_id, item_id, root)
+    # Read after `start_attempt` only because it reads nothing that call
+    # writes: the new attempt row has `ended_at IS NULL` and is excluded, and
+    # `consecutive_failures` was last moved by the previous attempt's
+    # recorder. PREPARE and EXECUTE share this context; COMMIT gets its own
+    # `_pinned` below, without it.
+    pinned = _pinned(conn, run_id, item_id, root, _prior_attempt(conn, item_id))
     try:
         prepare = executor.run_step(
             item_id, root, assemble_payload("PREPARE", pinned, carry=_orientation(root))

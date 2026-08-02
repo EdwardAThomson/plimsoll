@@ -113,7 +113,7 @@ def receipt_id(verify_cmd_id: str, attempt_id: str) -> str:
 OUTPUT_TAIL_CHARS = 8000
 
 
-def output_tail(output: str) -> tuple[str, bool]:
+def output_tail(output: str, limit: int = OUTPUT_TAIL_CHARS) -> tuple[str, bool]:
     """The last of a verify's output, and whether anything was dropped.
 
     The end is where a failure says what went wrong: pytest puts the summary
@@ -125,10 +125,17 @@ def output_tail(output: str) -> tuple[str, bool]:
     `truncated` is returned rather than inferred, because a tail that reads
     like a whole output is the same class of lie as a fabricated denominator:
     the reader cannot tell a short output from a clipped one.
+
+    `limit` is a parameter only so a second reader can clip harder against the
+    same reasoning. The stored tail is read by a human out of BLOCKED.md and
+    pays for itself once; `loop.RETRY_OUTPUT_CHARS` re-bills its slice on
+    every step of a retry (SPEC.md §4 pins it), so it takes a shorter one
+    from the same end rather than inventing a different rule for which part
+    of a failure is worth keeping.
     """
-    if len(output) <= OUTPUT_TAIL_CHARS:
+    if len(output) <= limit:
         return output, False
-    return output[-OUTPUT_TAIL_CHARS:], True
+    return output[-limit:], True
 
 
 def write_receipt(

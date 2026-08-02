@@ -676,15 +676,20 @@ def record_success(
 
 
 
-def _verify_looks_suspect(
-    conn: sqlite3.Connection, item_id: str, error: str
-) -> str | None:
+def verify_looks_suspect(conn: sqlite3.Connection, item_id: str) -> str | None:
     """Is the *verify* the likelier culprit, rather than the work?
 
     Two signals, both cheap and both advisory. Identical failure text across
     every attempt means the work changed and the outcome did not — a moving
     target would produce moving errors. A verify carrying a hand-written
     expected value is the shape that has already cost a run.
+
+    Public, and named without the underscore, because the answer is worth
+    more to the agent about to retry than to the operator reading the event
+    afterwards. ``record_failure`` emits it at the park, which is one attempt
+    too late to change anything; ``loop._prior_attempt`` now asks the same
+    question at the top of a retry, and both must read the same sentence or
+    the event and the prompt drift apart.
     """
     errors = [
         row[0]
@@ -764,7 +769,7 @@ def record_failure(
         # a hand-computed character count off by four. This does not unblock
         # anything — the operator still decides — it says which of the two is
         # worth looking at first.
-        suspect = _verify_looks_suspect(conn, item_id, error)
+        suspect = verify_looks_suspect(conn, item_id)
         if suspect:
             append_event(
                 conn,
