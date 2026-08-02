@@ -129,6 +129,18 @@ and `plimsoll/loop.py:785` is the whole of the derivation:
 
     message = f"{item_id}: {statement}"
 
+> **Amendment, 2026-08-02.** That line no longer exists, as of `073b9cd`. The
+> derivation lives in `repo.commit_subject` and the quotable lines are
+> `return f"{item_id}: {statement}", False` (the whole statement, when it fits)
+> and `return f"{item_id}: {cut}…", True` (a first clause, or a word-boundary
+> clip). The axis's argument is untouched: both halves are still fixed data the
+> harness holds and no model output reaches the subject. What changed is why
+> the formatting had to. Item 1 of run `r_bf597934b31e` committed a subject of
+> roughly 500 characters, the whole item statement on line one, which defeats
+> `git log --oneline` and every tool that assumes a short subject. So
+> "mechanically derived" and "readable" turned out to be independent
+> properties, and this axis had only ever claimed the first.
+
 Both halves are fixed data the harness already holds. No model output reaches
 the subject line, so a commit log read months later is a checklist index rather
 than a transcript of what a model felt like calling its work.

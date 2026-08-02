@@ -1542,6 +1542,29 @@ harness diffs the tree against the item's declared scope and emits
 `scope.exceeded` for anything outside it — **advisory, not blocking**, per
 `[Hermes]`' phantom-reference precedent (§3).
 
+> **Amendment 2026-08-02.** The paragraph above stands and gains one act. A
+> file that appears *while the harness is running the item's verify commands*
+> and falls outside the item's declared scope is deleted from the worktree
+> before staging: it is the harness's own footprint, not the item's. Run
+> `r_bf597934b31e` item 1 is why. Its third verify was
+> `python -m compileall -q todo`, run by the harness, which created two `.pyc`
+> files; the mechanical commit then swept them in, so `git show --stat a9dbf66`
+> is one DEVLOG entry and two bytecode blobs, and `scope.exceeded` reported the
+> harness's own droppings as the item's overreach. That is a false accusation
+> however the rest is resolved.
+>
+> This is the harness writing to the worktree outside PREPARE and EXECUTE,
+> which nothing in this section anticipates, so it is recorded here rather than
+> left in the code. It stays advisory in the sense that matters: no verdict
+> changes, no tick is withheld, and the discard happens *after* `check_gate`,
+> because `receipts.worktree_sha` covers untracked files and tidying first
+> would expire the receipt the item had honestly earned. A file EXECUTE wrote
+> outside its scope is untouched, still committed and still named by
+> `scope.exceeded`: the distinguishing fact is who created it and when, not
+> where it sits. Items that declare no scope are untouched, having said nothing
+> about what they were for, and so are parallel items, where a footprint read
+> off the whole tree cannot tell a dropping from a sibling's concurrent write.
+
 ### What this improves
 
 Phase 2's comparison becomes like-for-like. plimsoll and fractal both

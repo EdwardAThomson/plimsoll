@@ -503,3 +503,42 @@ directory and are assembled at the barrier, or the commit's pathspec learns
 about them by name. The four harness documents are currently excluded from the
 escape report by name, so the advisory signal stays useful, which means this
 gap is now silent again by deliberate choice rather than by oversight.
+
+## The delegate commits, and nothing can stop it
+
+`payload.StepPayload._commit_block` (2026-08-02) tells every step that the
+harness owns the git commit and names the commands it must not run. That is a
+prompt, and prompts are not guarantees. `isolation.COMMIT_LOCK` is a
+`threading.RLock`; the delegate is a separate process under
+`--permission-mode bypassPermissions`, so no lock the harness holds excludes it
+from the index.
+
+Observed unprompted on all six items of `r_bf597934b31e`, and on
+`r_b2c588921361` (`a0e185d`), where the agent additionally pinned
+`plimsoll <noreply>` by hand, so author identity is not a reliable tell. In
+`r_bf597934b31e` it did the opposite and used the ambient operator identity.
+The behaviour is not even self-consistent.
+
+What would close it: `run_item` reads HEAD before PREPARE and compares before
+`commit_item`. A serial item whose HEAD moved has been committed to by
+something else, and the honest responses are a soft reset so the mechanical
+commit takes the whole diff, or a recorded refusal. Neither is safe for a
+parallel run as written, since a sibling's commit moves HEAD legitimately, so
+the check needs scoping to commits touching the item's own paths. Half a day.
+`PARALLEL-BUILD.md` §4 lists the same fact as the assumption most worth
+checking before its stage 2, and this is the measurement: it does not hold.
+
+## A parallel item's verify droppings are still reported as escapes
+
+`loop._verify_artifacts` (2026-08-02) discards a verify's out-of-scope
+droppings for serial items only, because a parallel item's footprint read off
+the whole tree cannot distinguish a dropping from a sibling's concurrent write,
+and deleting a sibling's in-flight work is worse than the fault being fixed.
+The un-guarded version failed `test_parallel_items.py` on a randomised
+full-suite run, which is how this limit was found rather than reasoned.
+
+The commit is safe on that path regardless, being scoped to
+`parts/<item_id>`, but `out_of_part_changes` can still name a verify's dropping
+as an escape, which is the same false accusation wearing the other hat.
+Closing it needs a per-item view of the tree the harness does not currently
+take.
