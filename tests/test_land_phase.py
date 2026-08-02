@@ -642,6 +642,8 @@ def test_work_the_delegate_committed_in_its_worktree_lands_like_any_other(repo, 
     # run root's history at all, because only its content ever crossed.
     assert int(_git(repo, "rev-list", "--count", "HEAD").strip()) == int(before) + 1
     assert "the agent's own commit" not in _git(repo, "log", "--format=%s")
-    assert _git(repo, "log", "-1", "--format=%an %ae").strip() == "plimsoll noreply"
+    assert _git(repo, "log", "-1", "--format=%an %ae").strip() == (
+        f"{repo_module.HARNESS_AUTHOR_NAME} {repo_module.HARNESS_AUTHOR_EMAIL}"
+    )
     # And the worktree came back even though its HEAD had moved off ours.
     assert _registered_worktrees(repo) == []

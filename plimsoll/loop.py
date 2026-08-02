@@ -15,7 +15,7 @@ outcome only.
 
 No REVIEW step: PLAN.md §5 ships three steps in 1a, deliberately. The COMMIT
 session summarizes for the commit body; the git commit itself is made
-mechanically by the harness, citing the item id, as ``plimsoll <noreply>``
+mechanically by the harness, citing the item id, as ``plimsoll``
 and never signed (SPEC.md §9, core-plan #13).
 
 Bounds (core-plan #14, SPEC.md §3 table + §5) are enforced here at their

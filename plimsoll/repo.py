@@ -35,15 +35,21 @@ from pathlib import Path
 
 from plimsoll import isolation, safety
 
-# SPEC.md §9: agent commits are made as ``plimsoll <noreply>`` and never
-# signed — a signature would misattribute agent output to the keyholder. The
+# SPEC.md §9: agent commits are made as ``plimsoll <noreply@octonion.io>`` and
+# never signed — a signature would misattribute agent output to the keyholder. The
 # env overrides beat any repo/global user.* config; --no-gpg-sign beats any
 # commit.gpgsign=true the operator has set. Hooks are disabled outright:
 # ``.git/hooks`` is agent-writable, so a hook would be agent code running in
 # the harness environment — outside the safety envelope — and a broken one
 # would crash the mechanical commit besides.
 HARNESS_AUTHOR_NAME = "plimsoll"
-HARNESS_AUTHOR_EMAIL = "noreply"
+# A routable-looking domain the operator owns, not a bare word. `noreply` was
+# the original and is not a valid address: git accepts it, and everything
+# downstream that expects an address (a forge's contributor view, a mailmap, an
+# identity gate at the publication boundary) has to special-case it. The 34 commits already
+# carrying `noreply` or the older `plimsoll@example.invalid` keep them, because
+# re-authoring them would rewrite the history they are the record of.
+HARNESS_AUTHOR_EMAIL = "noreply@octonion.io"
 _COMMIT_ENV = {
     "GIT_AUTHOR_NAME": HARNESS_AUTHOR_NAME,
     "GIT_AUTHOR_EMAIL": HARNESS_AUTHOR_EMAIL,
