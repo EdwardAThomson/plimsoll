@@ -23,6 +23,17 @@ what an operator reads this for. So liveness is probed — pid and heartbeat,
 not the database — and a state word that the process contradicts is marked
 stale rather than printed as news.
 
+The probe then had two answers where the world has three. "No pid recorded"
+was returned as *not alive*, and `_alarms` renders not-alive as "NO LOOP —
+the run never recorded an ending and no process is behind it". That is what
+every run printed for the whole of its foreground preamble, because
+`cli.cmd_run` runs SURVEY, INTERPRET, PLAN, the freeze and the first commit
+before it forks anything, and until 2026-08-02 nothing recorded a pid until
+the fork. Run r_bf597934b31e spent eight minutes alive, mid-INTERPRET, under
+a banner saying it had been interrupted. So the preamble records its own pid
+(`detached.record_pid`), unknown is its own answer here, and a run with no
+loop yet is rendered as what it is: `loop_started` and `_preamble_lines`.
+
 The header names the harness for a related reason (``harness_line``). Every
 tree this project drives is a clone of it, so "which plimsoll is executing"
 is a real question with an expensive wrong answer, and until 2026-08-02 no
@@ -205,23 +216,100 @@ def heartbeat_ttl(run: sqlite3.Row) -> int:
     return HEARTBEAT_TTL_S
 
 
-def loop_liveness(run: sqlite3.Row, root: str, now: float) -> tuple[bool, str]:
+def loop_started(conn: sqlite3.Connection, run_id: str) -> bool:
+    """Has this run's loop begun, or is the run still in its preamble?
+
+    ``run.started`` is emitted once, by ``lifecycle.run_loop`` itself, at the
+    top of the loop. Everything before it — SURVEY, INTERPRET, PLAN, the
+    freeze, the preamble commit — runs in `cli.cmd_run`'s foreground, and on
+    a delegate run that is minutes of real work. Read off the stream by type
+    rather than inferred from item states, because item rows exist from the
+    freeze onward and say nothing about whether anything is driving them.
+    """
+    (count,) = conn.execute(
+        "SELECT COUNT(*) FROM event WHERE run_id = ? AND type = 'run.started'",
+        (run_id,),
+    ).fetchone()
+    return bool(count)
+
+
+def _preamble_lines(conn: sqlite3.Connection, run: sqlite3.Row) -> list[str]:
+    """How far the foreground preamble has got, for a run with no loop yet.
+
+    The whole of Defect 1's positive half. `progress` was not merely wrong
+    about a preamble run, it had nothing to say about one: the report is built
+    out of items, attempts and receipts, and during the preamble there are
+    none of any. So it printed a run with no work and no loop, and the only
+    line that spoke to that said the run had been interrupted.
+
+    Every stage here is a fact already in the state, and each is named with
+    the thing that carries it. `run.goal` is empty until INTERPRET's result is
+    written back (`cli.cmd_run`), and ``plan.frozen`` is PLAN's own event, so
+    neither is a guess about a phase in flight: a stage reads as reached or as
+    not yet, never as an estimate of how far through it is. What the section
+    does not claim is *why* a stage has not been reached — a preamble that is
+    working and one that died in INTERPRET look identical from here, and the
+    liveness line above is what separates them.
+    """
+    lines = [
+        "PREAMBLE  (the loop has not started; these run in the foreground)",
+        "  survey, and the run row: recorded",
+    ]
+    if run["goal"]:
+        mode = run["mode"] or "unknown"
+        lines.append(f"  interpret: goal recorded, {mode} run")
+    else:
+        lines.append("  interpret: no goal recorded yet")
+    frozen = conn.execute(
+        "SELECT COUNT(*) FROM event WHERE run_id = ? AND type = 'plan.frozen'",
+        (run["id"],),
+    ).fetchone()[0]
+    if frozen:
+        (items,) = conn.execute(
+            "SELECT COUNT(*) FROM item WHERE run_id = ?", (run["id"],)
+        ).fetchone()
+        lines.append(f"  plan: {items} item(s), frozen")
+    else:
+        lines.append("  plan: no checklist frozen yet")
+    return [*lines, ""]
+
+
+def loop_liveness(
+    run: sqlite3.Row, root: str, now: float, *, started: bool = True
+) -> tuple[bool | None, str]:
     """``(alive, description)`` for the loop behind this run.
 
     Probed, never read off the run row: the row says what the loop last
     wrote, which is exactly what a dead loop leaves behind. ``alive`` is the
     pid answer alone — a hung loop is still a process, and the caller uses
     the flag to decide whether an item's ``running`` is news or residue.
+
+    Three answers, not two. ``True`` is a live process, ``False`` is a
+    recorded pid that is gone, and ``None`` is *unknown*: no pid was recorded,
+    so there is nothing to probe. Collapsing unknown into ``False`` is what
+    made the report say "no process is behind it" at eight minutes of a live
+    run's most expensive stretch. Absence of evidence is the one thing this
+    monitor is not allowed to render as evidence of absence (SPEC.md §7).
+
+    ``started`` is `loop_started`'s answer, and it only changes the wording:
+    before the loop exists, "running" and "not running" are both the wrong
+    question, and the operator needs to be told which question they are in.
     """
     pid = detached.recorded_pid(root)
     ended = run["ended_at"] is not None
     if pid is None:
         if ended:
             return False, "not running (run ended)"
-        # No pid file: an in-process run, or a detached one that never got
-        # far enough to record. Either way we do not know, and guessing
-        # "running" here is the failure this function exists to prevent.
-        return False, "unknown — no pid recorded in .plimsoll/run.pid"
+        # No pid file: an in-process run, one older than `record_pid`, or one
+        # whose file was removed. Unknown, and guessing either way here is the
+        # failure this function exists to prevent.
+        line = "unknown — no pid recorded in .plimsoll/run.pid"
+        if not started:
+            line += (
+                "; this run's loop has never started, so it is either still in"
+                " the foreground preamble below or stopped during it"
+            )
+        return None, line
     if not detached.pid_alive(pid):
         if ended:
             return False, f"not running (run ended; pid {pid} gone)"
@@ -232,6 +320,23 @@ def loop_liveness(run: sqlite3.Row, root: str, now: float) -> tuple[bool, str]:
     if ended:
         return True, f"pid {pid} is still alive though the run recorded an ending"
     beat = detached.last_heartbeat(events_path(root), run["id"])
+    if not started and beat is None:
+        # A live process and no sign a loop has ever run: the foreground
+        # preamble. Not "running" (nothing is being worked) and emphatically
+        # not dead. The heartbeat budget below does not apply, because the
+        # thing that beats has not been forked yet, and judging this window by
+        # it would replace one false verdict with another.
+        #
+        # Both conditions, and the beat is the stronger of the two. A beat is
+        # the loop's own signature: whatever the event table says, a run that
+        # has beaten has a loop, and short-circuiting on the missing
+        # `run.started` alone would send a live, hung run through this branch
+        # and silence the one check written for it.
+        return True, (
+            f"pid {pid} is alive, in the run's foreground preamble: survey,"
+            " interpret, plan, the freeze and the first commit all run before"
+            " the loop starts"
+        )
     if beat is None:
         return True, f"running (pid {pid}, no heartbeat yet)"
     age = now - datetime.fromisoformat(beat[0]).timestamp()
@@ -533,7 +638,11 @@ def harness_line(root: str | None) -> str:
 
 
 def _header(
-    run: sqlite3.Row, root: str | None, now: float, full: bool = True
+    run: sqlite3.Row,
+    root: str | None,
+    now: float,
+    full: bool = True,
+    started: bool = True,
 ) -> list[str]:
     """Run identity, then the goal under its own heading.
 
@@ -550,7 +659,7 @@ def _header(
     if root is not None:
         # Omitted rather than guessed when there is no root to probe, the same
         # way the last-commit line is omitted without a repo.
-        lines.append(f"  loop: {loop_liveness(run, root, now)[1]}")
+        lines.append(f"  loop: {loop_liveness(run, root, now, started=started)[1]}")
     lines.append(harness_line(root))
     lines.append("")
     lines.append("GOAL")
@@ -656,10 +765,15 @@ def _render_closed(
     git_root: str | None,
     alive: bool | None = None,
     full: bool = False,
+    started: bool = True,
 ) -> str:
     run_id = run["id"]
-    lines = _alarms(conn, run, alive, git_root) + _header(run, git_root, now, full)
+    lines = _alarms(conn, run, alive, git_root) + _header(
+        run, git_root, now, full, started
+    )
     lines.append("")
+    if not started:
+        lines += _preamble_lines(conn, run)
 
     items = _rows(
         conn,
@@ -758,11 +872,15 @@ def _render_open(
     root: str | None = None,
     alive: bool | None = None,
     full: bool = False,
+    started: bool = True,
 ) -> str:
     # No done/total, no percentage, no estimate anywhere in this rendering:
     # the denominator is invented by the thing being measured (SPEC §7).
     run_id = run["id"]
-    lines = _alarms(conn, run, alive, root) + _header(run, root, now, full)
+    lines = _alarms(conn, run, alive, root) + _header(run, root, now, full, started)
+    if not started:
+        lines.append("")
+        lines += _preamble_lines(conn, run)[:-1]
 
     # Superseded findings are excluded from both lists rather than rendered
     # twice. The operator's window must show what the run currently holds
@@ -917,10 +1035,22 @@ def render_progress(
     if now is None:
         now = time.time()
     run = _latest_run(conn)
-    alive = None if git_root is None else loop_liveness(run, git_root, now)[0]
+    # Either signal is enough, and neither is redundant: `run.started` is what
+    # the loop declares, a heartbeat is what it leaves behind, and a run that
+    # has produced one of them without the other still has a loop. The
+    # preamble is the state with neither.
+    started = loop_started(conn, run["id"]) or (
+        git_root is not None
+        and detached.last_heartbeat(events_path(git_root), run["id"]) is not None
+    )
+    alive = (
+        None
+        if git_root is None
+        else loop_liveness(run, git_root, now, started=started)[0]
+    )
     if run["mode"] == "open":
-        return _render_open(conn, run, now, git_root, alive, full)
-    return _render_closed(conn, run, now, git_root, alive, full)
+        return _render_open(conn, run, now, git_root, alive, full, started)
+    return _render_closed(conn, run, now, git_root, alive, full, started)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -15,6 +15,10 @@ acquisition is the refusal check: no pid-file staleness heuristics, no
 probe-then-spawn race, and a second ``start`` against a live run raises
 ``AlreadyRunning``. ``.plimsoll/run.pid`` is informational only — for
 ``attach``, the watcher, and humans — never the mutual-exclusion mechanism.
+It records whichever process is behind the run at the time, which is not
+always this module's child: `cli.cmd_run`'s foreground preamble records
+itself through ``record_pid`` and clears it through ``clear_pid``, because a
+run has a process minutes before it has a loop.
 
 The loop writes ``loop.heartbeat`` to the event stream (emitted in
 ``lifecycle.run_loop``); ``heartbeat_status`` is what ``progress`` and the
@@ -255,7 +259,10 @@ def start(
         # the flock stays held for exactly the child's lifetime; on a spawn
         # failure this same close releases it.
         os.close(lock_fd)
-    pid_path(root).write_text(f"{proc.pid}\n", encoding="utf-8")
+    # Through `record_pid`, which `cli.cmd_run` also uses for its foreground
+    # preamble: the file has two writers now and one meaning, "the process
+    # behind this run". This one wins, because from here the child is it.
+    record_pid(root, proc.pid)
     return proc.pid
 
 
@@ -398,6 +405,52 @@ def heartbeat_status(
         return "missing"
     ts = datetime.fromisoformat(beat[0]).timestamp()
     return "fresh" if now - ts <= ttl_s else "stale"
+
+
+def record_pid(root: str | Path, pid: int | None = None) -> int:
+    """Record a pid in ``run.pid`` and return it; defaults to this process.
+
+    ``start`` writes the detached child's pid here, and for a long time that
+    was the only writer, which made the file mean "a loop was forked" rather
+    than "a process is behind this run". Those come apart for minutes at a
+    time: `cli.cmd_run` runs SURVEY, INTERPRET, PLAN, the freeze and the
+    preamble commit in the foreground and only then forks. Through that whole
+    window nothing had recorded a pid, so `progress` found none, `loop_alive`
+    said no, and the operator's only instrument reported a healthy run as
+    interrupted. So the foreground records itself here too, and the file means
+    what its readers already assumed it meant.
+
+    Informational still, never mutual exclusion: that is the flock on
+    ``run.lock`` and nothing about it changes.
+    """
+    pid = os.getpid() if pid is None else pid
+    ensure_state_dir(state_dir(root))
+    pid_path(root).write_text(f"{pid}\n", encoding="utf-8")
+    return pid
+
+
+def clear_pid(root: str | Path, pid: int | None = None) -> bool:
+    """Remove ``run.pid`` iff it still names ``pid`` (default: this process).
+
+    The other half of `record_pid`, and the reason it is conditional. A pid
+    file that outlives its process is this bug inverted: `progress` would read
+    a pid nobody is behind, find it gone, and print DEAD at a run that simply
+    finished its preamble. So a foreground process clears its own record on
+    the way out.
+
+    The condition is what makes that safe on the detach path. `start` has by
+    then overwritten the file with the *child's* pid, which the parent must
+    not delete: the child is the run. Compare-then-delete, so whoever wrote
+    last keeps the record.
+    """
+    pid = os.getpid() if pid is None else pid
+    if recorded_pid(root) != pid:
+        return False
+    try:
+        pid_path(root).unlink()
+    except OSError:
+        return False
+    return True
 
 
 def recorded_pid(root: str | Path) -> int | None:

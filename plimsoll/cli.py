@@ -299,6 +299,15 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"run {run_id}  executor={executor_kind}  model={model}\n  {root}", flush=True)
 
     conn = open_db(root)
+    # Before SURVEY, because the window this closes opens here. Everything
+    # from this line to `detached.start` runs in the foreground, which on a
+    # delegate run is minutes: r_bf597934b31e spent eight of them between
+    # launch and detach. With no pid recorded, `progress` found nothing behind
+    # the run and printed "NO LOOP … It was interrupted rather than finished"
+    # at a run that was mid-INTERPRET and fine. The pid is what turns that into
+    # the true statement, and the `finally` below is what stops it becoming the
+    # opposite lie once this process is gone.
+    detached.record_pid(root)
     try:
         inventory = survey(root)
         # Probed fresh every run and handed to both preamble calls: the first
@@ -423,6 +432,15 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"\nrun ended: {status}")
         return 0 if status == "goal_verified" else 1
     finally:
+        # Only if it is still *ours*. On the detach path `detached.start` has
+        # replaced it with the child's pid and the child is the run; deleting
+        # that would put the report straight back where it started. On every
+        # other exit — an attached run finishing, a refused PLAN, a crash in
+        # the preamble — this process was the only thing behind the run, and a
+        # pid file that outlives it makes `progress` report DEAD at a run that
+        # merely stopped. A SIGKILL leaves the record standing, which is the
+        # one case where DEAD is exactly right.
+        detached.clear_pid(root)
         try:
             conn.close()
         except Exception:  # noqa: BLE001 - already closed on the detach path
