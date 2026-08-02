@@ -35,6 +35,18 @@ from all of the above: it alerts and the run continues. ``run_ceiling`` reads
 what the operator set, ``ceiling_observed`` counts the run so far in that
 unit, and ``RunCeiling.multiple_reached`` does the arithmetic — no write, no
 stop. ``lifecycle.check_run_ceiling`` owns the ``ceiling.alert`` it produces.
+
+**Every bound here is about the work, and none of them is about the machine.**
+Dollars, wall-clock, attempts, iterations: each is set or derived when the run
+is created and each measures what the run is spending. What the box has is
+`capacity.py`, it is a reading rather than a setting, and it is deliberately
+not in this module and not in §3's table. The distinction is the one SPEC.md
+§5 rests on: a ceiling is what makes an unbounded open run safe to walk away
+from, and it does that by watching spend, which means it is silent about a run
+that is inside its budget and about to be killed by the OOM killer. If a bound
+in this file is ever made to read memory, or capacity ever grows the power to
+end a run, the vocabulary has collapsed and the guarantee each one offers has
+quietly become the weaker of the two.
 """
 
 from __future__ import annotations

@@ -72,10 +72,19 @@ PARTS_DIRNAME = "parts"
 # whole add+commit so no other item can stage between our add and our commit.
 COMMIT_LOCK = threading.RLock()
 
-# Ceiling on concurrent items. Not a throughput knob: each parallel item is a
-# whole `claude -p` session on the delegate path, so this bounds how much of
-# the subscription one run can be spending at once, and how many failures an
-# operator has to read at the same time.
+# Default limit on concurrent items. Not a throughput knob: each parallel item
+# is a whole `claude -p` session on the delegate path, so this bounds how many
+# sessions one run has open at once, and how many failures an operator has to
+# read at the same time.
+#
+# Not called a ceiling, and not one. SPEC.md §5's ceiling is spend, it is what
+# the operator sets to make an unbounded open run safe to walk away from, and
+# it alerts rather than stops (`bounds.py`). This is a count of work the
+# planner authored, it is then narrowed by what the machine can take
+# (`capacity.affordable_workers`, below), and neither of those is money. Three
+# different bounds meet in this one dispatch and reading any of them as the
+# others is how an operator ends up believing a run inside its budget is a run
+# with room to work in.
 DEFAULT_MAX_PARALLEL = 4
 
 
