@@ -165,8 +165,19 @@ def _set_state(
     *,
     reason: str,
     sets: dict | None = None,
+    extra: dict | None = None,
 ) -> None:
     """The one state writer: validate the edge, update, emit item.state_changed.
+
+    ``extra`` is merged into the emitted event's ``data`` beside the three
+    keys SCHEMA.md §3 declares for this type. It carries `landing`, which
+    PARALLEL-BUILD.md stage 2's M1 counts and which §3's rule 3 requires be a
+    field rather than a phrase inside ``reason``: a reader tells a landing that
+    conflicted from an ordinary failure by the key's presence, the same way
+    ``plan.frozen``'s ``growth`` key is told from PLAN's own freeze. It rides
+    an existing type deliberately: the ``type`` CHECK is generated from
+    ``db.EVENT_TYPES``, so a new one is a migration, and §3 has taken this
+    route twice already.
 
     ``claim_id``/``heartbeat_at`` are NULL unless ``state='running'`` (§1), so
     any edge leaving ``running`` clears them unless ``sets`` says otherwise.
@@ -214,7 +225,7 @@ def _set_state(
         item["run_id"],
         "item.state_changed",
         item_id=item["id"],
-        data={"from": frm, "to": to, "reason": reason},
+        data={"from": frm, "to": to, "reason": reason, **(extra or {})},
     )
     item["state"] = to
     item.update((k, v) for k, v in cols.items() if k in item)
@@ -732,6 +743,7 @@ def record_failure(
     error: str,
     default_max_retries: int = DEFAULT_MAX_RETRIES,
     transport_retries: int = 0,
+    landing: dict | None = None,
 ) -> str:
     """``verifying`` → ``failed``, then retry or trip the breaker; return new state.
 
@@ -739,6 +751,13 @@ def record_failure(
     parks as ``blocked(dependency)`` — the recoverable class (Hermes
     ``gave_up``), but promotion is counter-gated so it stays parked (#35072).
     The counter increments here and clears only in ``record_success``.
+
+    ``landing`` marks a failure that happened at a parallel batch's barrier,
+    with the phase that failed (``apply`` or ``verify``) and the files git
+    named. Present only when siblings' work was genuinely concurrent, so the
+    key's presence is the M1 signal and not merely a label on every failure.
+    It goes on the ``verifying`` → ``failed`` edge, which is the transition the
+    landing actually caused.
     """
     item = _require_verifying(conn, item_id)
     end_attempt(
@@ -758,6 +777,7 @@ def record_failure(
         "failed",
         reason=error,
         sets={"consecutive_failures": failures},
+        extra=None if landing is None else {"landing": landing},
     )
     limit = effective_max_retries(item["max_retries"], default_max_retries)
     if failures >= limit:

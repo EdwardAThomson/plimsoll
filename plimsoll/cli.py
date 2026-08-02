@@ -876,10 +876,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-parallel",
         type=int,
         default=1,
-        help="how many independent inquiry items may run at once (default 1)."
-        " PLAN marks items parallel; this is the operator's ceiling on how many"
-        " of them are actually in flight, because each one is a whole session"
-        " being billed at the same time.",
+        help="how many independent items may run at once (default 1). PLAN"
+        " marks items parallel; this is the operator's ceiling on how many of"
+        " them are actually in flight, because each one is a whole session"
+        " being billed at the same time. It is not the only bound: the machine"
+        " is re-read at every dispatch and narrows the batch further when"
+        " there is not memory for it, saying so on stderr when it does.",
     )
     run.add_argument(
         "--ceiling-unit",

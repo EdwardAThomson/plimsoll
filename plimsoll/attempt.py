@@ -392,14 +392,22 @@ class ItemAttempt:
             pass
         return state
 
-    def record_failure(self, error: str) -> str:
+    def record_failure(self, error: str, *, landing: dict | None = None) -> str:
         """An ordinary recorded failure, on the §3 breaker: retry from the last
         commit, then ``blocked`` with this error on the attempt row.
 
-        The four callers — a non-zero verify, a refused tick, and both halves
-        of the doc audit — differ only in what they put in ``error``, and all
-        four park through ``park_recorded`` at the same instant they record,
-        so the stamp on BLOCKED.md is the one the attempt row carries.
+        The callers (a non-zero verify, a refused tick, both halves of the doc
+        audit, and a landing that would not apply) differ only in what they
+        put in ``error``, and all of them park through ``park_recorded`` at the
+        same instant they record, so the stamp on BLOCKED.md is the one the
+        attempt row carries.
+
+        ``landing`` is PARALLEL-BUILD.md stage 2's M1 detail, passed straight
+        through to the ``item.state_changed`` event; see `queue.record_failure`
+        for why it is a field on an existing type rather than a type of its
+        own. It changes nothing about how the failure is treated: a conflicted
+        landing rides the same §3 breaker as any other failed verify, which is
+        the whole reason design C could be built without inventing a state.
         """
         at = self.beat_now()
         return self.park_recorded(
@@ -411,6 +419,7 @@ class ItemAttempt:
                 now=at,
                 error=error,
                 transport_retries=self.transport,
+                landing=landing,
             ),
             at=at,
         )

@@ -269,6 +269,7 @@ def run_item(
     sleep: Callable[[float], None] = time.sleep,
     executor: Executor | None = None,
     clock: Callable[[], int] | None = None,
+    landing: isolation.LandingOrder | None = None,
 ) -> str:
     """Drive one ready item through the three steps; return its final state.
 
@@ -311,6 +312,36 @@ def run_item(
     apply-and-verify mechanic every later stage depends on is exercised
     serially, at ``max_parallel=1``, where exactly one item is in flight, the
     base never moves and no conflict is possible by construction.
+
+    **``landing``: the barrier the work/land split was cut for**
+    (PARALLEL-BUILD.md stage 2). ``None`` is the serial case and every line
+    below behaves as it did at stage 1. Given a `isolation.LandingOrder`, this
+    item is one of a batch whose work phases are running at the same time, and
+    the whole of everything that touches the run root (the apply, the verify,
+    the gate, the DEVLOG entry, the commit, the scope diff) happens between
+    ``wait_for_turn`` and the ``release`` in the ``finally`` below. That is
+    what makes the verify's *cd into the run root* safe: while an item holds
+    the barrier, no sibling is applying, committing, resetting or running a
+    verify there, and the siblings that are still working are working inside
+    ``.plimsoll/worktrees/``, which the run root's own git ignores.
+
+    Two things the barrier obliges that the serial path does not:
+
+    - **A landing that does not commit rolls the run root back to HEAD**
+      before releasing. Otherwise the failed item's applied-but-unverified
+      diff is still lying in the tree when the next item lands on top of it,
+      and that item's ``git add -A`` commits it under the wrong item's name.
+      The reset is the one `reset_worktree` already performs before a retry,
+      moved to the point where "next" means a different item rather than the
+      next attempt of this one.
+    - **A transport-exhausted abandon does not land its partial work.** SPEC.md
+      §4's resume is the model's written work surviving to the next attempt,
+      and at stage 1 that is achieved by landing it into the run root
+      uncommitted. In a batch that same uncommitted work would be swept into
+      the *next sibling's* commit, and an item committing another item's
+      abandoned, unverified half-work under its own name is a worse outcome
+      than one lost model session. So a gated abandon restarts rather than
+      resumes, and says so.
 
     Every one of those that parks the item re-renders BLOCKED.md through
     ``park_recorded`` before returning, so what an item is owed is legible
@@ -428,7 +459,9 @@ def run_item(
     if prior is not None and not _is_transport_abandon(*prior):
         # Scoped for a parallel item: `git reset --hard` here would delete
         # a sibling's in-flight work with no record it ever existed.
-        if item_scope is None:
+        if item_scope is not None:
+            isolation.reset_part(root, item_id)
+        elif landing is None:
             # Still the run root, and still for the same reason, but under the
             # work/land split what it discards is different: a previous
             # attempt's *landed* diff. An apply that succeeded and then failed
@@ -438,8 +471,11 @@ def run_item(
             # not outlive the attempt, and the new one is seeded from the tree
             # this line has just cleaned.
             reset_worktree(root)
-        else:
-            isolation.reset_part(root, item_id)
+        # In a batch this is `reset_batch_base`'s, done once by the driver
+        # before any worker started. Here it would be N concurrent
+        # `git reset --hard` calls in one tree, at the moment every sibling is
+        # reading that same tree to seed its worktree from: one item's retry
+        # would decide what another item's work is a diff against.
 
     # Toolchain preflight (SPEC.md §8, 1b-6): a verify naming an absent binary
     # can never pass, so park it exit-2-style now and spend zero executor
@@ -491,10 +527,22 @@ def run_item(
         if item_scope is not None
         else repo.open_work_tree(root, item_id)
     )
+    # Whether this call is inside the barrier, and how it ended. Both are read
+    # by the `finally` and both have to be right on the exception path too,
+    # which is why they are set before the `try` rather than inside it.
+    held_barrier = False
+    outcome: str | None = None
     try:
         state = _work_phase(att, work=work, executor=executor, pinned=pinned)
         if state is None:
-            return _land_phase(
+            if landing is not None:
+                queue.start_verifying(
+                    conn, path, item_id,
+                    reason=_landing_reason(landing, item_id),
+                )
+                landing.wait_for_turn(item_id, tick=control)
+                held_barrier = True
+            outcome = _land_phase(
                 att,
                 statement=statement,
                 work=work,
@@ -502,7 +550,10 @@ def run_item(
                 pinned=pinned,
                 item_scope=item_scope,
                 now=now,
+                gated=landing is not None,
             )
+            return outcome
+        outcome = state
         if state == "transport_exhausted":
             # SPEC.md §4, 1b-8: exhaustion abandons with release semantics and
             # the model's written work is the state the retry resumes. Under
@@ -514,8 +565,21 @@ def run_item(
             # ceiling trip, an exhausted credential and an empty extraction
             # all reset on retry today, and dropping the worktree is that
             # reset.
-            if work.isolated:
+            #
+            # Not in a batch, where landing it would leave one item's
+            # unverified half-work loose in the tree for the next sibling's
+            # `git add -A` to commit under its own name. Said out loud rather
+            # than dropped quietly: the next attempt restarts, and an operator
+            # reading `run.log` is owed the reason the resume did not happen.
+            if work.isolated and landing is None:
                 repo.transfer(root, root, work.seed, repo.content_tree(work.path))
+            elif work.isolated:
+                isolation.log(
+                    f"{item_id}: transport exhausted inside a parallel batch;"
+                    " this attempt's partial work is dropped rather than landed"
+                    " unverified beside a sibling's, so the next attempt"
+                    " restarts rather than resumes (SPEC.md §4)"
+                )
         return state
     finally:
         # Every ending gives the worktree back, including the ones already
@@ -526,6 +590,70 @@ def run_item(
         # a thing to accumulate.
         if work.isolated:
             repo.close_work_tree(root, item_id)
+        if landing is not None:
+            # Only an item that actually held the barrier may reset the run
+            # root: an item that ended in its work phase never touched it, and
+            # a `git reset --hard` from a parked sibling would land in the
+            # middle of whoever *is* holding it. Before the release, so the
+            # next item's apply starts from HEAD and not from this one's
+            # rejected diff.
+            if held_barrier and outcome != "done":
+                reset_worktree(root)
+            landing.release(item_id)
+
+
+def _landing_reason(landing: isolation.LandingOrder, item_id: str) -> str:
+    """What ``verifying`` means for this item: landing now, or queued to.
+
+    The operator's answer to "item 3 finished before item 1, so what is it
+    doing". It rides `queue.start_verifying`'s existing reason, which reaches
+    the ``item.state_changed`` event and `progress`'s alarm text, because a
+    wait that is only visible as a process not doing anything is the shape of
+    every hang this project has had to diagnose from the outside.
+    """
+    waiting = landing.pending_before(item_id)
+    if not waiting:
+        return "EXECUTE finished"
+    return (
+        f"EXECUTE finished; waiting at the landing barrier behind"
+        f" {len(waiting)} item(s): {', '.join(waiting)}"
+    )
+
+
+def reset_batch_base(
+    conn: sqlite3.Connection, root: Path, batch: list[str]
+) -> bool:
+    """Reset the run root to HEAD once, before a batch's workers start.
+
+    The batch's version of `run_item`'s per-attempt reset, and it exists
+    because that reset cannot be done per attempt any more. Every worker seeds
+    its worktree from the run root within moments of starting, so a retrying
+    item running ``git reset --hard`` in its own thread decides what its
+    siblings' diffs are measured against, and does it at a moment none of
+    them can see. Hoisted here it happens once, before any worktree is opened,
+    with nothing else running.
+
+    Only for items whose isolation is a worktree. A parallel *inquiry* item's
+    reset is `isolation.reset_part`, which is confined to its own directory
+    and is safe to run concurrently; that stays where it was.
+
+    Returns whether anything was reset, which is only of interest to a test:
+    a reset that never happens is indistinguishable from one that does when
+    the tree was already clean, and this is the mechanism that guarantees a
+    batch's first apply lands on the last commit.
+    """
+    for item_id in batch:
+        if isolation.is_parallel(conn, item_id):
+            continue
+        prior = conn.execute(
+            "SELECT outcome, error FROM attempt WHERE item_id = ?"
+            " AND ended_at IS NOT NULL ORDER BY seq DESC LIMIT 1",
+            (item_id,),
+        ).fetchone()
+        if prior is not None and not _is_transport_abandon(*prior):
+            reset_worktree(root)
+            return True
+    return False
 
 
 def _work_phase(
@@ -599,6 +727,7 @@ def _land_phase(
     pinned: PinnedContext,
     item_scope: Path | None,
     now: int,
+    gated: bool = False,
 ) -> str:
     """Apply, verify, gate, DEVLOG, commit, scope diff — in the real tree.
 
@@ -623,11 +752,53 @@ def _land_phase(
     did anyway (``test_committed_edit_survives_failed_retry_and_debris_does_not``
     drives an executor that commits in the run root), and at stage 2 a sibling
     landing first makes it the normal case.
+
+    ``gated`` says this landing holds a `isolation.LandingOrder`: the item is
+    one of a concurrent batch and `run_item` has already moved it to
+    ``verifying`` and waited its turn. Two things follow from it and nothing
+    else does: the state move is not repeated, and an apply that will not apply
+    is recorded with the detail M1 counts. Everything between here and the
+    commit is byte for byte the stage 1 tail, running in the same tree, with
+    the same whole-tree ``worktree_sha`` under the same gate, which is the
+    entire reason design C was chosen over B and D.
     """
     conn, path, root, item_id = att.conn, att.path, att.root, att.item_id
-    queue.start_verifying(conn, path, item_id, reason="EXECUTE finished")
+    if not gated:
+        queue.start_verifying(conn, path, item_id, reason="EXECUTE finished")
     if work.isolated:
-        repo.transfer(root, root, work.seed, repo.content_tree(work.path))
+        try:
+            repo.transfer(root, root, work.seed, repo.content_tree(work.path))
+        except repo.TransferConflict as exc:
+            # The tree moved under this item's work: a sibling landed first and
+            # touched the same lines. `git apply` is all-or-nothing, so the run
+            # root is exactly as it was and there is nothing to undo here.
+            #
+            # An ordinary recorded failure, which is the property that let this
+            # design be built without inventing a state: it rides
+            # `att.record_failure` onto the §3 breaker, the tree is already at
+            # the last commit, and the retry re-does this item's work from the
+            # new tip with the conflicting files named in its prior-attempt
+            # context. What is *not* rescued is this attempt's model session:
+            # the work is in a worktree that does not outlive the call, and
+            # landing it unverified is the corruption the barrier exists to
+            # prevent. §3 measured that cost as one item's model time and
+            # called it the same thing a failed verify costs today.
+            #
+            # PARALLEL-BUILD.md §5 says stage 2 may treat a conflict as an
+            # opaque verify failure and leave legibility to stage 3. Opaque is
+            # not the same as silent: without this it is a `CalledProcessError`
+            # out of a worker thread that takes the whole run with it.
+            paths = ", ".join(exc.paths) or "no file named by git"
+            return att.record_failure(
+                f"landing conflicted: this item's diff no longer applies to the"
+                f" run root, which moved while it worked ({paths}). git apply"
+                f" said: {str(exc).splitlines()[0] if str(exc) else 'nothing'}",
+                landing={
+                    "phase": "apply",
+                    "files": list(exc.paths),
+                    "detail": str(exc)[:400],
+                },
+            )
     # The item's footprint the instant before the harness runs anything of its
     # own in the tree. Everything that appears between here and the gate below
     # was created by a command *this process* ran, not by the item's agent:
@@ -656,7 +827,23 @@ def _land_phase(
             at=now,
         )
     if exit_code != 0:
-        return att.record_failure(f"verify failed ({exit_code}): {command}")
+        # In a batch this is the other half of M1's count, and the honest
+        # thing to say about it is that the harness cannot tell the two apart.
+        # A verify that fails after a *clean* apply may be an ordinary defect
+        # in this item's work, or it may be a semantic conflict (this item's
+        # change and a sibling's both applying and being wrong together), and
+        # nothing in the tree distinguishes them (§4.4). So the phase is
+        # recorded as what it is, ``verify``, rather than as a conflict, and
+        # the count is offered as a rate to judge a checklist by rather than
+        # as a diagnosis of any one item.
+        return att.record_failure(
+            f"verify failed ({exit_code}): {command}",
+            landing=(
+                None
+                if not gated
+                else {"phase": "verify", "files": [], "detail": command[:400]}
+            ),
+        )
 
     verdict = receipts.check_gate(
         conn, item_id, tree_sha=receipts.worktree_sha(root, item_scope)
@@ -715,7 +902,16 @@ def _land_phase(
         ),
     )
     try:
-        commit_step = executor.run_step(item_id, work.path, commit_payload)
+        # The run root, not ``work.path``. COMMIT is a land-phase step: the
+        # diff it is summarising is already applied here, the worktree it was
+        # written in is about to be given back, and a delegate runs its step
+        # with ``cwd=`` whatever this argument says (SPEC.md §16). Anything it
+        # wrote in the worktree would land after the transfer and be discarded
+        # without a word. It has no tools today, so nothing was being lost;
+        # what was wrong was that the only thing keeping it harmless was a fact
+        # about the tool table two modules away. Safe under stage 2 for the
+        # same reason the verify above it is: this runs inside the barrier.
+        commit_step = executor.run_step(item_id, root, commit_payload)
     except TransientBackendError as exc:
         # Still in 'verifying' — release accepts that too (the COMMIT step
         # runs there), and the passed verify's receipt survives the abandon.

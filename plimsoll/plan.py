@@ -139,8 +139,19 @@ EMIT_CHECKLIST_TOOL: dict[str, Any] = {
         "of them and merges their directories into the deliverable. That "
         "triage item is ordinary work: not parallel, and it is where the run "
         "output is assembled.\n"
-        "parallel is for inquiry only. A build item changes the shared tree, "
-        "so it is never parallel."
+        "A BUILD ITEM MAY BE PARALLEL, and must then declare a scope. It does "
+        "its work in a private checkout of the repository and its diff is "
+        "applied to the real tree afterwards, one item at a time in checklist "
+        "order, where its verify runs and its commit is made, so it writes "
+        "wherever the work requires and there is no parts/ directory in it. "
+        "The scope is what the run measures the item against, and an item "
+        "that will not say what it touches cannot be marked parallel: that is "
+        "refused here rather than downgraded. Two build items that will edit "
+        "the same lines of the same file are the case this costs something "
+        "for, because the second one's diff will not apply and it will redo "
+        "its work; being wrong about it is not dangerous, only slow. So "
+        "prefer parallel for build items whose scopes are disjoint, and "
+        "serialise the ones that share a file, saying so in the dep reason."
     ),
     "input_schema": {
         "type": "object",
@@ -955,11 +966,16 @@ def _build_checklist(args: dict[str, Any], mode: str, run_id: str) -> Checklist:
         _require(
             isinstance(parallel, bool), f"{where}: parallel must be true or false"
         )
+        item_scope = _parse_scope(raw, where)
         _require(
-            not (parallel and kind == "build"),
-            f"{where}: parallel is for inquiry items only — a build item changes"
-            " the shared tree, and one confined to parts/<id>/ has not built"
-            " anything. Drop parallel, or make it an inquiry item.",
+            not (parallel and kind == "build" and not item_scope),
+            f"{where}: parallel is for inquiry items only, unless the build item"
+            " says what it touches. A parallel build item does its work in its"
+            " own checkout and lands its diff at a barrier, so it is not"
+            " confined to parts/<id>/ and nothing about the run root bounds it;"
+            " the declared scope is the whole of what the run can measure it"
+            " against, and what makes its overreach reportable. Add scope, drop"
+            " parallel, or make it an inquiry item.",
         )
 
         dep_ids: list[str] = []
@@ -995,7 +1011,7 @@ def _build_checklist(args: dict[str, Any], mode: str, run_id: str) -> Checklist:
                 bears_on=bears_on.strip(),
                 deps=tuple(dep_ids),
                 verify=tuple(verifies),
-                scope=_parse_scope(raw, where),
+                scope=item_scope,
                 parallel=parallel,
                 dep_reasons=tuple(dep_reasons),
             )
@@ -1627,9 +1643,11 @@ def grow_frontier(
         _require(
             isinstance(parallel, bool), f"{where}: parallel must be true or false"
         )
+        grown_scope = _parse_scope(raw, where)
         _require(
-            not (parallel and kind == "build"),
-            f"{where}: parallel is for inquiry items only",
+            not (parallel and kind == "build" and not grown_scope),
+            f"{where}: parallel is for inquiry items only, unless the build item"
+            " declares a scope",
         )
 
         dep_ids: list[str] = []
@@ -1665,7 +1683,7 @@ def grow_frontier(
                 bears_on=bears_on.strip(),
                 deps=tuple(dep_ids),
                 verify=_parse_verifies(raw, where),
-                scope=_parse_scope(raw, where),
+                scope=grown_scope,
                 parallel=parallel,
                 dep_reasons=tuple(dep_reasons),
             )

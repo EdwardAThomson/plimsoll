@@ -787,6 +787,65 @@ def growth_so_far(conn: sqlite3.Connection, run_id: str) -> tuple[int, int]:
     return rounds, added
 
 
+def landing_failures(conn: sqlite3.Connection, run_id: str) -> tuple[int, int]:
+    """``(apply conflicts, post-apply verify failures)`` for this run.
+
+    PARALLEL-BUILD.md §4.3's M1, which is a measurement rather than a test:
+    *"a parallel build run whose conflict rate is high is a run whose checklist
+    was wrong, and that is information for the operator and for PLAN, not a
+    defect in the dispatcher. Without it, the first bad checklist will read as
+    the feature being broken."*
+
+    Read off the ``landing`` key on the ``item.state_changed`` events a failed
+    landing emits, which is present only for an item that failed while a
+    sibling's work was genuinely concurrent, so an ordinary serial verify
+    failure is not counted and the numbers mean what their names say. Matched
+    on the field, never on the reason text (SCHEMA.md §3, rule 3).
+
+    Counted per *attempt*, not per item: an item that conflicts twice conflicts
+    twice, and averaging it away would hide exactly the checklist this is meant
+    to expose.
+    """
+    apply_conflicts = verify_failures = 0
+    for (data,) in conn.execute(
+        "SELECT data FROM event WHERE run_id = ? AND type = 'item.state_changed'"
+        " ORDER BY seq",
+        (run_id,),
+    ):
+        landing = json.loads(data).get("landing")
+        if not landing:
+            continue
+        if landing.get("phase") == "apply":
+            apply_conflicts += 1
+        else:
+            verify_failures += 1
+    return apply_conflicts, verify_failures
+
+
+def landing_line(conn: sqlite3.Connection, run_id: str) -> str | None:
+    """The M1 line, or ``None`` when no item has ever landed at a barrier.
+
+    Silent on a serial run rather than reporting a zero, because a count that
+    is structurally zero teaches an operator that the line means nothing. On a
+    parallel run that had no conflicts it says so out loud, which is SCHEMA.md
+    §3's second rule: a check that found nothing must say it found nothing.
+    """
+    conflicted, failed = landing_failures(conn, run_id)
+    (gated,) = conn.execute(
+        "SELECT COUNT(*) FROM item WHERE run_id = ? AND parallel = 1 AND kind = 'build'",
+        (run_id,),
+    ).fetchone()
+    if not gated:
+        return None
+    if not (conflicted or failed):
+        return "parallel landings: none conflicted, none failed after applying"
+    return (
+        f"parallel landings: {conflicted} would not apply,"
+        f" {failed} failed their verify after applying"
+        " (a high rate is a checklist that put colliding items in one batch)"
+    )
+
+
 def _stale_suffix(state: str, alive: bool | None) -> str:
     """Mark a live-sounding state that no live process stands behind."""
     if alive is False and state in _LIVE_STATES:
@@ -820,11 +879,16 @@ def _render_closed(
     lines.append(f"items done/total: {done}/{len(items)}")
     current = [i for i in items if i["state"] in _LIVE_STATES]
     if current:
-        c = current[0]
-        lines.append(
-            f"current: #{c['ordinal']} {c['statement']}"
-            f"{_stale_suffix(c['state'], alive)}"
-        )
+        # Every live item, not the lowest-ordinal one. With a parallel batch
+        # in flight there are up to `--max-parallel` of them, and naming one
+        # tells an operator watching a four-worker run that three quarters of
+        # what is happening is not happening. `_stale_suffix` is per item
+        # because their states differ: one lands while the rest still work.
+        for c in current:
+            lines.append(
+                f"current: #{c['ordinal']} {c['statement']}"
+                f"{_stale_suffix(c['state'], alive)}"
+            )
     else:
         lines.append("current: none")
     nxt = [i for i in items if i["state"] == "ready"] or [
@@ -873,6 +937,9 @@ def _render_closed(
     retries = _transport_retry_summary(conn, run_id)
     if retries is not None:
         lines.append(f"transport retries: {retries}")
+    landings = landing_line(conn, run_id)
+    if landings is not None:
+        lines.append(landings)
     lines.append("")
 
     lines.extend(_last_commit_lines(git_root))
@@ -957,6 +1024,9 @@ def _render_open(
         lines.append("  nothing established yet")
     else:
         lines.append(f"  last result {_fmt_duration(now - last_ts)} ago")
+    landings = landing_line(conn, run_id)
+    if landings is not None:
+        lines.append(f"  {landings}")
     lines.append("")
 
     tallies = [f"{len(established)} established", f"{len(ruled_out)} ruled out"]

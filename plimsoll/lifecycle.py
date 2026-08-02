@@ -241,6 +241,7 @@ def _drive_batch(
     run_id: str,
     batch: list[str],
     drive: Callable[..., str],
+    landing: isolation.LandingOrder | None = None,
 ) -> list[str]:
     """Run a parallel batch to completion; return every item's final state.
 
@@ -254,43 +255,64 @@ def _drive_batch(
     its siblings mid-step would abandon work that was going fine and leave
     their attempts open. The batch is a scheduling decision, not a
     transaction.
+
+    ``landing`` is the barrier the batch's landings queue at, handed to every
+    worker so they queue at the *same* one (PARALLEL-BUILD.md stage 2). ``None``
+    keeps the pre-stage-2 behaviour for a batch of parallel inquiry items,
+    whose isolation is a part directory and whose commits are already scoped to
+    it: they have nothing to serialise, which is why they never needed a
+    barrier and why a batch is all of one kind (`isolation.parallel_batch`).
     """
+    # One connection per worker, opened here on the driver's thread rather
+    # than inside the worker. `db.reconnect` reads `PRAGMA database_list` off
+    # the *shared* connection to find the file, and N threads doing that at
+    # once against one `sqlite3.Connection` intermittently read back each
+    # other's statement: seen as ``cannot reconnect to an in-memory database``
+    # raised against a database that is on disk. Serialised by construction,
+    # since nothing is running yet when this line does, rather than by a lock,
+    # because the shared connection has no other concurrent reader to keep in
+    # step with once the reconnects are out of the workers.
+    connections = {item_id: db.reconnect(conn) for item_id in batch}
+
     def in_own_connection(item_id: str) -> str:
-        worker_conn = db.reconnect(conn)
-        try:
-            return drive(item_id, worker_conn)
-        finally:
-            worker_conn.close()
+        return drive(item_id, connections[item_id], landing)
 
     results: dict[str, str] = {}
-    with futures.ThreadPoolExecutor(max_workers=len(batch)) as pool:
-        submitted = {
-            pool.submit(in_own_connection, item_id): item_id for item_id in batch
-        }
-        for future in futures.as_completed(submitted):
-            item_id = submitted[future]
-            try:
-                results[item_id] = future.result()
-            except bounds.IterationBudgetExhausted:
-                raise
-            except Exception as exc:  # noqa: BLE001 - recorded, then re-raised
-                # One worker's crash must not vanish into a future nobody
-                # reads. Recorded against the run before it propagates, so the
-                # event stream shows which item died even if the traceback
-                # only names the driver.
-                append_event(
-                    conn,
-                    path,
-                    run_id,
-                    "item.state_changed",
-                    item_id=item_id,
-                    data={
-                        "from": "running",
-                        "to": "failed",
-                        "reason": f"worker raised: {type(exc).__name__}: {exc}",
-                    },
-                )
-                raise
+    try:
+        with futures.ThreadPoolExecutor(max_workers=len(batch)) as pool:
+            submitted = {
+                pool.submit(in_own_connection, item_id): item_id for item_id in batch
+            }
+            for future in futures.as_completed(submitted):
+                item_id = submitted[future]
+                try:
+                    results[item_id] = future.result()
+                except bounds.IterationBudgetExhausted:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - recorded, then re-raised
+                    # One worker's crash must not vanish into a future nobody
+                    # reads. Recorded against the run before it propagates, so
+                    # the event stream shows which item died even if the
+                    # traceback only names the driver.
+                    append_event(
+                        conn,
+                        path,
+                        run_id,
+                        "item.state_changed",
+                        item_id=item_id,
+                        data={
+                            "from": "running",
+                            "to": "failed",
+                            "reason": f"worker raised: {type(exc).__name__}: {exc}",
+                        },
+                    )
+                    raise
+    finally:
+        # Including the path where one worker raised and the pool's exit
+        # waited for the rest: every connection opened above is closed, or a
+        # long run leaks one file handle per item it ever dispatched.
+        for worker_conn in connections.values():
+            worker_conn.close()
     return [results[item_id] for item_id in batch]
 
 
@@ -520,8 +542,9 @@ def run_loop(
     a resume or an operator decision. Transport exhaustion (§4, 1b-8) exits like a pause —
     the backend outlived every backoff, so a tight re-claim here would spin
     against a dead backend; resuming when the weather clears is the
-    supervisor's call (§7), and the abandoned attempt's worktree survives
-    untouched for it.
+    supervisor's call (§7). What the abandoned attempt left is its written
+    work, landed in the run root and uncommitted, which is what the next
+    attempt seeds from; no worktree survives it (`repo.open_work_tree`).
 
     ``control_root`` is where ``.plimsoll/control`` lives — defaults to
     ``root``, the production layout; tests keep state beside the worktree.
@@ -714,7 +737,11 @@ def run_loop(
             # to the operator. Checked after the row fetch so a finished run
             # takes goal_verified above, never a pause.
             return "paused"
-        def drive(item_id: str, worker_conn: sqlite3.Connection | None = None) -> str:
+        def drive(
+            item_id: str,
+            worker_conn: sqlite3.Connection | None = None,
+            landing: isolation.LandingOrder | None = None,
+        ) -> str:
             return loop.run_item(
                 worker_conn if worker_conn is not None else conn,
                 path,
@@ -727,16 +754,39 @@ def run_loop(
                 sleep=sleep,
                 executor=executor,
                 clock=clock,
+                landing=landing,
             )
 
+        # `--max-parallel` is the operator's ceiling on the batch and
+        # `capacity.affordable_workers`, inside `parallel_batch`, is the
+        # machine's; they compose by taking the smaller, and the machine's
+        # answer is re-read here rather than at run start because a box that
+        # had room an hour ago may not now. The two never disagree in the sense
+        # of contradicting: the operator names a maximum, the machine names a
+        # maximum, and a batch that is under both is dispatched. What an
+        # operator does see is a narrowing they did not ask for, which is why
+        # `parallel_batch` logs it with the reading that caused it.
         batch = (
             isolation.parallel_batch(conn, run_id, limit=max_parallel)
             if max_parallel > 1
             else []
         )
+        # The barrier is per batch and belongs to the driver, not to an item:
+        # its whole content is who is ahead of whom, which is a fact about the
+        # batch. Build items land through it; parallel inquiry items are
+        # already confined to their own directories and land nothing.
+        order = (
+            isolation.LandingOrder(batch)
+            if batch and not isolation.is_parallel(conn, batch[0])
+            else None
+        )
+        if order is not None:
+            # Once, here, with nothing else running. See `loop.reset_batch_base`
+            # for why this cannot be each worker's own business any more.
+            loop.reset_batch_base(conn, root, batch)
         try:
             if batch:
-                states = _drive_batch(conn, path, run_id, batch, drive)
+                states = _drive_batch(conn, path, run_id, batch, drive, order)
             else:
                 states = [drive(row[0])]
         except bounds.IterationBudgetExhausted:
