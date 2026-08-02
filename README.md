@@ -53,16 +53,29 @@ python -m plimsoll.watcher ./target --run-id r_... --notify-cmd '...'
 
 ## Why it exists
 
-`plasma-fractal` built a real, governed, two-lane RAG demo essentially unattended
-— 22 of 24 checklist items, verified against live infrastructure rather than
-asserted. It also spent **44.7% of its budget on inter-node coordination during a
-run with no other nodes**, cached a "no Docker" finding for eleven hours after
-Docker was installed (~$77 of elaborate workarounds), and shipped no way to see
-what it was doing.
+An agent that reports success is not evidence of success. The loop is a weekend
+of work; the discipline is not, and the discipline is the whole point:
 
-The loop is a weekend of work. The discipline is not, and fractal's is good — the
-rule *"no box is ticked on a verification that did not happen"* held for 28
-iterations under budget pressure. This project keeps that and fixes the rest.
+- **A tick is earned or it does not exist.** An item is done when a verify
+  command exits 0 against the tree that item produced, recorded with the tree's
+  hash. Nothing a model says moves an item's state.
+- **A verification that has never failed is not evidence.** Every check on a
+  build item ships a negative control, proving it can fail, and the control is
+  run.
+- **A claim without a record is not a claim.** Findings carry the command, its
+  real output and its exit status. Corrections are appended, never overwritten,
+  so what the project believed and when stays readable.
+- **A run nobody can see failing is the one unacceptable outcome.** An
+  unattended run supervises itself and says so out of band.
+
+Prior art was surveyed rather than guessed at: `~/Projects/agent-reviews` holds
+code-level reviews of 23 open-source agents, cited inline in `SPEC.md` as
+`[agent]`, and `DESIGN-DEBT.md` records twenty axes where a reviewed agent does
+something better, five of them outright gaps. Running one of those agents on a
+real project supplied a set of concrete data points, in
+`notes/fractal-assessment.md`, on what unattended work actually costs and where
+it goes wrong. Data points, not the reason: the argument above is what this is
+built to test.
 
 ## Related, outside this directory
 
