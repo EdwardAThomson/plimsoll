@@ -21,6 +21,36 @@ one prompt in, a working CLI out, unattended, `goal_verified` on 7 of 7 items
 | `notes/fractal-assessment.md` | the primary input: 28 iterations, $272.75, one real project |
 | `notes/first-real-run.md` | the first two real runs, what killed one and what fixed it |
 
+## Running one unattended
+
+```
+plimsoll run ./target --prompt "build the thing" --detach \
+    --notify-cmd 'ntfy publish my-topic'
+```
+
+`--detach` returns immediately and the run survives the terminal. It also
+starts a watcher (`plimsoll/watcher.py`) beside the loop, because a run
+nobody can see failing is the one unacceptable outcome (`SPEC.md` §7):
+
+- alerts land in `target/.plimsoll/alerts.jsonl`, one JSON line each, with no
+  configuration. `--notify-cmd` is optional and gets the same line on stdin,
+  so ntfy, mail or a script is a shell snippet away.
+- it alerts on `FAIL`, `STALL`, `BLOCKED` (sticky), `EXHAUSTED` (the queue
+  has nothing runnable and will not have, unaided), `ENDED`, `SILENT` (no
+  event at all within the TTL) and `UNREADABLE` (it cannot see, which is
+  never reported as quiet).
+- it beats into `target/.plimsoll/watcher.jsonl`, so something can watch the
+  watcher; and it exits when the loop it watches does.
+
+`plimsoll resume ./target` restarts a halted run's loop, and watches it the
+same way. To watch a run you started some other way:
+
+```
+python -m plimsoll.watcher ./target --run-id r_... --notify-cmd '...'
+```
+
+`plimsoll progress ./target` is the pull-side view of the same state.
+
 ## Why it exists
 
 `plasma-fractal` built a real, governed, two-lane RAG demo essentially unattended

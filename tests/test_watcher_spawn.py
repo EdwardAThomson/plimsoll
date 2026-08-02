@@ -1,7 +1,7 @@
 """Starting the watcher: the edge that never existed (run r_8d33e3b4185c).
 
-`plimsoll/watcher.py` has been complete since core-plan #17 — six alert
-kinds, its own heartbeat, pluggable delivery, a full test file — and nothing
+`plimsoll/watcher.py` has been complete since core-plan #17 (six alert
+kinds, its own heartbeat, pluggable delivery, a full test file) and nothing
 ever started it. No run launched it, `--detach` did not spawn it, and no
 document told an operator to. So on 2026-08-02 run r_8d33e3b4185c exhausted
 its queue at 01:40 with one item parked and five behind it, and the operator
@@ -53,7 +53,7 @@ EXHAUSTED_DATA = {
 
 
 def _kill(pid: int | None) -> None:
-    """SIGKILL and (when it is our direct child) reap — never leak a watcher."""
+    """SIGKILL and (when it is our direct child) reap: never leak a watcher."""
     if pid is None:
         return
     with contextlib.suppress(ProcessLookupError):
@@ -77,7 +77,7 @@ def _child_env() -> dict[str, str]:
 
 
 def _wait_until(predicate, *, timeout_s: float = 30.0, interval_s: float = 0.05):
-    """Bounded deadline poll — never a bare sleep as an assertion."""
+    """Bounded deadline poll: never a bare sleep as an assertion."""
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         result = predicate()
@@ -235,8 +235,8 @@ class TestDetachStartsAWatcher:
 
         A supervisor that can take the workload down with it is worse than no
         supervisor, so an unspawnable watcher is reported and the run carries
-        on. The failure is injected at the real `Popen` — `start_watcher`
-        itself is not stubbed — so this exercises the actual guard rather
+        on. The failure is injected at the real `Popen` (`start_watcher`
+        itself is not stubbed), so this exercises the actual guard rather
         than a stand-in for it.
         """
         monkeypatch.setattr(detached, "start", lambda *a, **k: 424242)

@@ -31,15 +31,14 @@ SPEC.md §7's alert set (``BLOCKED(sticky)``) still says what it means. A
 dependency block is the recoverable class: `queue.promote_ready` clears it as
 soon as the dependency lands, so alerting on each one would fire on healthy
 runs, and "an alarm that shows on healthy runs is wallpaper within a day"
-(`progress._alarms`). The dependency block that is *not* recoverable — the
-breaker's park at the retry limit (`queue.record_failure`), which
-`promote_ready` refuses to promote while the counter is at the limit — is
+(`progress._alarms`). The dependency block that is *not* recoverable, the
+breaker's park at the retry limit (`queue.record_failure`) which
+`promote_ready` refuses to promote while the counter is at the limit, is
 already alerted twice over without a new kind: at its cause, because the item
 passes through ``failed`` first and that is ``FAIL``; and at its consequence,
 because a park that leaves nothing runnable is exactly what emits
 ``run.exhausted``. The condition that matters is a block still standing when
 the queue has nothing else to do, and that condition has its own event.
-
 
 The watcher emits its own liveness proof so something can watch the watcher.
 It cannot use ``append_event`` (that needs the database connection it is
@@ -68,7 +67,7 @@ writing ``run.ended``: an exhausted run stays open by design and its loop
 process simply exits, as do ``paused``, ``budget_exhausted`` and a SIGKILL.
 So the watcher also watches the loop's pid (``detached.pid_alive``, which
 counts a zombie as dead) and, on the first pass where it is gone, scans once
-more — the loop is dead, so the stream is final — delivers, and exits. A
+more (the loop is dead, so the stream is final), delivers, and exits. A
 supervisor left running for days against a corpse is its own false signal.
 """
 
@@ -115,8 +114,8 @@ WATCHER_STREAM_ID = "watcher"
 # One alert per line, the same JSONL the two event streams use, and named for
 # what it holds rather than for who wrote it: `events.jsonl` is the run's,
 # `watcher.jsonl` is the watcher's liveness, `alerts.jsonl` is what was
-# raised. It is deliberately not an event stream — an alert has no `seq` and
-# no place in the run's ordering, and `read_events` would rightly refuse it —
+# raised. It is deliberately not an event stream: an alert has no `seq` and
+# no place in the run's ordering, and `read_events` would rightly refuse it,
 # so it does not join `.plimsoll/`'s two validated streams.
 ALERTS_FILENAME = "alerts.jsonl"
 
@@ -487,8 +486,8 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="the loop process to outlive by exactly one scan: when it is"
         " gone, scan a final time (the stream is now final), deliver, and"
-        " exit. A run can end without writing run.ended — an exhausted run"
-        " stays open by design — so ENDED alone would leave a watcher"
+        " exit. A run can end without writing run.ended (an exhausted run"
+        " stays open by design), so ENDED alone would leave a watcher"
         " running for days against a dead run",
     )
     parser.add_argument(

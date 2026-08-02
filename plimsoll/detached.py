@@ -36,8 +36,8 @@ a spawn failure is reported and returns ``None``, because a supervisor that
 takes the workload down with it is worse than no supervisor. And it never
 outlives the run: the loop's pid goes to ``--until-pid`` (see
 ``watcher.main``), since a run can end without ever writing ``run.ended``.
-It is also never given the lock fd — ``Popen`` closes what it is not handed
-— because the flock must live exactly as long as the loop, and a watcher
+It is also never given the lock fd (``Popen`` closes what it is not handed),
+because the flock must live exactly as long as the loop, and a watcher
 holding a copy would refuse the next ``start`` after the loop had died.
 """
 
@@ -88,7 +88,7 @@ def log_path(root: str | Path) -> Path:
 
 
 def watcher_log_path(root: str | Path) -> Path:
-    """The watcher child's stdout/stderr — its own file, not the loop's.
+    """The watcher child's stdout/stderr: its own file, not the loop's.
 
     Separate because the two answer different questions and are read at
     different times: ``run.log`` is what the run did, ``watcher.log`` is
@@ -279,9 +279,9 @@ def start_watcher(
     here is reported on stderr and the run carries on unwatched, which is
     strictly what every run before this did.
 
-    Spawned exactly as the loop child is — absolute interpreter, new session
+    Spawned exactly as the loop child is (absolute interpreter, new session
     so no terminal's SIGHUP reaches it, stdio appended to a log under
-    ``.plimsoll/`` — with one difference: no ``pass_fds``. The run lock must
+    ``.plimsoll/``), with one difference: no ``pass_fds``. The run lock must
     live for exactly the loop's lifetime, and a watcher holding an inherited
     copy of that fd would keep refusing ``start`` after the loop had died.
     """
