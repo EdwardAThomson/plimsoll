@@ -588,6 +588,31 @@ and says so, rather than presenting a thin check as a full one.
 > of what it actually detects. If a future run ever plans from inside a
 > supervised process, that is the change that earns the alert.
 
+> **Amendment, 2026-08-02.** `run.started` carries an eighth key, `capacity`,
+> and the row above is left as it stood so the growth is legible — the same
+> form the `verify.amended` note uses, and the reason this is a note rather
+> than a rewritten row. Kept a separate note from `plan.refused`'s above for
+> the same reason the two are separate keys: they landed on the same day from
+> different work and share nothing, and one note covering both would have a
+> heading that describes neither.
+>
+> `capacity` is `capacity.Capacity.pinned()` — `memory_available_mb`,
+> `memory_probe`, `cpus`, `cpu_probe`, `worker_memory_mb`,
+> `worker_memory_measured`, `headroom_mb`. Both readings and both constants,
+> because the reader's question is "was this run throttled" and a reading alone
+> does not answer it: whether 2000 MiB was tight depends on what a worker was
+> assumed to want and what was held back. `worker_memory_measured` is false
+> today and says so in the record rather than only in a comment.
+>
+> It is the machine as probed at run start, recorded so a throttled run can be
+> told apart afterwards from one that was not, and it is a record rather than
+> an input: every narrowing decision re-probes (`capacity.affordable_workers`),
+> so nothing downstream reads this key. It sits beside `ceiling` and is
+> deliberately not one — a ceiling is spend the operator chose and bounds the
+> run, capacity is the machine nobody chose and bounds nothing. Pinned exactly
+> once by `lifecycle._emit_run_started_once`, so a resumed run keeps its first
+> reading rather than gaining a second.
+
 Three rules, each from a bug in the source notes:
 
 1. **Every alerting condition has an event.** The watcher reads this file and
