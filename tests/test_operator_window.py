@@ -34,6 +34,7 @@ from plimsoll import lifecycle, queue
 from plimsoll.db import open_db
 from plimsoll.events import append_event, events_path
 from plimsoll.faux_backend import FauxBackend
+from plimsoll.interpret import render_stamp
 from plimsoll.progress import render_progress
 
 RUN_ID = "r_1234567890ab"
@@ -210,3 +211,128 @@ class TestExhaustionCurrency:
             conn, path, RUN_ID, end_reason="operator_stopped", now=NOW + 10
         )
         assert "EXHAUSTED" not in render_progress(conn, now=NOW + 3600)
+
+
+# The BLOCKED.md this repository has carried since 2026-07-29, near enough:
+# unstamped, and therefore human-authored and read-only under SCHEMA.md §2.
+# Every clone plimsoll drives starts with this file already in the tree.
+INHERITED = """\
+# Blocked
+
+## Item 6 — Live backend smoke
+
+- **Status:** built; `scripts/smoke_live.sh` executed 2026-07-29 and exited
+  **2** (preconditions unmet). Not ticked.
+- **Owed:** an Anthropic API key on this machine.
+"""
+
+
+class TestWhoseBlockedFile:
+    """A report the run did not write is never handed over as the run's own."""
+
+    def test_control_a_stale_inherited_report_is_not_offered_as_ours(self, env):
+        """r_6323a6e98c87: the clone's own BLOCKED.md, presented as the run's.
+
+        The file is the one every clone of this repository starts with, and
+        the writer correctly leaves it alone (it carries no stamp, so it is an
+        operator's document). The reader did not: the banner said "See
+        BLOCKED.md" and sent the operator to a 2026-07-29 note about an API
+        key that had nothing to do with this run.
+
+        Against the pre-fix code the first assertion fails. The rest are what
+        the operator should have been given instead, and none of it needs the
+        file: the parked item and its reason come out of the database, which
+        is authoritative over BLOCKED.md in any case (SCHEMA.md §2).
+        """
+        conn, path, root = env
+        (root / "BLOCKED.md").write_text(INHERITED, encoding="utf-8")
+        _exhaust(conn, path, root)
+        # Untouched, as it should be: the writer's refusal is not in question.
+        assert (root / "BLOCKED.md").read_text(encoding="utf-8") == INHERITED
+
+        report = render_progress(conn, now=NOW + 3600, git_root=str(root))
+        assert "See BLOCKED.md." not in report
+        assert "no provenance stamp" in report
+        assert "write AXES.md" in report
+        assert "retry limit reached (2/2)" in report
+        assert "1 item(s) wait on those." in report
+
+    def test_a_report_this_run_wrote_is_handed_over_normally(self, env):
+        """The direction that must not move, and the reason the check is on
+        the stamp's run id rather than on the file's existence. A run that
+        wrote its own report has the one artifact that survives an unreadable
+        database, and burying it under a caveat would cost more than the
+        stale-file problem does.
+
+        Written to touch nothing the fix added, so it is green on both sides
+        of it: what it pins is that the fix changed nothing here.
+        """
+        conn, path, root = env
+        _exhaust(conn, path, root)
+        report = render_progress(conn, now=NOW + 3600, git_root=str(root))
+        assert "See BLOCKED.md." in report
+        assert "no provenance stamp" not in report
+
+    def test_a_report_stamped_by_another_run_is_refused_and_named(self, env):
+        """r_8d33e3b4185c's clone carried a BLOCKED.md dated four minutes
+        before the run started.
+
+        A stamped file is not thereby ours. BLOCKED.md is a rendering that
+        lives in the worktree, and SCHEMA.md §3 says outright what happens to
+        it: "a retry's worktree reset reverts the file". A committed BLOCKED.md
+        from whatever run produced the clone can therefore come back after we
+        have written our own, so the reader checks the stamp it finds rather
+        than the stamp it expects to find.
+        """
+        conn, path, root = env
+        _exhaust(conn, path, root)
+        (root / "BLOCKED.md").write_text(
+            render_stamp("r_8d33e3b4185c", "2026-08-01T21:56:00Z") + "\n# Blocked\n",
+            encoding="utf-8",
+        )
+        report = render_progress(conn, now=NOW + 3600, git_root=str(root))
+        assert "See BLOCKED.md." not in report
+        assert "written by run r_8d33e3b4185c at 2026-08-01T21:56:00Z" in report
+        assert "write AXES.md" in report
+
+    def test_an_absent_report_is_said_to_be_absent(self, env):
+        """`write_blocked` can be refused, and a monitor that says "see the
+        file" about a file that is not there is the same failure in a quieter
+        form."""
+        conn, path, root = env
+        _exhaust(conn, path, root)
+        (root / "BLOCKED.md").unlink()
+        report = render_progress(conn, now=NOW + 3600, git_root=str(root))
+        assert "See BLOCKED.md." not in report
+        assert "this run wrote no BLOCKED.md" in report
+
+    def test_without_a_root_nothing_is_vouched_for(self, env):
+        """`_header` omits the last-commit and liveness lines rather than
+        guessing at them; the same applies here. There is no file to read, so
+        there is no file to recommend."""
+        conn, path, root = env
+        _exhaust(conn, path, root)
+        report = render_progress(conn, now=NOW + 3600)
+        assert "See BLOCKED.md." not in report
+        assert "was not checked: no run root was given" in report
+        assert "write AXES.md" in report
+
+    def test_a_block_reason_cannot_overrun_the_banner(self, env):
+        """Block reasons carry the failing verify verbatim, and this one is
+        printed into a banner rather than into a fenced document. It is
+        clipped and wrapped, so a heredoc cannot push the rest of the report
+        off the screen — the concern `render_blocked_body` fences for, in the
+        one place fencing is not available."""
+        conn, path, root = env
+        _exhaust(conn, path, root)
+        (root / "BLOCKED.md").unlink()
+        with conn:
+            conn.execute(
+                "UPDATE item SET block_reason = ? WHERE id = ?",
+                ("verify failed:\n" + "x" * 400 + "\n## Parked\n", PARKED),
+            )
+        report = render_progress(conn, now=NOW + 3600, git_root=str(root))
+        assert "## Parked" not in report
+        assert "x" * 200 not in report
+        owed = [line for line in report.split("\n") if line.startswith("    - ")]
+        assert owed and max(len(line) for line in owed) <= 88

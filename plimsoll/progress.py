@@ -34,7 +34,7 @@ import textwrap
 import time
 from datetime import UTC, datetime
 
-from plimsoll import detached, safety
+from plimsoll import blocked, detached, safety
 from plimsoll.db import db_path, open_db
 from plimsoll.events import events_path
 from plimsoll.executor import DELEGATE_STEP_TIMEOUT_S
@@ -242,7 +242,12 @@ def loop_liveness(run: sqlite3.Row, root: str, now: float) -> tuple[bool, str]:
     return True, f"running (pid {pid}, last heartbeat {_fmt_duration(age)} ago)"
 
 
-def _alarms(conn: sqlite3.Connection, run: sqlite3.Row, alive: bool | None) -> list[str]:
+def _alarms(
+    conn: sqlite3.Connection,
+    run: sqlite3.Row,
+    alive: bool | None,
+    root: str | None = None,
+) -> list[str]:
     """The conditions that mean "stop reading and do something", first.
 
     Everything else in this report is a description. These are the two states
@@ -275,7 +280,7 @@ def _alarms(conn: sqlite3.Connection, run: sqlite3.Row, alive: bool | None) -> l
             f" of {data.get('items_total')} done, blocked on {names},"
             f" {data.get('waiting_on_blocked')} item(s) waiting on those."
         )
-        lines.append("  Nothing further happens unaided. See BLOCKED.md.")
+        lines += _what_is_owed(conn, run, root)
 
     stalled = conn.execute(
         "SELECT data FROM event WHERE run_id = ? AND type = 'stall.detected'"
@@ -301,6 +306,59 @@ def _alarms(conn: sqlite3.Connection, run: sqlite3.Row, alive: bool | None) -> l
             " behind it. It was interrupted rather than finished."
         )
     return [*lines, ""] if lines else []
+
+
+def _what_is_owed(
+    conn: sqlite3.Connection, run: sqlite3.Row, root: str | None
+) -> list[str]:
+    """Where to read what the run is owed — or why the file at the root is not it.
+
+    This line used to be one sentence: "Nothing further happens unaided. See
+    BLOCKED.md." It named a path and vouched for nothing. Run r_6323a6e98c87
+    exhausted its queue and was sent to the BLOCKED.md its clone inherited
+    from this repository, written 2026-07-29, about a different run wanting an
+    API key. The banner is the loudest thing this report prints, and it was
+    pointing at someone else's problem.
+
+    So the file is vouched for or it is not offered. `blocked.foreign_report`
+    reads the §2 stamp, and when the answer is "not ours" the report says
+    which file, why, and then the thing that was always available without any
+    file at all: the parked items and their reasons, out of the database that
+    is authoritative over BLOCKED.md anyway (SCHEMA.md §2 — SQLite is
+    authoritative and the file is a rendering).
+
+    With no root there is nothing to probe, so nothing is vouched for. The
+    same choice `_header` makes about the last-commit and liveness lines:
+    omitted rather than guessed.
+    """
+    lines = ["  Nothing further happens unaided."]
+    if root is None:
+        why = (
+            f"{blocked.BLOCKED_FILENAME} was not checked: no run root was given,"
+            " so nothing here can say whether the file at one is this run's"
+        )
+    else:
+        why = blocked.foreign_report(root, run["id"])
+    if why is None:
+        lines[0] += f" See {blocked.BLOCKED_FILENAME}."
+        return lines
+    lines += _wrap(f"{why}. What this run itself is owed:", "  ")
+    parked = blocked.blocked_items(conn, run["id"])
+    if not parked:
+        # Not an omission: an exhausted queue with nothing parked is a real
+        # and confusing state, and saying so beats printing an empty list.
+        return [*lines, "    nothing is parked — the queue emptied some other way"]
+    for item in parked:
+        reason = _clip(item["block_reason"] or "no reason recorded", CLAIM_PREVIEW_CHARS, False)
+        lines += _wrap(
+            f"#{item['ordinal']} {item['statement']} ({item['state']}): {reason}",
+            "    - ",
+            "      ",
+        )
+    waiting = blocked.waiting_on_blocked(conn, run["id"])
+    if waiting:
+        lines.append(f"    {len(waiting)} item(s) wait on those.")
+    return lines
 
 
 def _stall_is_current(conn: sqlite3.Connection, run_id: str) -> bool:
@@ -561,7 +619,7 @@ def _render_closed(
     full: bool = False,
 ) -> str:
     run_id = run["id"]
-    lines = _alarms(conn, run, alive) + _header(run, git_root, now, full)
+    lines = _alarms(conn, run, alive, git_root) + _header(run, git_root, now, full)
     lines.append("")
 
     items = _rows(
@@ -665,7 +723,7 @@ def _render_open(
     # No done/total, no percentage, no estimate anywhere in this rendering:
     # the denominator is invented by the thing being measured (SPEC §7).
     run_id = run["id"]
-    lines = _alarms(conn, run, alive) + _header(run, root, now, full)
+    lines = _alarms(conn, run, alive, root) + _header(run, root, now, full)
 
     # Superseded findings are excluded from both lists rather than rendered
     # twice. The operator's window must show what the run currently holds

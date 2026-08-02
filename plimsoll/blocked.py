@@ -183,6 +183,57 @@ def _indent(text: str) -> list[str]:
     return [f"  {line}" if line else "" for line in text.split("\n")]
 
 
+def foreign_report(root: str | Path, run_id: str) -> str | None:
+    """Why ``<root>/BLOCKED.md`` is not this run's report, or None if it is.
+
+    The writer below has always refused to overwrite a file it did not stamp;
+    what nothing did was stop a *reader* offering that file as this run's.
+    Every tree plimsoll drives is a clone of a repository that may already
+    carry a BLOCKED.md, and this repository carries one. Run r_6323a6e98c87
+    exhausted its queue and `progress` sent the operator to the inherited
+    file: last written 2026-07-29, about a different run, on a different day,
+    wanting an API key that had nothing to do with anything r_6323a6e98c87
+    was doing. Nothing marked it stale and nothing said whose it was.
+    Run r_8d33e3b4185c hit the same thing with a file dated four minutes
+    before it started.
+
+    The stamp is the whole mechanism (SCHEMA.md §2) and it is already written
+    on everything we generate, so the check is: parse it, and require the run
+    id in it to be ours. Absent stamp means human-authored, which means not
+    ours; a stamp naming another run means not ours either, and both are
+    reported with what they actually are rather than as one flat refusal,
+    because "someone hand-wrote this" and "the previous run left this here"
+    are different things for the operator to do something about.
+
+    The reason is returned as prose rather than a flag, and it names the path,
+    the same way `RefusingHumanOverwrite` does: the operator is about to be
+    told not to trust a file, and which file, and why, is the message.
+
+    Fails to "not ours" on every unreadable case. A monitor that cannot tell
+    must not vouch (SPEC.md §7).
+    """
+    path = Path(root) / BLOCKED_FILENAME
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return f"this run wrote no {BLOCKED_FILENAME}; there is none at {path}"
+    except (OSError, UnicodeDecodeError) as exc:
+        return f"{path} could not be read ({exc.__class__.__name__}), so it is not ours"
+    stamp = parse_stamp(text)
+    if stamp is None:
+        return (
+            f"{path} carries no provenance stamp, so it is human-authored"
+            " (SCHEMA.md §2) and not this run's report"
+        )
+    stamped = stamp.get("run_id")
+    if stamped != run_id:
+        return (
+            f"{path} was written by run {stamped} at {stamp.get('generated_at')},"
+            " not by this run"
+        )
+    return None
+
+
 def write_blocked(
     conn: sqlite3.Connection,
     run_id: str,
