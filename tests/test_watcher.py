@@ -279,6 +279,132 @@ class TestAlertSet:
         assert _kinds(alerts) == ["STALL"]
 
 
+# --- EXHAUSTED: the alert r_8d33e3b4185c needed ------------------------------
+
+
+EXHAUSTED_DATA = {
+    "items_done": 2,
+    "items_total": 8,
+    "blocked": ["#3 i_aaaaaaaaaaaa"],
+    "waiting_on_blocked": 5,
+}
+
+
+class TestExhausted:
+    """The queue halted and nothing alerted (run r_8d33e3b4185c).
+
+    That run exhausted its queue twenty-one minutes after launch with one
+    item parked and five behind it; `lifecycle._record_exhausted` wrote the
+    event, the item state and BLOCKED.md exactly as it promises, and the
+    operator found out nine and a half hours later because no alert kind
+    matched `run.exhausted`. These are the assertions that would have caught
+    it, plus the two directions that must stay quiet.
+    """
+
+    def test_exhaustion_alerts_with_what_is_parked_and_what_waits(self, tmp_path):
+        _seed(tmp_path, ("run.exhausted", None, EXHAUSTED_DATA))
+        alerts = watcher.scan(tmp_path, now=time.time(), silent_ttl_s=999999)
+        assert _kinds(alerts) == ["EXHAUSTED"]
+        alert = alerts[0]
+        assert alert["run_id"] == RUN_ID
+        # Detail has to be actionable on a phone at 01:40: which items hold
+        # the queue, how many wait behind them, and how far the run got.
+        assert "#3 i_aaaaaaaaaaaa" in alert["detail"]
+        assert "5 item(s) waiting" in alert["detail"]
+        assert "2 of 8 done" in alert["detail"]
+        # And the parsed event travels whole, for whatever reads the JSON.
+        assert alert["data"] == EXHAUSTED_DATA
+
+    def test_dependency_park_that_halts_the_queue_is_alerted(self, tmp_path):
+        """Last night's shape exactly: the parked item was
+        `blocked(dependency)` (the breaker's park at the retry limit), which
+        BLOCKED deliberately does not cover. EXHAUSTED covers it, at the
+        moment it stopped being recoverable."""
+        _seed(
+            tmp_path,
+            (
+                "item.state_changed",
+                "i_aaaaaaaaaaaa",
+                {"from": "running", "to": "failed", "reason": "verify exited 1"},
+            ),
+            (
+                "blocked.raised",
+                "i_aaaaaaaaaaaa",
+                {
+                    "block_kind": "dependency",
+                    "reason": "retry limit reached (3/3): verify exited 1",
+                    "owed": None,
+                },
+            ),
+            ("run.exhausted", None, EXHAUSTED_DATA),
+        )
+        alerts = watcher.scan(tmp_path, now=time.time(), silent_ttl_s=999999)
+        # FAIL at the cause, EXHAUSTED at the consequence, and no standing
+        # BLOCKED: SPEC.md §7's alert set is BLOCKED(sticky) and stays so.
+        assert _kinds(alerts) == ["FAIL", "EXHAUSTED"]
+
+    def test_healthy_run_raises_no_exhaustion_alert(self, tmp_path):
+        """The must-not-fire direction. A run whose items are moving emits no
+        `run.exhausted`, so an alarm here would show on every healthy run,
+        which is how an alerting channel becomes wallpaper."""
+        _seed(
+            tmp_path,
+            ("loop.heartbeat", None, {"pid": 1234}),
+            (
+                "item.state_changed",
+                "i_aaaaaaaaaaaa",
+                {"from": "verifying", "to": "done", "reason": "receipt written"},
+            ),
+            ("loop.heartbeat", None, {"pid": 1234}),
+        )
+        assert watcher.scan(tmp_path, now=time.time(), silent_ttl_s=999999) == []
+
+    def test_ended_run_reports_its_ending_not_its_exhaustion(self, tmp_path):
+        """A halt the operator resolved with `stop` is history, not an
+        emergency (`progress._alarms` draws the same line)."""
+        _seed(
+            tmp_path,
+            ("run.exhausted", None, EXHAUSTED_DATA),
+            (
+                "run.ended",
+                None,
+                {"end_reason": "operator_stopped", "items_done": 2, "items_total": 8},
+            ),
+        )
+        alerts = watcher.scan(tmp_path, now=time.time(), silent_ttl_s=999999)
+        assert _kinds(alerts) == ["ENDED"]
+
+    def test_second_exhaustion_reports_the_current_parked_set(self, tmp_path):
+        """Unblock, resume, exhaust again: the alert must carry the parked set
+        as it is now, not as it was before the operator intervened."""
+        _seed(
+            tmp_path,
+            ("run.exhausted", None, EXHAUSTED_DATA),
+            (
+                "blocked.cleared",
+                "i_aaaaaaaaaaaa",
+                {"block_kind": "dependency", "reason": "operator: fixed", "owed": None},
+            ),
+            (
+                "run.exhausted",
+                None,
+                {
+                    "items_done": 5,
+                    "items_total": 8,
+                    "blocked": ["#7 i_bbbbbbbbbbbb"],
+                    "waiting_on_blocked": 1,
+                },
+            ),
+        )
+        alerts = watcher.scan(tmp_path, now=time.time(), silent_ttl_s=999999)
+        assert _kinds(alerts) == ["EXHAUSTED"]
+        assert "#7 i_bbbbbbbbbbbb" in alerts[0]["detail"]
+        assert "#3 i_aaaaaaaaaaaa" not in alerts[0]["detail"]
+
+    def test_exhausted_is_a_declared_alert_kind(self, tmp_path):
+        assert "EXHAUSTED" in watcher.ALERT_KINDS
+
+
 # --- delivery ---------------------------------------------------------------
 
 

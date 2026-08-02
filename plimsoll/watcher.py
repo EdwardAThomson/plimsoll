@@ -9,14 +9,37 @@ as ``blocked.raised`` with ``data.block_kind == "sticky"`` minus a later
 comparison against a rendered status string.
 
 Alert kinds: ``FAIL`` (an item entered ``failed``), ``STALL``
-(``stall.detected``), ``BLOCKED`` (a sticky block still standing), ``ENDED``
-(``run.ended``, detail from the parsed ``end_reason`` field), ``SILENT`` (no
-event — ``loop.heartbeat`` included — within the TTL for a run that has not
-ended), and ``UNREADABLE``: the negative control. A watcher that cannot read
-the stream — malformed line, truncated tail, a ``seq`` gap, a permission
-error — alerts on the same channel as everything else; it never resolves
-damage to quiet, and it does not trust a damaged stream's partial contents
-for quiet-vs-alive judgments.
+(``stall.detected``), ``BLOCKED`` (a sticky block still standing),
+``EXHAUSTED`` (``run.exhausted``: the queue has nothing runnable and will not
+have, unaided), ``ENDED`` (``run.ended``, detail from the parsed
+``end_reason`` field), ``SILENT`` (no event — ``loop.heartbeat`` included —
+within the TTL for a run that has not ended), and ``UNREADABLE``: the negative
+control. A watcher that cannot read the stream — malformed line, truncated
+tail, a ``seq`` gap, a permission error — alerts on the same channel as
+everything else; it never resolves damage to quiet, and it does not trust a
+damaged stream's partial contents for quiet-vs-alive judgments.
+
+``EXHAUSTED`` is the alert run ``r_8d33e3b4185c`` needed and nothing had.
+That run parked one item at 01:40, twenty-one minutes in, with five behind
+it, and `lifecycle._record_exhausted` recorded it correctly three ways; the
+operator read it at 11:00 because no alert kind matched. ``SILENT`` would
+have fired eventually, on the accident of the heartbeat stopping and only
+after a TTL, which is the right answer by the wrong route.
+
+There is deliberately no standing alert for ``blocked(dependency)``, and
+SPEC.md §7's alert set (``BLOCKED(sticky)``) still says what it means. A
+dependency block is the recoverable class: `queue.promote_ready` clears it as
+soon as the dependency lands, so alerting on each one would fire on healthy
+runs, and "an alarm that shows on healthy runs is wallpaper within a day"
+(`progress._alarms`). The dependency block that is *not* recoverable — the
+breaker's park at the retry limit (`queue.record_failure`), which
+`promote_ready` refuses to promote while the counter is at the limit — is
+already alerted twice over without a new kind: at its cause, because the item
+passes through ``failed`` first and that is ``FAIL``; and at its consequence,
+because a park that leaves nothing runnable is exactly what emits
+``run.exhausted``. The condition that matters is a block still standing when
+the queue has nothing else to do, and that condition has its own event.
+
 
 The watcher emits its own liveness proof so something can watch the watcher.
 It cannot use ``append_event`` (that needs the database connection it is
@@ -59,7 +82,15 @@ __all__ = [
     "watcher_path",
 ]
 
-ALERT_KINDS = ("FAIL", "STALL", "BLOCKED", "ENDED", "SILENT", "UNREADABLE")
+ALERT_KINDS = (
+    "FAIL",
+    "STALL",
+    "BLOCKED",
+    "EXHAUSTED",
+    "ENDED",
+    "SILENT",
+    "UNREADABLE",
+)
 
 WATCHER_FILENAME = "watcher.jsonl"
 WATCHER_STREAM_ID = "watcher"
@@ -149,6 +180,7 @@ def scan(
     alerts: list[dict] = []
     for rid, run_events in by_run.items():
         ended: dict | None = None
+        exhausted: dict | None = None
         sticky: dict[str, dict] = {}
         for event in run_events:
             etype, data = event["type"], event["data"]
@@ -172,6 +204,11 @@ def scan(
                 sticky[event["item_id"]] = data
             elif etype == "blocked.cleared":
                 sticky.pop(event["item_id"], None)
+            elif etype == "run.exhausted":
+                # The last one, not the first: an operator who unblocked and
+                # resumed can exhaust the queue again, and the alert must
+                # carry the current parked set rather than the first one.
+                exhausted = event
             elif etype == "run.ended":
                 ended = event
         for item_id, data in sticky.items():
@@ -181,6 +218,29 @@ def scan(
                     rid,
                     item_id,
                     f"item {item_id} blocked (sticky): {data.get('reason', '')}",
+                    data,
+                )
+            )
+        if exhausted is not None and ended is None:
+            # Suppressed once the run has ended, on `progress._alarms`'
+            # reasoning: a finished run's history is not an emergency, and the
+            # ending (operator_stopped, most often, resolving the halt) is
+            # itself an alert. Every field comes off the parsed event, which
+            # already carries what an operator has to act on: which items are
+            # parked, with their ordinals, how many wait behind them, and the
+            # done/total the halt froze.
+            data = exhausted["data"]
+            parked = data.get("blocked") or []
+            names = ", ".join(parked) or "none recorded"
+            alerts.append(
+                _alert(
+                    "EXHAUSTED",
+                    rid,
+                    None,
+                    f"queue exhausted: {data.get('items_done')} of"
+                    f" {data.get('items_total')} done, blocked on {names},"
+                    f" {data.get('waiting_on_blocked')} item(s) waiting behind"
+                    " them. Nothing further happens unaided; see BLOCKED.md",
                     data,
                 )
             )
