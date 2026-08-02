@@ -576,3 +576,21 @@ The commit is safe on that path regardless, being scoped to
 as an escape, which is the same false accusation wearing the other hat.
 Closing it needs a per-item view of the tree the harness does not currently
 take.
+
+## A serial item's rejected diff is left in the tree for the next item to commit
+
+Found 2026-08-02 while building stage 2 of parallel builds, and it predates
+that work. On the serial path an item that fails its verify and parks `blocked`
+leaves its applied-but-unverified diff in the run root. The next item's
+`git add -A` takes it, so one item's rejected work is committed under another
+item's name, with that item's receipt attesting to a tree it did not produce.
+
+Stage 2 fixes this inside a batch and only there: a gated landing that does not
+end in a commit rolls the run root back to `HEAD` before releasing the barrier,
+because without it the corruption is immediate and certain rather than merely
+possible. The same rollback belongs on the serial path, where today it happens
+only at the *next attempt* of the same item, via `reset_worktree`, and not at
+all if the item parks instead of retrying.
+
+Cheap to fix and worth doing before the next long serial run: the operation
+already exists and the only question is where it is called.

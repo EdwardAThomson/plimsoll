@@ -603,6 +603,23 @@ from "I stopped receiving" is the failure P6 names.
 | `plan.frozen` | item_count, commit_sha | checklist loaded and frozen |
 | `plan.refused` | attempts, problems, refusals | freeze refused every attempt; no checklist froze and the run did not start |
 | `item.state_changed` | from, to, reason | every transition, no exceptions |
+
+> **Amendment, 2026-08-02 (parallel build items).** `item.state_changed`
+> carries a fourth key, `landing`, on the `verifying` to `failed` edge of an
+> item that failed at a parallel batch's landing barrier
+> (`PARALLEL-BUILD.md` stage 2). The row above is left as it stood, the same
+> form the `verify.amended` and `run.started` notes use. `landing` is
+> `{phase, files, detail}`: `phase` is `apply` when the item's diff would not
+> apply to a run root a sibling had already moved, and `verify` when it applied
+> cleanly and the item's own verify then failed. The two are kept apart and not
+> both called conflict, because a post-apply verify failure may equally be an
+> ordinary defect and nothing in the tree distinguishes them. `files` are the
+> paths `git apply` named, and is empty for the `verify` phase. The key is
+> absent on a serial run's failures, so its presence is what a reader matches
+> on, exactly as `plan.frozen`'s `growth` is told from PLAN's own freeze. It
+> rides an existing type for the same reason those did: the `type` CHECK is
+> generated from `db.EVENT_TYPES` and adding to it is a migration.
+> `progress.landing_failures` is the consumer and reports the count per run.
 | `item.claimed` / `item.reclaimed` | claim_id, prior_heartbeat_at | claim taken / stale claim recovered |
 | `attempt.started` / `attempt.ended` | seq, outcome, wall_ms, cost_usd | per attempt |
 | `verify.ran` | command, exit_code, assertion_count, tree_sha | every execution, pass or fail |
