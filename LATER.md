@@ -130,6 +130,50 @@ appears in `assemble_payload(...).render()`. `tests/test_cli_findings.py` and
 `test_an_open_run_is_told_how_to_record_a_finding` are the pattern. Neither is
 a substitute for asking, at review time, *what invokes this?*
 
+**2026-08-01: seven further instances, all fixed that day.** Each is later than
+`2a05641`, the commit that wrote this section, so none of them is a restatement
+of the four above. Each was confirmed against this tree before being listed
+here; the long form, with a path:line and a quoted line per instance, is in
+`parts/i_e68b2d64f205/unreachable-evidence.md`.
+
+- `d53cbd4` reached the exhausted-queue exit. `lifecycle.run_loop` had always
+  distinguished "nothing ready" from "everything done", and had always returned
+  the string "blocked" to its caller and nothing else: no event, no run-row
+  change, no file. The operator's window read as quiet rather than dead. The
+  `progress` banner and the BLOCKED.md regeneration now read it back.
+- `d53cbd4` also reached `stall.detected`, emitted since the stall detector
+  shipped and read by nothing. `progress.py` contained no reference to stalls,
+  so a stalled run and a healthy one looked identical to the operator. This is
+  the spec audit's D4, recorded below as open and closed by that commit.
+- `a5c13d0` reached the `parallel` declaration. The column and the batching
+  that honours it had landed twenty-five minutes earlier the same day in
+  `b3ab40e`, and no planner could set the field, so it existed with nothing
+  able to author it. PLAN now emits it and it carries through to the item row.
+- `fb2c9f7` reached the verify ids. `amend-verify`'s evidence gate requires the
+  justifying finding to name the id of the verify it replaces, and the pinned
+  context listed verify *commands* with no ids at all, so the instruction asked
+  the agent for something it had never been shown. Run `r_f6dca96683df` paid
+  for that: it cited the item id in both findings, the only identifier it had
+  been given, and the gate then refused exactly the evidence it exists to
+  accept.
+- `5be7909` reached the correction path from the runs that need it.
+  `plimsoll finding` refused closed-mode runs, so `finding` then `amend-verify`
+  was unreachable on precisely the frozen checklists the amendment door was
+  built for. The July incident described below was itself a closed-mode run.
+- `3dd393f` reached `attempt.transport_retries`, written faithfully since the
+  retry ladder landed and never once read back. The two runs SPEC.md §4 exists
+  to tell apart, one slow because the transport keeps backing off and one slow
+  because it is stuck, looked identical in `progress`. This is the audit's D10.
+- `c8686b8` reached `queue.unblock`, whose docstring had called it "an operator
+  action" since it was written, with no operator able to reach it. Its single
+  caller was `amend-verify`, which unparks as a side effect of replacing a
+  verify, so an item parked behind a verify that turned out to be fine could be
+  released only by pretending its test needed changing.
+
+Four is now eleven, which argues for the review-time question rather than
+against it: every one of these was found by asking what invokes this, and not
+one of them was found by a failing test.
+
 ## `lifecycle.CLAIM_TTL_S` rests on the same wrong premise the heartbeat TTL did
 
 Noticed 2026-07-30 while fixing `progress.HEARTBEAT_TTL_S`. That constant was
@@ -255,3 +299,38 @@ amendment for this one case. It cuts against §1's freeze, which exists so
 "22 of 24 complete" keeps meaning something. A verify correction is not scope
 drift, but the loop cannot be trusted to tell the difference about its own
 failing test — which is the argument for leaving it with the operator.
+
+**2026-08-01: `plimsoll amend-verify` shipped (`69397be`).** The narrow, audited
+amendment this section asked about now exists. It is a CLI subcommand, so both
+executors can reach it; it replaces exactly one verify's command with a row that
+supersedes the old one; it destroys nothing, and the superseded row plus every
+receipt earned against it survive. It is paid for with an established finding of
+the same run naming the verify being replaced, and a successful amendment
+returns the parked item to `ready` with its failure count reset. `5be7909` then
+made findings recordable on closed-mode runs, without which the gate could never
+be satisfied on a frozen checklist, which is the only kind of run this section
+is about.
+
+What it does not address is the *judgement*, which is the half this section
+said was the hard one. The gate is mechanical by design: it checks that the
+finding's status is `established` and that the verify id appears somewhere in
+the finding's claim or evidence, a substring test, and the source says as much
+in its own comment. The finding it demands is written by the same agent whose
+work the verify is failing. Nothing checks that the finding is true, and nothing
+checks that the replacement tests what the original meant to test: that
+requirement is prose in the step prompt with no code behind it, no negative
+control is required, and none is run at amendment time. So an agent able to
+compose an established finding naming the verify can amend the test that is
+failing it. The worry above was never that no door could be built; it was that
+the loop cannot tell a wrong test from correct-code-fails, and that
+discrimination is still the operator's. It is now exercised after the fact, by
+reading the amendment, rather than before it, by being the only party able to
+act at all.
+
+Narrower and concrete, and still open: `amend-verify` refuses a run that has
+ended, on the ground that a finished run's checklist is history rather than a
+place to write. A verify proved wrong after its run ends, which includes the
+July incident this section is about, therefore still has no correction path.
+Also outside what it can change: the timeout (copied off the superseded row),
+the assertion regex (a parameter of the library function that the subcommand
+does not expose), adding or removing a verify, and item text or scope.
