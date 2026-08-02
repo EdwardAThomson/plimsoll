@@ -417,3 +417,7 @@ The sha cited in the D5 ledger row resolves to the amending commit itself. Suite
 
 Next item in the goal is D9: the §12 `llm-backends` transport-seam clause, the last of the four spec amendments, on the same form as D2/D3/D5. `tests/test_spec_amendments.py` already has `amendment_defect` reusable for it, and `parts/clauses/notes.md` carries the transcribed reasoning and the clause's line number.
 
+## 2026-08-01 — i_2854c0625320 — D9: leave §12's llm-backends transport-seam clause in place in SPEC.md and add an amendment note beside it, headed 'Amendment 2026-08-01', citing DIVERGENCES.md, recording that the harness drives the provider SDK directly because the claude_cli_interface path drops the usage data this project exists to record, as already noted in LATER.md; fill the D9 Decision cell in DIVERGENCES.md; commit with 'D9:' in the message.
+
+Committed; waiting on the suite to confirm the committed tree.
+
