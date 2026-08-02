@@ -316,9 +316,10 @@ class UnjustifiedDependency(PlanError):
 class VerifyAssertsOwnCommit(PlanError):
     """A verify asks git for a commit the harness has not made yet.
 
-    The loop runs `verify` before it stages and commits (``loop.run_verify`` at
-    the item pipeline's line 1506, ``stage_all`` at 1572, ``commit_item`` at
-    1670), so at verify time the item's own commit does not exist and cannot.
+    The loop runs `verify` before it stages and commits
+    (``verify.run_verify``, then ``repo.stage_all``, then ``repo.commit_item``,
+    in that order in ``loop.run_item``), so at verify time the item's own
+    commit does not exist and cannot.
     A verify that greps ``<baseline>..HEAD`` for its own work asserts something
     that is false however correct the work is, and the freeze makes it
     permanent. Run r_8d33e3b4185c item i_c140e5bbe4ac did exactly that, did its
@@ -699,9 +700,10 @@ def _verifies_asserting_own_commit(checklist: Checklist) -> tuple[str, ...]:
 def validate_verify_targets(checklist: Checklist) -> None:
     """Refuse a verify that asserts on a commit the harness has not made yet.
 
-    The loop verifies, then stages, then commits (``run_verify`` at line 1506
-    of the item pipeline in loop.py, ``stage_all`` at 1572, ``commit_item`` at
-    1670): the commit is mechanical and follows the tick, so at verify time no
+    The loop verifies, then stages, then commits: ``verify.run_verify``, then
+    ``repo.stage_all``, then ``repo.commit_item``, in that order in
+    ``loop.run_item``. The commit is mechanical and follows the tick, so at
+    verify time no
     commit exists for the item being verified. A verify that reads
     ``<baseline>..HEAD`` in this worktree is therefore asking for a range that
     cannot contain the work it is checking, and because the checklist is
@@ -735,8 +737,8 @@ def _own_commit_message(problems: tuple[str, ...]) -> str:
     return (
         f"{len(problems)} {plural} assert on a commit that will not exist:\n"
         + "\n".join(problems)
-        + "\nThe harness commits after the verify passes (loop.py: run_verify,"
-        " then stage_all, then commit_item), so at verify time the item's own"
+        + "\nThe harness commits after the verify passes (run_verify, then"
+        " stage_all, then commit_item), so at verify time the item's own"
         " commit has not been made and a <baseline>..HEAD range cannot contain"
         " it. Frozen, that item can never pass however correct the work is:"
         " run r_8d33e3b4185c item i_c140e5bbe4ac failed twice this way and"
