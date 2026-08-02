@@ -267,7 +267,7 @@ def _alarms(conn: sqlite3.Connection, run: sqlite3.Row, alive: bool | None) -> l
         " ORDER BY seq DESC LIMIT 1",
         (run["id"],),
     ).fetchone()
-    if exhausted is not None:
+    if exhausted is not None and _exhaustion_is_current(conn, run["id"]):
         data = json.loads(exhausted[0])
         names = ", ".join(data.get("blocked") or []) or "none recorded"
         lines.append(
@@ -320,6 +320,49 @@ def _stall_is_current(conn: sqlite3.Connection, run_id: str) -> bool:
     ).fetchone()
     stall_seq, result_seq = row
     return stall_seq is not None and (result_seq is None or result_seq < stall_seq)
+
+
+def _exhaustion_is_current(conn: sqlite3.Connection, run_id: str) -> bool:
+    """Has the queue found anything runnable since exhaustion fired?
+
+    The question `_stall_is_current` above asks of a stall, asked of the other
+    banner, which never asked it. Exhaustion had no currency check at all, so
+    the first time a run ran out of runnable work was the last thing the
+    operator's window ever said about it. Run r_b2c588921361 reported "5 of 17
+    done, blocked on #5" for six hours while it was working through items 11
+    to 16: unblocked, resumed, busy, and the whole time under a banner saying
+    nothing further would happen unaided. An alarm that stays on after the
+    problem is gone teaches the operator to ignore it, and the report was
+    saying the run was dead while the run was fine.
+
+    Runnable work is read off the stream by field match (SCHEMA.md §3 rule 3),
+    never off a rendered line: an item entering `ready` is the queue gaining
+    something to do, whatever put it there (a dependency landing, a retry, a
+    reclaimed claim, an operator's unblock), and `blocked.cleared` is that
+    operator act saying so in its own words. Either is enough.
+
+    Neither can fire while the run is genuinely exhausted. `lifecycle` takes
+    the exhaustion exit precisely when no item is `ready`, and then returns,
+    so a still-stuck run emits nothing further and the banner stands. The
+    comparison is on `MAX(seq)`, like the stall's, so a run that recovers and
+    exhausts a second time is reported the second time too.
+
+    Clearing this manufactures no calm. A run unblocked but never restarted
+    has no loop behind it, and the NO LOOP line reports exactly that, which is
+    the true thing to say about it.
+    """
+    row = conn.execute(
+        "SELECT"
+        " (SELECT MAX(seq) FROM event WHERE run_id = ? AND type = 'run.exhausted'),"
+        " (SELECT MAX(seq) FROM event WHERE run_id = ? AND ("
+        "   type = 'blocked.cleared'"
+        "   OR (type = 'item.state_changed' AND data LIKE '%\"to\": \"ready\"%')))",
+        (run_id, run_id),
+    ).fetchone()
+    exhausted_seq, runnable_seq = row
+    return exhausted_seq is not None and (
+        runnable_seq is None or runnable_seq < exhausted_seq
+    )
 
 
 GOAL_PREVIEW_CHARS = 240
