@@ -374,6 +374,29 @@ The two are `D7`/`D6` in `plimsoll/loop.py` and `D8`/`D1` in `plimsoll/cli.py`.
 Thirty-five of the thirty-seven collisions are one file: `DIVERGENCES.md`, the
 shared ledger every one of the ten items was instructed to write a row into.
 
+> **Correction, 2026-08-02.** Stage 0 rebuilt the throwaway as
+> `scripts/commutability.py` and the numbers above are wrong in both
+> directions. The correct figures for the same run, over all eleven build items
+> and 55 pairs, are **39** colliding pairs across all files and **6** in code
+> alone.
+>
+> The throwaway was wrong twice. It gave a created file no pre-image line
+> range, so a creation could never overlap anything, and it therefore missed
+> four real collisions in `tests/test_spec_amendments.py`, which `D2` creates
+> and `D3`, `D5` and `D9` each edit. And its ranges were inclusive at both
+> ends, so two hunks that merely abut counted as colliding: `D8` and `D1` abut
+> at `plimsoll/cli.py:217` and both apply, so one of the original two is not
+> real. The surviving genuine code collisions are `D7`/`D6` in
+> `plimsoll/loop.py`, `D10`/`D1` in `plimsoll/cli.py` (contaminated: three
+> operator cherry-picks landed inside `D10`'s window), and the four on that one
+> shared test file. The conclusion is unchanged and slightly strengthened: the
+> dominant conflict source is still one shared document, 36 of the 39.
+>
+> The same measurement over five further runs gives **10 of 173** pairs
+> colliding in code and **62 of 173** with shared ledgers counted. Four of the
+> six runs have a code rate of exactly zero. That is stage 0's falsifiable
+> condition answered: it does not fire, and the plan proceeds to stage 1.
+
 This is base-independent and textual. It predicts whether a patch applies. It
 does not predict semantic conflict, where two changes apply cleanly and the
 suite fails anyway. Nothing here measures that, and only a re-verify catches it.
