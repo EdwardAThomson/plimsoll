@@ -55,6 +55,21 @@ Delivery is pluggable: ``--notify-cmd`` gets each alert as one JSON line on
 stdin, so a log file, ntfy, or email is a shell snippet away and the harness
 knows nothing about any of them. A notify command that itself fails is
 reported and skipped — the watcher keeps watching.
+
+Delivery is also, always, durable. Every alert is appended to
+``.plimsoll/alerts.jsonl`` (``--alert-log``) before it is handed onward, so
+an operator who configured nothing still has the record in the morning and a
+``--notify-cmd`` that silently drops its input cannot lose it. An unwritable
+alert log is itself a delivery problem, reported on stderr like any other.
+
+``--until-pid`` is how a watcher spawned beside a run stops when the run
+does. Loop mode ends on an ``ENDED`` alert, but a run can end without ever
+writing ``run.ended``: an exhausted run stays open by design and its loop
+process simply exits, as do ``paused``, ``budget_exhausted`` and a SIGKILL.
+So the watcher also watches the loop's pid (``detached.pid_alive``, which
+counts a zombie as dead) and, on the first pass where it is gone, scans once
+more — the loop is dead, so the stream is final — delivers, and exits. A
+supervisor left running for days against a corpse is its own false signal.
 """
 
 from __future__ import annotations
@@ -72,9 +87,11 @@ from plimsoll.db import ensure_state_dir, state_dir
 from plimsoll.events import CorruptStream, events_path, read_events
 
 __all__ = [
+    "ALERTS_FILENAME",
     "ALERT_KINDS",
     "WATCHER_FILENAME",
     "WATCHER_STREAM_ID",
+    "alerts_path",
     "beat",
     "deliver",
     "scan",
@@ -95,10 +112,23 @@ ALERT_KINDS = (
 WATCHER_FILENAME = "watcher.jsonl"
 WATCHER_STREAM_ID = "watcher"
 
+# One alert per line, the same JSONL the two event streams use, and named for
+# what it holds rather than for who wrote it: `events.jsonl` is the run's,
+# `watcher.jsonl` is the watcher's liveness, `alerts.jsonl` is what was
+# raised. It is deliberately not an event stream — an alert has no `seq` and
+# no place in the run's ordering, and `read_events` would rightly refuse it —
+# so it does not join `.plimsoll/`'s two validated streams.
+ALERTS_FILENAME = "alerts.jsonl"
+
 
 def watcher_path(root: str | Path) -> Path:
     """The watcher's own heartbeat stream for a worktree rooted at ``root``."""
     return state_dir(root) / WATCHER_FILENAME
+
+
+def alerts_path(root: str | Path) -> Path:
+    """Where every alert lands by default, whatever else it is delivered to."""
+    return state_dir(root) / ALERTS_FILENAME
 
 
 def _iso(now: float) -> str:
@@ -286,17 +316,32 @@ def scan(
 # --- delivery ---------------------------------------------------------------
 
 
-def deliver(alerts: list[dict], notify_cmd: str | None = None) -> list[str]:
+def deliver(
+    alerts: list[dict],
+    notify_cmd: str | None = None,
+    *,
+    alert_log: str | Path | None = None,
+) -> list[str]:
     """Hand each alert onward; return the delivery problems (empty = clean).
 
     With ``notify_cmd``, each alert goes as one JSON line on the command's
     stdin — the command decides what an alert becomes. Without one, alerts
     print to stdout. A notify command that exits nonzero or cannot be run is
     recorded and skipped: the monitor fails loudly but keeps watching.
+
+    ``alert_log`` is written first and regardless, because it is the only
+    delivery that survives the operator being asleep, the notify command
+    being misconfigured, and this process exiting. A log that cannot be
+    written is a delivery problem like any other, never a silent one.
     """
     problems: list[str] = []
     for alert in alerts:
         line = json.dumps(alert, sort_keys=True) + "\n"
+        if alert_log is not None:
+            try:
+                _append_line(alert_log, line)
+            except OSError as exc:
+                problems.append(f"alert log {alert_log} unwritable: {exc}")
         if notify_cmd is None:
             sys.stdout.write(line)
             continue
@@ -318,6 +363,22 @@ def deliver(alerts: list[dict], notify_cmd: str | None = None) -> list[str]:
 # --- the watcher's own heartbeat --------------------------------------------
 
 
+def _append_line(path: str | Path, line: str) -> None:
+    """One ``O_APPEND`` write of one line: the only writing this module does.
+
+    ``O_APPEND`` because two watchers (or a watcher and a rotating reader)
+    must not be able to interleave half-lines, and because the file has to be
+    tailable while it is being written.
+    """
+    path = Path(path)
+    ensure_state_dir(path.parent)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    try:
+        os.write(fd, line.encode())
+    finally:
+        os.close(fd)
+
+
 def beat(root: str | Path, *, now: float, pid: int | None = None) -> int:
     """Append one ``watcher.heartbeat`` to the watcher's stream; return its seq.
 
@@ -327,7 +388,6 @@ def beat(root: str | Path, *, now: float, pid: int | None = None) -> int:
     this module does not arbitrate concurrent watchers.
     """
     path = watcher_path(root)
-    ensure_state_dir(path.parent)
     beats = [
         event
         for event in read_events(path)
@@ -342,12 +402,7 @@ def beat(root: str | Path, *, now: float, pid: int | None = None) -> int:
         "item_id": None,
         "data": {"pid": pid if pid is not None else os.getpid()},
     }
-    line = (json.dumps(envelope, separators=(",", ":")) + "\n").encode()
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
-    try:
-        os.write(fd, line)
-    finally:
-        os.close(fd)
+    _append_line(path, json.dumps(envelope, separators=(",", ":")) + "\n")
     return seq
 
 
@@ -373,13 +428,32 @@ def watcher_heartbeat_status(
 # --- CLI --------------------------------------------------------------------
 
 
+def _pid_alive(pid: int) -> bool:
+    """``detached.pid_alive``, imported here rather than at module scope.
+
+    Function-level because ``detached`` pulls in the loop's whole module
+    graph (lifecycle, the executors, the backends) and the watcher is a
+    monitor, not a participant: it keeps the two-module surface its docstring
+    claims and takes the weight only on the one path that probes a pid.
+
+    Reused rather than reimplemented because the zombie case is the whole
+    subtlety: ``kill(pid, 0)`` succeeds on a process that has exited and not
+    been reaped, and a watcher that read that as "still running" would sit
+    through exactly the ending it exists to report.
+    """
+    from plimsoll.detached import pid_alive
+
+    return pid_alive(pid)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Beat, scan, deliver — once or on an interval.
 
     Exits 0 even when the scan alerts: an alerting scan is a working watcher,
     not a failed one. In loop mode an alert fires once per standing condition
     (keyed by kind/run/item), not once per poll, and an ``ENDED`` alert ends
-    the watch. The process boundary is where wall-clock time is read;
+    the watch, as does the death of ``--until-pid``'s process. The process
+    boundary is where wall-clock time is read, and where the pid is probed;
     ``scan`` itself stays parameterized on ``now``.
     """
     parser = argparse.ArgumentParser(prog="python -m plimsoll.watcher")
@@ -397,16 +471,44 @@ def main(argv: list[str] | None = None) -> int:
         help="SILENT threshold: max quiet seconds before a live run alerts",
     )
     parser.add_argument(
+        "--alert-log",
+        default=None,
+        help="append every alert here as one JSON line. Default:"
+        f" .plimsoll/{ALERTS_FILENAME} under the watched root, so an operator"
+        " who configured nothing still has the record. Pass an empty string"
+        " to write no log at all",
+    )
+    parser.add_argument(
         "--interval-s", type=float, default=60.0, help="poll interval (loop mode)"
+    )
+    parser.add_argument(
+        "--until-pid",
+        type=int,
+        default=None,
+        help="the loop process to outlive by exactly one scan: when it is"
+        " gone, scan a final time (the stream is now final), deliver, and"
+        " exit. A run can end without writing run.ended — an exhausted run"
+        " stays open by design — so ENDED alone would leave a watcher"
+        " running for days against a dead run",
     )
     parser.add_argument(
         "--once", action="store_true", help="one beat + scan + deliver, then exit"
     )
     args = parser.parse_args(argv)
 
+    alert_log: str | Path | None = (
+        alerts_path(args.root) if args.alert_log is None else args.alert_log or None
+    )
+
     delivered: set[tuple] = set()
     while True:
         now = time.time()
+        # Probed before the scan, never after: a loop that dies between the
+        # two would otherwise have its last events read by a pass that then
+        # decides to keep going, and the pass that finally saw it gone would
+        # be a second scan of the same final stream. Gone first, then the
+        # scan that follows is the last one and has everything.
+        final = args.until_pid is not None and not _pid_alive(args.until_pid)
         beat(args.root, now=now)
         alerts = scan(
             args.root, run_id=args.run_id, now=now, silent_ttl_s=args.ttl_s
@@ -417,8 +519,8 @@ def main(argv: list[str] | None = None) -> int:
             if (a["kind"], a["run_id"], a["item_id"]) not in delivered
         ]
         delivered.update((a["kind"], a["run_id"], a["item_id"]) for a in fresh)
-        deliver(fresh, args.notify_cmd)
-        if args.once or any(a["kind"] == "ENDED" for a in alerts):
+        deliver(fresh, args.notify_cmd, alert_log=alert_log)
+        if args.once or final or any(a["kind"] == "ENDED" for a in alerts):
             return 0
         time.sleep(args.interval_s)
 

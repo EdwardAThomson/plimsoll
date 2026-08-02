@@ -36,7 +36,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from plimsoll import amend, bounds, detached, lifecycle, loop, queue, safety
+from plimsoll import amend, bounds, detached, lifecycle, loop, queue, safety, watcher
 from plimsoll import environment as env_probe
 from plimsoll.db import open_db
 from plimsoll.events import events_path
@@ -210,6 +210,38 @@ def _insert_run_row(
         )
 
 
+def _watch(
+    root: Path, run_id: str, loop_pid: int, *, notify_cmd: str | None = None
+) -> int | None:
+    """Put a watcher on a run nobody is sitting in front of (SPEC.md §7).
+
+    Every detached hand-off goes through here, because "detached is not
+    supervised" is a sentence §7 writes as a warning and this codebase had
+    turned into a fact: `plimsoll/watcher.py` has alerted on FAIL, STALL,
+    BLOCKED, ENDED, SILENT and UNREADABLE since #17, with tests, and nothing
+    has ever started it. Run r_8d33e3b4185c halted twenty-one minutes after
+    launch on 2026-08-02 and the operator read about it nine and a half hours
+    later; the machinery to page them existed the whole time and was reachable
+    from nowhere (LATER.md, "The failure mode of this codebase is unreachable
+    machinery").
+
+    The watcher is scoped to this run, told which pid to outlive by one scan,
+    and cannot fail the hand-off: `start_watcher` reports and returns None
+    rather than raising, so a run whose supervisor will not start is a run
+    that proceeds unsupervised, exactly as every run before this did.
+    """
+    watcher_pid = detached.start_watcher(
+        root, run_id, notify_cmd=notify_cmd, until_pid=loop_pid
+    )
+    if watcher_pid is not None:
+        print(
+            f"watching, pid {watcher_pid}. Alerts append to"
+            f" {watcher.alerts_path(root)}"
+            + (" and go to --notify-cmd" if notify_cmd else "")
+        )
+    return watcher_pid
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     executor_kind = args.executor or detached.select_executor(os.environ)
     model = args.model or (
@@ -223,6 +255,19 @@ def cmd_run(args: argparse.Namespace) -> int:
     ceiling_unit, ceiling_value = _ceiling_from_args(
         args.ceiling_unit, args.ceiling_value, _BACKEND_ID[executor_kind]
     )
+    if args.notify_cmd is not None and not args.detach:
+        # Refused here rather than ignored there. An attached run has an
+        # operator watching it by definition, so there is no watcher to hand
+        # this to; accepting the flag anyway would leave someone believing
+        # they had arranged to be paged. This whole fix exists because a
+        # notification path that quietly did not run cost nine and a half
+        # hours (r_8d33e3b4185c), and a flag that quietly does nothing is the
+        # same mistake with the operator's own hand on it.
+        raise CliError(
+            "--notify-cmd needs --detach: it configures the watcher started"
+            " alongside a detached run, and an attached run has you in front"
+            " of it instead"
+        )
 
     root = Path(args.directory).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -324,6 +369,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 max_parallel=args.max_parallel,
             )
             print(f"detached, pid {pid}. Follow with: plimsoll progress {root}")
+            _watch(root, run_id, pid, notify_cmd=args.notify_cmd)
             return 0
 
         status = run_loop(
@@ -451,6 +497,12 @@ def cmd_resume(args: argparse.Namespace) -> int:
         f"resumed {run['id']}  executor={executor_kind}  model={model}\n"
         f"detached, pid {pid}. Follow with: plimsoll progress {root}"
     )
+    # A resumed run is as unattended as a detached one, and it is the run
+    # most likely to halt again: it is usually resumed *from* a halt.
+    # --notify-cmd is offered here although --model and --executor are not,
+    # because those two change what the run's numbers mean and this changes
+    # only who hears about them.
+    _watch(root, run["id"], pid, notify_cmd=args.notify_cmd)
     return 0
 
 
@@ -751,7 +803,17 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--detach",
         action="store_true",
-        help="return immediately; the run survives this terminal (SPEC.md §7)",
+        help="return immediately; the run survives this terminal (SPEC.md §7)."
+        " A watcher is started alongside it, so a run that halts overnight"
+        " says so instead of waiting to be found",
+    )
+    run.add_argument(
+        "--notify-cmd",
+        default=None,
+        help="--detach only: a shell command the watcher feeds each alert to"
+        " as one JSON line on stdin (ntfy, mail, a script). Alerts are"
+        f" appended to .plimsoll/{watcher.ALERTS_FILENAME} either way, so"
+        " omitting this loses nothing durable, only the notification",
     )
     run.set_defaults(func=cmd_run)
 
@@ -768,6 +830,13 @@ def build_parser() -> argparse.ArgumentParser:
     # No --model or --executor: both come off the run row. Letting them be
     # re-specified here would make a run's cost series span two configurations
     # while still reading as one run.
+    res.add_argument(
+        "--notify-cmd",
+        default=None,
+        help="a shell command the watcher feeds each alert to as one JSON"
+        " line on stdin. Alerts are appended to"
+        f" .plimsoll/{watcher.ALERTS_FILENAME} either way",
+    )
     res.set_defaults(func=cmd_resume)
 
     find = sub.add_parser(
