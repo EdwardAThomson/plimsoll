@@ -543,6 +543,39 @@ Renderings of their tables, regenerated whole. Never hand-edited by the loop —
 it inserts rows, the harness renders. One `###` block per row, fields in table
 order.
 
+> **Amendment, 2026-08-02 (`DEVLOG.md`).** The two above stand as written and
+> are joined by a third: `DEVLOG.md` is a rendering of the `devlog` table
+> (schema v18, §1 above), regenerated whole on every entry, never hand-edited
+> by the loop. Its block shape is its own and unchanged, because it is an
+> operator artifact SPEC.md §7 already describes and an operator should not be
+> able to tell it has become an index: one `##` block per row, dated, carrying
+> the item id, the item's statement and what COMMIT said happened.
+>
+> Two ways it differs from the two above. **It is not scoped to a run.** A
+> finding or an assumption belongs to the run that made it, and `FINDINGS.md`
+> renders `WHERE run_id = ?`; `DEVLOG.md` is the run root's dated narrative and
+> has always accumulated across every run driven there, because the writer it
+> replaces appended to whatever file it found. Rendering one run would delete
+> the previous run's entries at the first item of the next one. **And the
+> render holds an `fcntl.flock` on the file, with the table read inside the
+> locked section.** Whole-file regeneration is idempotent but not atomic: two
+> unlocked renders can leave a file neither of them produced (each truncates
+> and writes from its own offset zero), and a worker that reads early and
+> writes late publishes stale bytes, which for this file means losing the
+> entry of the item that finished last. Reading under the lock makes the
+> renders converge on the whole table instead. That is a property `FINDINGS.md`
+> and `BLOCKED.md` do not have today, where a lost race costs a stale rendering
+> until the next write; it matters more here because every item writes this
+> file, where only inquiry items write those.
+>
+> The cost, recorded rather than discovered later: a *stamped* `DEVLOG.md`
+> whose entries are not in this root's `devlog` table (a run root carried
+> forward from before v18, or one whose state directory was removed) loses that
+> prose at the first render. That is already true of `FINDINGS.md` and
+> `ASSUMPTIONS.md`, and the §2 stamp rule is what bounds it: an operator's own
+> log is unstamped, so it is refused rather than replaced, and the entry is
+> recorded in the table regardless.
+
 ---
 
 ## 3. Event stream
