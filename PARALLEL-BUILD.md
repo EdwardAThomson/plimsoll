@@ -6,9 +6,11 @@
 it. Where a thing could not be established it is marked as such rather than
 filled in.
 
-This supersedes the recommendation in `DESIGN-parallel-builds.md` (2026-08-01),
-which was **"A for now, and decide between B and C on evidence from a real
-run."** It does not supersede the reasoning there, most of which still holds.
+This supersedes the recommendation in the 2026-08-01 design note
+(`DESIGN-parallel-builds.md`, deleted 2026-08-02 as superseded; recoverable
+from history), which was **"A for now, and decide between B and C on evidence
+from a real run."** It does not supersede the reasoning there, most of which
+still holds and is quoted where this document relies on it.
 It supersedes the recommendation on one ground: the evidence that note asked
 for was never collected, and could not have been, because the parallelism it
 proposed to measure had never once executed. `e8e6b6e` (2026-08-02) says so in
@@ -425,8 +427,7 @@ Measured facts about the mechanics, in the same scratch repository:
 - Two worktrees cannot hold the same branch. `git worktree add ../wt main`
   exits 128 with *"fatal: 'main' is already used by worktree at ..."*. So
   worktree-per-item forces branch-per-item forces a merge. This is git's
-  constraint, not a design choice, exactly as `DESIGN-parallel-builds.md`
-  recorded.
+  constraint, not a design choice, exactly as the 2026-08-01 note recorded.
 - A worktree can be created from a linked worktree; the admin directories all
   land under the *main* repository's `.git/worktrees/`.
 - `git reset --hard` and `git clean -fd` in one worktree do not touch another.
@@ -561,8 +562,11 @@ asking about.
 ### E. Two things considered and rejected
 
 **Patch-application into `parts/<item_id>/`**, floated as an open question in
-`DESIGN-parallel-builds.md:178-180`: a build item writes a patch file into its
-part directory and a join applies them. It reuses the existing isolation
+the 2026-08-01 note, quoted here in full because that note has since been
+deleted: *"Is there a shape where build items write to `parts/<item_id>/` as
+inquiry items do, and a join applies them as patches? That would reuse the
+existing isolation wholesale and turn conflicts into a patch-application
+failure, which at least has an exit code. Unexplored."* It reuses the existing isolation
 wholesale and turns conflicts into an exit code. It fails on the verify: an item
 that produces a patch has not run its own tests against its own change, so its
 receipt attests to nothing, and the tick would have to move to the join. That is
