@@ -797,6 +797,57 @@ directory.
 Last because it is the only stage whose value is entirely conditional on the
 earlier ones, and because it touches documents a human also edits.
 
+> **Amendment, 2026-08-02.** The stage is not renumbered and the plan above is
+> left as it was made. What is amended is one sentence of its reasoning: *"the
+> only stage whose value is entirely conditional on the earlier ones"* is no
+> longer true, and the case for doing this change first rather than last is now
+> the stronger one. Three things, none of which was known when the stage was
+> written.
+>
+> **It closes a defect on parallelism that already ships.** `LATER.md:477`, "A
+> parallel item's own DEVLOG and FINDINGS writes leave its part directory", is a
+> live bug on *inquiry* items, which are parallel today. `audit.append_devlog`
+> writes at the run root, outside the scoped commit, so a parallel item's DEVLOG
+> entry is never in its own commit. A DEVLOG that is a rendering of a table has
+> no run-root file for an item to miss. That value is available at
+> `max_parallel > 1` on inquiry items, which is stage 0's starting condition,
+> and does not wait on stages 1 to 3 at all.
+>
+> **It removes a lock that exists today.** `90f097c`, "make the DEVLOG creation
+> exclusive, not just the append", added an `fcntl.flock` on `DEVLOG.md` because
+> three threads barriered at the creation lost an entry in 195 of 200 trials.
+> The lock is correct and it is the cost of the file being a store: a rendering
+> of a table has no file-creation race to serialise. Deleting a lock is worth
+> more than not adding one.
+>
+> **The shape generalises across runs, which one run could not show.** The
+> numbers in this stage are the superseded ones: §3's correction above puts the
+> fixrun at 36 of 39, not 35 of 37, and a reader who arrives at §5 without
+> passing §3 would carry the wrong pair away. Re-derived 2026-08-02 by running
+> `scripts/commutability.py` over four run roots under
+> `/home/edward/Projects/scratch`: `r_b2c588921361` 39 of 55 colliding, 36
+> driven by `DIVERGENCES.md`; `r_5568723a3f33` 18 of 36, driven by `COVERAGE.md`
+> (15) and `RULED_OUT.md` (8); `r_f6dca96683df` 1 of 6, `COMPARISON.md`;
+> `r_f0d47e59d627` 0 of 55. Four different documents, one shape, and a code-only
+> rate of zero everywhere except the fixrun's 6, four of which are one shared
+> test file. The conflict class this stage attacks is not a property of that one
+> run's checklist.
+>
+> The third-party skill at `/home/edward/skills/wayfinder_skill.md` states the
+> same thing as a design rule, from a document that has never seen this project:
+> *"The map is an **index**, not a store. It lists the decisions made and points
+> at the tickets that hold their detail."* The comparison is written up as the
+> hand-added axis at the end of `DESIGN-DEBT.md`, under that file's addendum
+> caveat.
+>
+> **Status: in flight, not done.** A change implementing the `DEVLOG.md` half is
+> being written on another branch as this note is written, and is not in this
+> tree at `c9d65f9`. The per-run ledger half, which is the expensive one and the
+> one that actually causes the 36, has nothing in flight and no design settled:
+> the harness does not know those documents exist, since a checklist invented
+> them per run. Neither half is complete and this note records the case for
+> moving, not the move.
+
 ---
 
 ## 6. What I could not establish

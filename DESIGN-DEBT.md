@@ -31,6 +31,38 @@ where that happened the section cites the line that carries the passage here and
 says so. Every cited line is quoted back verbatim, so each claim rests on
 printed evidence rather than on recall.
 
+> **Correction, 2026-08-02.** That paragraph was true when it was written and is
+> now false, and the tree moved rather than the document. Re-checked today at
+> `c9d65f9` by mechanically parsing every `path:line` in this file that is
+> followed by an indented quote of the cited line, and comparing the quote
+> against the line: **43 such citations, of which 12 still resolve, 16 have moved
+> within the same file, and 15 no longer exist in the file cited.**
+>
+> Almost all of it is one commit. Thirteen of the fifteen were citations into
+> `loop.py`, and `94a5b08`, "Merge fix/loop-split: D15, 2,123 lines to 583
+> across eight modules", moved twelve of those into the modules that now hold
+> them: the payload constructor to `plimsoll/payload.py:454`, the verify runner
+> to `plimsoll/verify.py:84`, the step tool table to
+> `plimsoll/step_tools.py:52`, the tool dispatch to `plimsoll/step.py:250`, the
+> `--allow-empty` commit to `plimsoll/repo.py:320`. `plan.py` grew and carried
+> four citations with it, so the ruled-out axis's `plan.py:779`, `:856`, `:218`
+> and `:594` are now `:1533`, `:1613`, `:370` and `:1127`.
+>
+> Three are genuine supersessions rather than moves, and those are the ones a
+> reader should care about. `loop.py:785`'s `message = f"{item_id}: {statement}"`
+> was replaced by `repo.commit_subject` (`c45bc99`), which is the axis's own
+> mechanism changing under it. `safety.py:107` and `:114`'s hardcoded
+> `env_file = shlex.quote(str(root / ".env"))` was generalised into
+> `MASKED_FILENAMES` and a loop over it (`plimsoll/safety.py:57`, `:158-159`),
+> so the shadow-mount axis now describes something narrower than the code does.
+>
+> **No quoted passage was found to be misquoted, and no verdict here depends on
+> a line number.** The quotes are the evidence and they all still exist
+> somewhere; what has expired is the coordinate. Nothing above or below is
+> rewritten, because a citation that was accurate on the day it was checked is a
+> record of that day. Re-derive before relying on a number, and read the quote
+> rather than the line.
+
 ## Provenance-stamped generated documents
 
 <!-- axis: Provenance-stamped generated documents; an unstamped file is human-authored and read-only -->
@@ -1623,3 +1655,312 @@ rather than the record itself. The larger option — a live surface of the kind
 DevUI provides — is a different project: a server, a session model, and an
 authentication story the harness has explicitly avoided needing, which is why
 this section proposes the rendering and not the server.
+
+---
+
+# Addendum: axes added by hand, outside run `r_f6dca96683df`
+
+**Read this addendum at a lower confidence than everything above it, and do not
+cite it as the run's finding.** Everything before this line came out of
+comparison run `r_f6dca96683df`: twenty axes against twenty-three reviewed
+agents, with acceptance floors on the ruled-out and gap rows so the result could
+not be fitted to a favourable answer once it was known, and 100 citations every
+one of which was checked to resolve. Nothing in this addendum has any of that.
+Each section here is **one source, read by hand, added by an agent on a stated
+date, with no second reader, no floor, and no sampling frame.** One source
+cannot establish that nobody else does a thing, so no section here may say
+"nobody in the review set" and none does. The verdicts are the addendum author's
+own, in the ledger's vocabulary but not from the ledger, and they are worth
+exactly what one agent's reading is worth.
+
+An axis in here that read as though it had come out of the run would damage the
+argument the twenty above it are making, which rests entirely on having been
+produced under constraints that could have embarrassed it.
+
+## Shared documents as a store, where a tracker gives every decision its own object
+
+<!-- axis: hand-added 2026-08-02 by an agent, from one source; NOT a row of r_f6dca96683df's ledger -->
+
+*Source: `/home/edward/skills/wayfinder_skill.md`, a third-party agent skill for
+planning work too large for one session as a map issue on a tracker with
+decision tickets as child issues. Read in full on 2026-08-02, at this tree's
+`c9d65f9`. It is a skill, not a running agent, so unlike the twenty axes above
+there is no implementation behind it and every claim about it is a claim about a
+document's prose.*
+
+*Verdict, mine and not the ledger's: **plimsoll-gap**, on one rule out of the
+seven mechanisms compared. On five of the seven plimsoll is level or ahead. The
+gap is narrow and it is not a missing feature: it is a design rule plimsoll
+already holds, applies in two places, and does not apply in the two places its
+own measurements say are costing it the most.*
+
+**What plimsoll does today**
+
+Most of wayfinder's mechanism is already here under other names, and the mapping
+is close enough to be worth stating before the gap, because the gap is only
+legible against it.
+
+*Claim by assignment, before any work.* The skill: *"A session **claims** a
+ticket by assigning it to the dev driving the map, **first**, before any work,
+so concurrent sessions skip it. That assignee _is_ the claim: an open,
+unassigned ticket is unclaimed."* plimsoll's is `plimsoll/queue.py:352`:
+
+    def claim(
+
+taking state and claim in one UPDATE, `plimsoll/queue.py:360`:
+
+    """``ready`` → ``running``, taking the claim and its first heartbeat.
+
+plimsoll is ahead here and the difference is expiry. Wayfinder's claim is an
+assignee and nothing reaps it, so a session that dies holds its ticket until a
+human notices. `plimsoll/queue.py:404` reaps, `plimsoll/queue.py:414`:
+
+    A running item whose heartbeat is older than ``ttl_s`` lost its worker.
+
+*The frontier as the open, unblocked, unclaimed set.* The skill: *"A ticket is
+**unblocked** when every ticket blocking it is closed; the **frontier** is the
+open, unblocked, unclaimed children."* plimsoll computes the same set in two
+halves. Unblocked is `plimsoll/queue.py:226`:
+
+    " WHERE d.item_id = ? AND p.state <> 'done'",
+
+promoted by `plimsoll/queue.py:232`, and open-and-unclaimed is the state itself,
+since claimed means `running`. The driver takes the head of exactly that set,
+`plimsoll/lifecycle.py:607`:
+
+    "SELECT id FROM item WHERE run_id = ? AND state = 'ready'"
+
+*One ticket per session.* The skill: *"**never resolve more than one ticket per
+session** — with the exception of research tickets."* plimsoll's unit is finer
+than the brief that prompted this axis assumed: it is one session per item
+**attempt**, not per item. `plimsoll/executor.py:175`:
+
+    # Every attempt begins at PREPARE: resume only within an attempt,
+
+and `plimsoll/executor.py:177`:
+
+    self.sessions.pop(item_id, None)
+
+Within one attempt the delegate does resume across steps
+(`plimsoll/executor.py:193`), which DIVERGENCES.md D14 records and SPEC.md §16
+was amended to admit. So plimsoll is stricter than wayfinder across items and
+retries, and looser within an attempt.
+
+*The destination fixed before anything else.* The skill: *"The destination
+varies per effort, and naming it is the first act of charting"*, and *"The
+destination fixes the scope"*. plimsoll fixes it at INTERPRET, before PLAN
+exists, as the first of six mandatory sections, `plimsoll/interpret.py:50`:
+
+    SPEC_SECTIONS = ("Goal", "Mode", "Acceptance", "Scope", "Out of scope", "Environment")
+
+and holds it fixed for the run's whole life, `plimsoll/interpret.py:77`:
+
+    "description": "One paragraph. On an open run, the frozen goal, verbatim.",
+
+The section list is worth reading beside the skill's map body, which is
+Destination, Notes, Decisions so far, Not yet specified, Out of scope. Two
+documents that have never met agree on Goal/Destination and on Out of scope as
+mandatory, named, top-level sections. That is convergence, not influence.
+
+*Out-of-scope work that never graduates.* Here the brief that prompted this axis
+was wrong in a way worth recording. plimsoll writes an `## Out of scope` section
+(`plimsoll/interpret.py:333`) and **nothing ever reads it**: grepping the package
+for `out_of_scope` finds INTERPRET rendering it, the three `e2e_*` scripts
+feeding it in as fixture input, and `plimsoll/scope.py:42`'s identically named
+function, which is per-item file globbing and a different thing entirely. No
+consumer. plimsoll's actual never-graduates mechanism is the dead-end ledger,
+`plimsoll/plan.py:1533`:
+
+    """The dead-end ledger: every ruled-out claim, in recorded order."""
+
+refusing a restatement at `plimsoll/plan.py:1612`:
+
+    if statement in ruled_out:
+
+That is a stronger mechanism than wayfinder's, which is a bullet in a markdown
+section and a rule telling the agent to respect it. It is also reachable from
+less: see the fog-of-war comparison below.
+
+*Refer by name, not by id.* The brief called `repo.commit_subject` the lesson
+behind this rule and that is not quite what happened. Wayfinder forbids the bare
+id: *"A wall of `#42, #43, #44` is illegible; names read at a glance."*
+plimsoll's commit subject has always carried both, id first, and today's fix
+(`c45bc99`, `073b9cd`) did not replace an id with a name. It bounded the name.
+`plimsoll/repo.py:252`:
+
+    def commit_subject(item_id: str, statement: str) -> tuple[str, bool]:
+
+against `SUBJECT_COLS = 72`, because a 500-character statement on line 1 defeats
+`git log --oneline`. The two rules agree on the destination and arrive from
+opposite directions: wayfinder is fixing ids that carry no meaning, plimsoll was
+fixing names that carry too much. plimsoll has exactly one path that emits what
+wayfinder forbids, `plimsoll/repo.py:294`:
+
+    return f"{item_id}:", bool(statement)
+
+reached only when the id alone fills the 72 columns, and the code says so.
+
+*What resolving a unit of work means.* This is the one place where neither side
+has a gap and the difference is the unit. Wayfinder resolves by *"post the
+answer as a **resolution comment**, **close** the issue"*: no verification,
+because a decision has nothing to verify against. plimsoll ticks only on a
+receipt whose exit code is 0 **and** whose tree matches the tree in front of it,
+`plimsoll/receipts.py:253`:
+
+    if receipt_tree != tree_sha:
+
+Wayfinder plans and hands off; plimsoll builds. Neither owes the other its gate.
+
+**Who does better**
+
+Wayfinder, on one rule, stated at `/home/edward/skills/wayfinder_skill.md:23`:
+
+> The map is an **index**, not a store. It lists the decisions made and points at
+> the tickets that hold their detail; a decision lives in exactly one place — its
+> ticket — so the map never restates it, only gists it and links.
+
+That is plimsoll's dominant merge-conflict source, written down as a design rule
+by a document that has never seen plimsoll. The measurement is in
+PARALLEL-BUILD.md §3 and its 2026-08-02 correction: of `r_b2c588921361`'s 55
+build-item pairs, 39 collide across all files and 36 of the 39 collide only in
+`DIVERGENCES.md`, the one ledger every item was told to append a row to.
+
+Re-derived today, 2026-08-02, by running `scripts/commutability.py` over four
+run roots under `/home/edward/Projects/scratch` (the copies under `evidence/`
+hold documents, not state databases, so they cannot be measured), because the
+generality of the shape is the whole point and one run does not show it:
+
+| run | pairs | collide, all files | collide, code only | what drove it |
+|---|---|---|---|---|
+| `r_b2c588921361` fixrun | 55 | 39 | 6 | `DIVERGENCES.md` 36, `tests/test_spec_amendments.py` 4 |
+| `r_5568723a3f33` spec-audit | 36 | 18 | 0 | `COVERAGE.md` 15, `RULED_OUT.md` 8 |
+| `r_f6dca96683df` comparison | 6 | 1 | 0 | `COMPARISON.md` 1 |
+| `r_f0d47e59d627` todo-run | 55 | 0 | 0 | nothing |
+
+The collision measure is the hunk-overlap one, the same measure §3 of
+PARALLEL-BUILD.md reports, so these numbers are comparable to the 36-of-39
+above. The driver counts are pairs-per-file and a pair colliding in two files is
+counted in both, so they need not sum to the pair count: the fixrun's remaining
+two driver rows, one pair each in `plimsoll/cli.py` and `plimsoll/loop.py`, are
+the only code collisions in the entire table that are not a shared artifact.
+
+Three different runs, four different documents, one shape: **every collision
+recorded in this project's history is two items writing one document, except six
+in the fixrun, and four of those six are one test file that one item created and
+three others edited.** Independent code changes by different items essentially
+never collide. Shared artifacts always do.
+
+plimsoll already holds the rule and applies it twice. Findings, `SCHEMA.md:177`
+(the file is under concurrent edit as this is written, so read the quote and not
+the number):
+
+> set reads their directories and produces the merged artifact. Findings need
+> nothing at all — they already go through SQLite, and `FINDINGS.md` is
+> regenerated whole from the table on every insert.
+
+and assumptions, DIVERGENCES.md D8, decided 2026-08-01 and fixed in `859be79`:
+*"The table is now the record and the file a rendering of it, in the shape
+`findings.py` already had"*. Two documents, both converted, both for exactly
+wayfinder's reason.
+
+It does not hold for `DEVLOG.md`, where the departure is explicit and reasoned,
+`plimsoll/audit.py:172`:
+
+    later entries append beneath it. So ``regenerable: false`` — the log is
+
+and the cost of that departure is visible in the code that pays it: a creation
+race that lost an entry in 195 of 200 trials, closed by an `fcntl.flock` on the
+file itself, `plimsoll/audit.py:217` (`90f097c`, "make the DEVLOG creation
+exclusive, not just the append"):
+
+    fcntl.flock(fd, fcntl.LOCK_EX)
+
+A lock is what you need when a document is a store. A rendering of a table needs
+no lock, because there is no shared file to race for. **A change making the
+`DEVLOG.md` half of this true is in flight on another branch as this section is
+written; it is not in this tree at `c9d65f9`, and nothing here should be read as
+saying it has landed.**
+
+And it does not hold at all for the per-run ledgers, which are the expensive
+case and the one nothing is in flight for. `DIVERGENCES.md`, `COVERAGE.md`,
+`RULED_OUT.md` and `COMPARISON.md` are documents a **checklist** invented, per
+run, and instructed every item to append to: the fixrun's item briefs each end
+*"fill the D9 Decision cell in DIVERGENCES.md"* and so on down the run. The
+harness has no idea these documents exist. It cannot render what it does not
+know the schema of, so the two conversions it has done do not generalise to
+them.
+
+One more comparison, on the section that is nominally plimsoll's strength.
+Wayfinder's fog of war, *"the dim view of decisions and investigations you can
+tell are coming but can't yet pin down"*, graduates into tickets as the frontier
+advances, by step 5 of the working procedure. plimsoll's counterpart is
+`grow_frontier` (`plimsoll/plan.py:1544`) on an open run, and by design it is
+the better of the two: it re-runs the five freeze validations over old and new
+items together, it is gated on the autonomy preset, and it consults the dead-end
+ledger before it will accept a statement. The brief that prompted this axis
+asked me to establish rather than assert that plimsoll's is the weaker. It is
+weaker, and for a reason worse than design.
+
+**`grow_frontier` is called by nothing.** Not by `run_loop`, which reaches
+`stall.check_stall` on the open-mode branch and no growth path; not by any CLI
+subcommand; not by any step tool, since `STEP_TOOLS` offers read_file and
+write_file only. Its only callers in the package are
+`plimsoll/e2e_open.py:270`, a scripted demonstration, and the tests. So the fog
+never graduates on a real run, whatever the map says, and the dead-end ledger's
+refusal above is exercised only where nothing real calls it. This is not a new
+failure class. It is the one this project has already named, `LATER.md:106`:
+
+> ## The failure mode of this codebase is unreachable machinery, not broken machinery
+
+**What a fix would need**
+
+1. **`DEVLOG.md` as a rendering.** A table, a writer, a regeneration, in the
+   shape `findings.py` and `assumptions.py` already have. In flight on another
+   branch as this is written, so the cost is being paid rather than estimated.
+   It removes `plimsoll/audit.py:217`'s flock as a side effect.
+2. **The per-run ledger, which is the real one.** Nothing generalises here,
+   because the harness does not know these documents exist. The two candidate
+   shapes are a generic per-run contribution table (run_id, item_id, key,
+   value), rendered by a declared template the checklist names, or a
+   freeze-time refusal: no two items may declare the same document as a write
+   target. The second is much cheaper and closes the measured case in all four
+   runs above, since every collision in the table is two items and one file.
+   It also needs something plimsoll does not currently require, which is that
+   an item declare where it writes. `item_scope` exists and is *advisory*
+   (`SCHEMA.md`, "an item whose staged footprint falls outside its patterns
+   emits `scope.exceeded` *after* `commit.made`"), so the declaration exists
+   but is not a promise, and a refusal built on it would refuse only the
+   honest.
+3. **`grow_frontier` reached, or deleted.** Either a step tool the model can
+   call on an open run, gated on `auto_grow` exactly as the function already
+   is, or an operator subcommand, or the honest alternative of removing a
+   validated, tested, preset-gated function that no run has ever executed.
+   Which of the three is right is a question about what open mode is for, and
+   this section does not answer it.
+
+**What it would cost**
+
+Item 1 is a day and it is already being spent. It has one real decision in it
+that the FINDINGS conversion did not face: a devlog entry is model prose about
+work already committed, and a regenerated file rewrites history that a human may
+have read and a git history has already recorded. Regenerating whole is right
+for a table and wrong for a log, so the likely landing is append-only rows plus
+a rendering, which gets the no-lock property without claiming the file can be
+rebuilt from nothing.
+
+Item 2 is where the estimate stops being honest. The refusal is genuinely
+cheap, an hour inside `validate_checklist`, and it is a **planner** constraint
+dressed as a harness one: it does not stop two items from colliding, it stops a
+planner from being allowed to ask for it, and the planner routinely asks for
+exactly that because a per-run ledger is a reasonable thing to want. The generic
+contribution table is a week and it is a schema-shaped answer to a
+prompt-shaped problem: it buys the harness a rendering pipeline for documents
+whose schema a model invents at PLAN time and may change at item four. I would
+not build it. The cheap refusal plus a documented convention (a run's ledger is
+written by one triage item that reads its siblings' output, which is exactly
+`SCHEMA.md:176`'s join node) gets most of the value for none of the schema.
+
+Item 3 costs nothing to decide and is worth more than either. It is also the
+only one of the three that this addendum's single source pushed to the surface,
+and it was found by grepping for callers rather than by reading the skill, which
+is the right level of credit to give a one-source axis.
