@@ -10,9 +10,11 @@ protocol, not a reimplementation of it.
   is identical to the default path. "Byte-identical" here means: every
   deterministic artifact compares equal as bytes (out1.txt, out2.txt,
   SPEC.md, ASSUMPTIONS.md, checklist.yaml — the driver pins run id, clock
-  and script), and the event stream compares equal after dropping the two
-  wall-clock-derived fields the fixed clock cannot pin: each event's ``ts``
-  and ``commit.made``'s ``sha`` (commit ids hash the commit timestamp).
+  and script), and the event stream compares equal after dropping the
+  fields no fixed clock and no fixed machine can pin: each event's ``ts``,
+  ``commit.made``'s ``sha`` (commit ids hash the commit timestamp), and
+  ``run.started``'s probed capacity readings (added 2026-08-02: two runs
+  seconds apart read different available memory on a busy box).
   Everything else — seq, type, item ids, receipt ids, tree SHAs, verify
   exits — must match exactly.
 """
@@ -91,15 +93,76 @@ def test_loop_executor_equals_run_step(tmp_path):
 
 
 def _stable_events(project: Path) -> list[dict]:
-    """The event stream minus its two wall-clock-derived fields (docstring)."""
+    """The event stream minus the fields no two runs can share.
+
+    Three now, not two. `run.started` carries the machine as probed at run
+    start (`capacity`, added 2026-08-02), and `memory_available_mb` is a live
+    reading: two runs seconds apart on a busy box read different numbers, so
+    the comparison this test exists to make started failing whenever the two
+    readings happened to differ. It passed alone and failed under the full
+    suite, which is what a machine-dependent value in a cross-run equality
+    check looks like from the outside.
+
+    The volatile readings are dropped and the rest of the block is kept, so
+    the constants the narrowing applies are still compared: those are the
+    same on both paths and a difference in them would be a real one.
+    """
     events = []
     for line in events_path(project).read_text(encoding="utf-8").splitlines():
         event = json.loads(line)
         event.pop("ts")
         if event["type"] == "commit.made":
             event["data"].pop("sha")
+        if event["type"] == "run.started" and "capacity" in event["data"]:
+            for probed in ("memory_available_mb", "cpus"):
+                event["data"]["capacity"].pop(probed, None)
         events.append(event)
     return events
+
+
+def test_stable_events_drops_the_probed_readings_and_keeps_the_constants(tmp_path):
+    """Control for the normalisation above: it must strip exactly the volatile half.
+
+    Written against the real defect rather than a contrived one. Two streams
+    identical apart from the machine's available memory must compare equal,
+    because that difference is the box and not the code; two differing in
+    `worker_memory_mb`, which is a constant both paths apply, must not, because
+    that difference would be real. Against the pre-fix helper the first
+    assertion fails, which is the whole of what went wrong.
+    """
+
+    def stream(project: Path, memory_mb: int, cpus: float, worker_mb: int) -> Path:
+        events_path(project).parent.mkdir(parents=True, exist_ok=True)
+        events_path(project).write_text(
+            json.dumps(
+                {
+                    "run_id": "r_000000000000",
+                    "seq": 0,
+                    "ts": "2026-08-02T00:00:00.000Z",
+                    "type": "run.started",
+                    "item_id": None,
+                    "data": {
+                        "mode": "closed",
+                        "capacity": {
+                            "memory_available_mb": memory_mb,
+                            "cpus": cpus,
+                            "worker_memory_mb": worker_mb,
+                            "worker_memory_measured": False,
+                        },
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        return project
+
+    busy = stream(tmp_path / "busy", 3200, 2.0, 1024)
+    idle = stream(tmp_path / "idle", 7523, 4.0, 1024)
+    retuned = stream(tmp_path / "retuned", 7523, 4.0, 2048)
+
+    assert _stable_events(busy) == _stable_events(idle)
+    assert _stable_events(idle) != _stable_events(retuned)
 
 
 def _git_shape(project: Path) -> tuple[str, str]:
