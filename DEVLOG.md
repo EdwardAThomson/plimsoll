@@ -226,7 +226,7 @@ the one it was to produce this outcome. The whole of 2026-08-02 is the reply.
 
 ## 2026-08-02: what the failed run was worth
 
-Eight branches, 798 tests to 953, none of it produced by a run. Each defect
+Nine branches, 798 tests to 953, none of it produced by a run. Each defect
 below was found by watching runs fail rather than by reading the code, which is
 the pattern this file exists to record.
 
@@ -240,6 +240,7 @@ the pattern this file exists to record.
 | `fix/freeze-judgements` | three refusals at freeze, reported as one: unjustified edges, a verify asserting on its own commit, and D13's missing controls |
 | `fix/part-escape` | a parallel item's writes outside `parts/<id>/` were committed by nothing and destroyed by the next reset |
 | `fix/safe-path` | every run was driven by the code it was editing, and so was the watcher deciding whether it was alive |
+| `fix/replan-on-refusal` | nothing handled `PlanError`, so a refused checklist was a traceback and a dead run rather than the free re-plan the refusal assumes |
 
 Three findings from that work matter more than the fixes.
 
@@ -299,7 +300,7 @@ What is open now, in the order I would take it:
 - **D12, the memory store** (SPEC.md §6). Three of four mechanisms absent, the
   largest known gap, and a phase of work rather than a patch.
 - **D15, `loop.py`**. The ledger recorded 1,594 lines and marked it "worse". It
-  is 2,123 today, because four of this week's fixes landed in it. The
+  is 2,123 today, because three of that day's fixes landed in it. The
   §11 god-file clause has been losing for a fortnight.
 - **A parallel item's own DEVLOG and FINDINGS writes leave its part directory**,
   so they are committed by a later item or reverted by a retry. See `LATER.md`.
