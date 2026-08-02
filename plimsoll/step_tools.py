@@ -3,9 +3,13 @@
 Split out of ``loop.py`` (SPEC.md §11, DIVERGENCES.md D15). Two tool
 definitions, the per-step availability table, and ``_dispatch_tool`` — which is
 the harness-process half of the §8 blast radius and the reason this is its own
-module rather than an appendix to the step runner. Every write an agent makes
-on the ``LoopExecutor`` path passes through ``_resolve`` and the two refusals
-below, so the whole of that envelope reads in one sitting.
+module rather than an appendix to the step runner. Every read and every write
+an agent makes on the ``LoopExecutor`` path passes through ``_resolve`` and the
+two refusals below, so the whole of that envelope reads in one sitting.
+
+The masked-secret refusal sits above the per-tool branches deliberately: §8
+asks for a secret that is unreachable, and a file an agent cannot read but can
+overwrite is not unreachable. See ``_masked_refusal``.
 
 The delegate path (SPEC.md §16) owns its own tool loop and reaches none of
 this; its walls are the worktree, ``safety.delegate_env`` and the harness-side
@@ -51,6 +55,49 @@ STEP_TOOLS: dict[str, tuple[dict[str, Any], ...]] = {
 }
 
 
+def _masked_refusal(rel: str, tool: str) -> str:
+    """Why a masked secret is refused, in terms of the door being knocked on.
+
+    SPEC.md §8's rule is not "the agent will not read it" but "the agent
+    cannot": the file is *unreachable*, and the reference pattern it cites
+    (NanoClaw's shadow-mount over ``/dev/null``) is unreachable in both
+    directions, since a shell read sees an empty file and a shell write lands
+    in ``/dev/null`` while the real secret survives. ``safety.sandboxed_argv``
+    implements exactly that, so the shell door has always been closed to
+    writes as well as reads. This door reads and writes in the harness
+    process, where no mount reaches, so it can only refuse, and D11 closed
+    only its read half, leaving a secret an agent could not read but could
+    destroy.
+
+    Destroy is the right word and is why the write half is not a smaller
+    version of the read half. A leaked ``.env`` is recovered by rotating a
+    key. An overwritten one is not recovered at all: it is untracked, so
+    ``repo.reset_worktree``'s ``git reset --hard`` will not restore it and its
+    ``git clean -fd`` will not even notice it, and the harness holds no other
+    copy. The agent likely to do it is careless rather than hostile: a
+    hostile one has the shell, and the shell door is shut.
+
+    Returned rather than raised, following the read half (D11) and the
+    part-scope refusal below: a plausible thing the agent must not be allowed
+    to do is not the malformed request ``PathEscapesRoot`` answers, so the
+    step is told why, spends no requery, and carries on.
+    """
+    common = (
+        f"refused: {rel!r} is a masked secret (SPEC.md §8); the harness"
+        " makes it unreachable to shell commands"
+    )
+    if tool == "write_file":
+        return (
+            f"{common} and this tool will not overwrite it either. It is"
+            " untracked, so an overwrite would survive every worktree reset"
+            " with no copy left anywhere. Continue without writing it."
+        )
+    return (
+        f"{common} and this tool will not read it either. Continue without"
+        " its contents."
+    )
+
+
 def _resolve(root: Path, rel: str) -> Path:
     root = root.resolve()
     resolved = (root / rel).resolve()
@@ -79,23 +126,21 @@ def _dispatch_tool(
         raise UnknownTool(f"tool {call.name!r} is not available to this step")
     rel = str(call.arguments["path"])
     path = _resolve(root, rel)
+    # SPEC.md §8: the secret must be unreachable, not merely unread, and
+    # unreachable in both directions, which is what the bind mount the shell
+    # door uses already gives it. Checked here, above the per-tool branches,
+    # rather than inside `read_file`: D11 put it in that branch and the write
+    # branch below therefore let an agent destroy the file it could not read.
+    # Any tool this module grows that names a path meets the check too, which
+    # is the property that made the asymmetry possible in the first place.
+    # Both doors read safety.MASKED_FILENAMES, and the refusal is never gated
+    # on sandbox_available(): the shell path degrades to an unsandboxed shell
+    # on a kernel without user namespaces, and inheriting that degradation
+    # would reopen the hole. See `_masked_refusal` for why it is returned
+    # rather than raised (DIVERGENCES.md D11).
+    if safety.is_masked_path(root, rel):
+        return _masked_refusal(rel, call.name)
     if call.name == "read_file":
-        # SPEC.md §8: the secret must be unreachable, not merely unread. The
-        # shell door is masked by a bind mount (safety.sandboxed_argv); this
-        # door reads in the harness process, where no mount reaches, so it
-        # refuses instead. Both doors read safety.MASKED_FILENAMES, and the
-        # refusal is never gated on sandbox_available() — the shell path
-        # degrades to an unsandboxed shell on a kernel without user
-        # namespaces, and inheriting that degradation would reopen the hole.
-        # The refusal is returned, not raised: the step should see why it was
-        # turned away and carry on, where an empty read would be
-        # indistinguishable from an empty file (DIVERGENCES.md D11).
-        if safety.is_masked_path(root, rel):
-            return (
-                f"refused: {rel!r} is a masked secret (SPEC.md §8) — the harness"
-                " makes it unreadable to shell commands and this tool will not"
-                " read it either. Continue without its contents."
-            )
         try:
             return path.read_text(encoding="utf-8")
         except OSError as exc:

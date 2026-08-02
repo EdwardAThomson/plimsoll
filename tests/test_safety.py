@@ -24,7 +24,13 @@ import pytest
 
 from plimsoll import detached, loop, safety
 from plimsoll.faux_backend import FauxBackend, text_response, tool_call_response
-from plimsoll.loop import PinnedContext, _run_shell, assemble_payload, commit_item
+from plimsoll.loop import (
+    PinnedContext,
+    ToolCall,
+    _run_shell,
+    assemble_payload,
+    commit_item,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SENTINEL = "s3cr3t-canary-1a"
@@ -249,6 +255,158 @@ class TestReadFileDoor:
         _, tool_results = _prepare_with(backend, tmp_path)
 
         assert SENTINEL in tool_results[0]
+
+
+# --- the same door, the other direction: the write_file tool ------------------
+
+
+def _execute_with(backend, root):
+    """Drive one real EXECUTE step, the only step that gets ``write_file``."""
+    pinned = PinnedContext(
+        goal="build the thing",
+        item_id="i_aaaaaaaaaaaa",
+        statement="do it",
+        state="running",
+        verify_commands=("test -f out.txt",),
+        blocked=(),
+    )
+    payload = assemble_payload("EXECUTE", pinned, carry="the prepare note")
+    result = loop.run_step(payload, backend, root, model="faux-1")
+    tool_results = [
+        m["content"] for m in backend.calls[-1]["messages"] if m.get("role") == "tool"
+    ]
+    return result, tool_results
+
+
+class TestWriteFileDoor:
+    """A secret the agent cannot read but can destroy is not unreachable.
+
+    SPEC.md §8 asks for a file the agent *cannot* touch, and the pattern it
+    cites (a shadow-mount over ``/dev/null``) is closed in both directions:
+    a shell write through the mount is discarded and the real file survives.
+    D11 closed this door's read half only, so ``write_file`` truncated the
+    very file ``read_file`` refused. Not recoverable, either: a masked file is
+    untracked, so ``reset_worktree`` neither restores nor removes it.
+    """
+
+    def test_write_file_refuses_to_overwrite_the_env_file(self, tmp_path):
+        (tmp_path / ".env").write_text(f"API_KEY={SENTINEL}\n", encoding="utf-8")
+        backend = FauxBackend(
+            script=[
+                tool_call_response(
+                    [("write_file", {"path": ".env", "content": "API_KEY=mine\n"})]
+                ),
+                text_response("carried on without it"),
+            ]
+        )
+        result, tool_results = _execute_with(backend, tmp_path)
+
+        # The secret is still the secret. This is the whole assertion.
+        assert (tmp_path / ".env").read_text(encoding="utf-8") == (
+            f"API_KEY={SENTINEL}\n"
+        )
+        # Refused to the step, like the read half: told at the moment it tries,
+        # so it does not go on believing the write landed.
+        assert len(tool_results) == 1
+        assert tool_results[0].startswith("refused:")
+        assert ".env" in tool_results[0]
+        # A refusal is not model garbage, so it costs no requery.
+        assert (result.text, result.requeries) == ("carried on without it", 0)
+
+    def test_write_file_refuses_a_symlink_pointing_at_the_masked_env(self, tmp_path):
+        """The read half matches as written and after resolution; so must this,
+        or the refusal is one ``ln -s`` away from meaning nothing."""
+        (tmp_path / ".env").write_text(f"API_KEY={SENTINEL}\n", encoding="utf-8")
+        (tmp_path / "notes.txt").symlink_to(tmp_path / ".env")
+        backend = FauxBackend(
+            script=[
+                tool_call_response(
+                    [("write_file", {"path": "notes.txt", "content": "clobbered\n"})]
+                ),
+                text_response("done"),
+            ]
+        )
+        _, tool_results = _execute_with(backend, tmp_path)
+
+        assert (tmp_path / ".env").read_text(encoding="utf-8") == (
+            f"API_KEY={SENTINEL}\n"
+        )
+        assert tool_results[0].startswith("refused:")
+
+    def test_write_file_refusal_holds_without_the_sandbox(self, tmp_path, monkeypatch):
+        """The shell door degrades to a plain shell on a kernel without user
+        namespaces. This half must not inherit that degradation any more than
+        the read half does."""
+        monkeypatch.setattr(safety, "sandbox_available", lambda: False)
+        (tmp_path / ".env").write_text(f"API_KEY={SENTINEL}\n", encoding="utf-8")
+        backend = FauxBackend(
+            script=[
+                tool_call_response([("write_file", {"path": ".env", "content": "x\n"})]),
+                text_response("done"),
+            ]
+        )
+        _, tool_results = _execute_with(backend, tmp_path)
+
+        assert (tmp_path / ".env").read_text(encoding="utf-8") == (
+            f"API_KEY={SENTINEL}\n"
+        )
+        assert tool_results[0].startswith("refused:")
+
+    def test_a_masked_write_comes_back_to_the_step_and_is_never_raised(self, tmp_path):
+        """``PathEscapesRoot`` is a hard raise because it is malformed. Writing
+        ``.env`` is a plausible thing an agent must not be allowed to do (more
+        likely careless than hostile, since a hostile agent has the shell), so
+        it follows the D11 precedent and comes back as a tool result."""
+        (tmp_path / ".env").write_text(f"API_KEY={SENTINEL}\n", encoding="utf-8")
+        call = ToolCall(
+            id="c1", name="write_file", arguments={"path": ".env", "content": "x\n"}
+        )
+
+        result = loop._dispatch_tool(
+            tmp_path, frozenset({"read_file", "write_file"}), call
+        )
+
+        assert result.startswith("refused:")
+        assert (tmp_path / ".env").read_text(encoding="utf-8") == (
+            f"API_KEY={SENTINEL}\n"
+        )
+
+    def test_masked_write_negative_control_an_ordinary_path_is_written(
+        self, tmp_path, monkeypatch
+    ):
+        """The control on the widened check, two ways in one test. An ordinary
+        write is untouched (the refusal is aimed at the masked name, not at
+        writing), and with the name out of ``MASKED_FILENAMES`` the *same*
+        write to ``.env`` lands, so the assertions above are load-bearing on
+        the mask and not on some accident of the fixture (SPEC.md §10)."""
+        (tmp_path / ".env").write_text(f"API_KEY={SENTINEL}\n", encoding="utf-8")
+        allowed = frozenset({"read_file", "write_file"})
+
+        ordinary = loop._dispatch_tool(
+            tmp_path,
+            allowed,
+            ToolCall(
+                id="c1",
+                name="write_file",
+                arguments={"path": "src/out.txt", "content": "built\n"},
+            ),
+        )
+        assert ordinary.startswith("wrote ")
+        assert (tmp_path / "src/out.txt").read_text(encoding="utf-8") == "built\n"
+
+        monkeypatch.setattr(safety, "MASKED_FILENAMES", ())
+        unmasked = loop._dispatch_tool(
+            tmp_path,
+            allowed,
+            ToolCall(
+                id="c2",
+                name="write_file",
+                arguments={"path": ".env", "content": "clobbered\n"},
+            ),
+        )
+
+        assert unmasked.startswith("wrote ")
+        assert (tmp_path / ".env").read_text(encoding="utf-8") == "clobbered\n"
 
 
 # --- detached child environment ---------------------------------------------
