@@ -152,6 +152,12 @@ def start(
         argv = child_argv(
             root, run_id, state_root=state_root, backend=backend,
             script=script, model=model, executor=executor,
+            # Dropped here for the whole life of the feature. `child_argv`
+            # rendered the flag correctly and had a test proving it;
+            # `start` took the parameter, ignored it, and defaulted the
+            # child to serial. Since `--detach` is how every real run is
+            # launched, parallelism shipped on 2026-08-01 and never once ran.
+            max_parallel=max_parallel,
         )
 
     lock_fd = os.open(lock_path(root), os.O_RDWR | os.O_CREAT, 0o644)
