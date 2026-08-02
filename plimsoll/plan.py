@@ -36,6 +36,13 @@ Decisions scoped to this item:
   three are evidenced by run r_8d33e3b4185c, which chained six unrelated items
   into a total order (nine hours lost) and wrote item i_c140e5bbe4ac's verify
   against its own unmade commit (blocked after two correct attempts).
+- **A refused checklist is re-asked, up to ``MAX_PLAN_ATTEMPTS`` times.**
+  ``plan_until_accepted`` catches ``ChecklistRefused``, hands PLAN every
+  problem it was refused for, and asks again; the freeze event records how
+  many attempts the frozen checklist took. Refusing at freeze is only cheap
+  if something re-plans, and until this existed nothing did: the refusal
+  reached ``cmd_run`` as a traceback and the run died with INTERPRET already
+  paid for. Every attempt is pre-freeze, so the one-way freeze is untouched.
 - **YAML is hand-rendered** with JSON-quoted scalars (JSON strings are valid
   YAML) — no PyYAML dependency, consistent with the survey stamp parser.
   The stamp is ``interpret.render_stamp(regenerable=False)``, which
@@ -64,6 +71,7 @@ from pathlib import Path
 from typing import Any
 
 from plimsoll.db import LIVE_VERIFY_SQL
+from plimsoll.events import append_event, events_path
 from plimsoll.interpret import (
     InterpretResult,
     RefusingHumanOverwrite,
@@ -75,6 +83,18 @@ from plimsoll.survey import parse_stamp
 from plimsoll.turn import Backend, Turn, Usage
 
 CHECKLIST_FILENAME = "checklist.yaml"
+
+# PLAN calls per run, at most: the first, plus two after a refusal
+# (``plan_until_accepted``). The bound is about what another call can add, not
+# about model quality. Every retry carries the complete refusal
+# (``ChecklistRefused.problems``, all of it, not the first line), and the three
+# judgements were already stated at length in the first prompt, so a checklist
+# refused twice on rules it has now been given three times is a planner not
+# acting on instruction rather than one that got unlucky. Against that, each
+# attempt is a whole model call on the longest prompt in the preamble: a
+# refusal costs no work, which is the entire argument for refusing at freeze,
+# but it is not free of money. Three is where those meet.
+MAX_PLAN_ATTEMPTS = 3
 
 ITEM_KINDS = ("build", "inquiry")
 ITEM_OWNERS = ("agent", "HUMAN")
@@ -1101,8 +1121,45 @@ def freeze_checklist(conn: sqlite3.Connection, run_id: str) -> None:
     conn.execute("UPDATE item SET frozen = 1 WHERE run_id = ?", (run_id,))
 
 
+def refusal_feedback(problems: Iterable[str]) -> str:
+    """The block a re-asked PLAN is given: every refused thing, numbered.
+
+    Built from ``ChecklistRefused.problems`` and not from the rendered message,
+    because what PLAN must be told is the whole list. A planner sent back over
+    one unjustified edge when three were refused re-plans three times, learns
+    one thing per call, and pays for each of them: the aggregate refusal exists
+    precisely so that cannot happen, and reconstructing the feedback from
+    anything narrower than ``problems`` would give the saving straight back.
+
+    The remedies are not repeated here. They are already in the prompt this
+    block is appended to, at length, with the run ids that earned them; saying
+    them twice in one call would spend context to tell the model what it has
+    just read. What this adds is the part the prompt cannot contain: which
+    items, in the checklist it just emitted, failed which check.
+    """
+    listed = tuple(problems)
+    numbered = "\n".join(
+        f"{index}. {problem.lstrip()}" for index, problem in enumerate(listed, start=1)
+    )
+    plural = "problem" if len(listed) == 1 else "problems"
+    return (
+        "YOUR PREVIOUS CHECKLIST WAS REFUSED AT FREEZE. Nothing was written:"
+        " no checklist.yaml, no rows, no work started, so this costs a re-plan"
+        " and nothing else. Plan the whole run again.\n\n"
+        f"{len(listed)} {plural}, every one of which must be fixed; a"
+        " checklist that fixes some of them is refused again:\n\n"
+        f"{numbered}\n\n"
+        "The rules these break are stated above; re-read them. Emit a complete"
+        " checklist, not a patch: the items you keep must be re-emitted"
+        " unchanged."
+    )
+
+
 def _render_prompt(
-    prompt: str, interpretation: InterpretResult, environment: str = ""
+    prompt: str,
+    interpretation: InterpretResult,
+    environment: str = "",
+    refusal: str = "",
 ) -> str:
     acceptance = "\n".join(
         f"- {e.criterion} — verified by: {e.command}" for e in interpretation.acceptance
@@ -1204,6 +1261,9 @@ def _render_prompt(
         f"Acceptance:\n{acceptance}\n\n"
         + (f"{environment}\n\n" if environment else "")
         + f"Operator prompt:\n{prompt}"
+        # Last, so the refusal is the final thing read rather than a note
+        # buried above the goal it is about.
+        + (f"\n\n{refusal}" if refusal else "")
     )
 
 
@@ -1219,17 +1279,32 @@ def plan(
     created_at: int,
     model: str = "faux-1",
     environment: str = "",
+    prior_refusals: tuple[tuple[str, ...], ...] = (),
 ) -> PlanResult:
     """Drive one turn, validate, render ``checklist.yaml``, load, freeze.
 
     Validation precedes every side effect: an invalid checklist writes no
     file and no rows. The write itself follows the stamped-write discipline —
     an existing unstamped ``checklist.yaml`` is human-authored and refused.
+
+    ``prior_refusals`` is this run's freeze refusals so far, newest last, each
+    one a ``ChecklistRefused.problems``. It does two jobs, and they are one
+    fact: the most recent refusal becomes the feedback block in the prompt
+    (``refusal_feedback``), and the whole history goes into ``plan.frozen`` so
+    the stream says how many attempts the frozen checklist took and what the
+    refused ones got wrong. Only the newest is sent to the model, because each
+    attempt emits a whole new checklist and item ids are derived from run id
+    and ordinal, so an older refusal names ids that now belong to different
+    items and replaying it would be worse than saying nothing.
+
+    ``plan_until_accepted`` is the caller that fills it; a caller that wants
+    exactly one attempt calls this and gets today's behaviour.
     """
     root = Path(root)
 
     turn = Turn(backend=backend, model=model, tools=[EMIT_CHECKLIST_TOOL])
-    turn.add_user(_render_prompt(prompt, interpretation, environment))
+    refusal = refusal_feedback(prior_refusals[-1]) if prior_refusals else ""
+    turn.add_user(_render_prompt(prompt, interpretation, environment, refusal))
     response = turn.send()
 
     call = next((c for c in response.tool_calls if c.name == "emit_checklist"), None)
@@ -1251,10 +1326,98 @@ def plan(
     stamp = render_stamp(run_id, generated_at, regenerable=False)
     _write_stamped(checklist_path, stamp, render_checklist_yaml(checklist))
     load_checklist(conn, run_id, checklist, created_at=created_at)
+    # SCHEMA.md §3 registers `plan.frozen` with `item_count, commit_sha`,
+    # "checklist loaded and frozen", and until now nothing emitted it: the one
+    # plan-stage event in the registry was written by no code, so a reader of
+    # the stream could not see PLAN at all. `commit_sha` is null and honestly
+    # so: the preamble commit is made after PLAN returns
+    # (cli._commit_preamble), and there is no sha to name yet.
+    #
+    # `attempts`/`refusals` ride on this event rather than on a `plan.refused`
+    # of their own because the event `type` CHECK is generated from
+    # db.EVENT_TYPES and adding to it is a schema change. Emitted only on a
+    # real freeze, so the event never claims a checklist froze that did not;
+    # the terminal refusal is reported to the operator instead, who is at the
+    # terminal by construction (PLAN runs in the foreground process, before
+    # `--detach` forks and before any watcher exists, so there is nobody else
+    # to alert).
+    append_event(
+        conn,
+        events_path(root),
+        run_id,
+        "plan.frozen",
+        data={
+            "item_count": len(checklist.items),
+            "commit_sha": None,
+            "attempts": len(prior_refusals) + 1,
+            "refusals": [list(refused) for refused in prior_refusals],
+        },
+    )
 
     return PlanResult(
         checklist=checklist, checklist_path=checklist_path, usage=response.usage
     )
+
+
+def plan_until_accepted(
+    prompt: str,
+    interpretation: InterpretResult,
+    backend: Backend,
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    root: Path,
+    generated_at: str,
+    created_at: int,
+    model: str = "faux-1",
+    environment: str = "",
+    attempts: int = MAX_PLAN_ATTEMPTS,
+) -> PlanResult:
+    """``plan()``, re-asked when freeze refuses, at most ``attempts`` times.
+
+    The case for refusing at freeze rather than later is that no work has
+    happened yet, so re-planning is free (``validate_freeze_judgements``). That
+    argument only holds if something actually re-plans: with nothing catching
+    ``ChecklistRefused``, a refusal was a traceback and a dead run, and on a
+    detached run it killed the child mid-preamble with INTERPRET already paid
+    for. This is the re-plan the refusal was promising.
+
+    Every retry is a fresh ``plan()`` call and therefore a fresh ``Turn``: a
+    new checklist emitted whole, not the refused one repaired in place. That is
+    the same closed-payload discipline every other step uses, and it is what
+    makes the refusal safe to act on, since a checklist assembled from a
+    conversation would carry forward exactly the items that were refused.
+
+    Nothing here weakens a judgement to make the retry easier: the same three
+    checks run on every attempt, and the last refusal is re-raised unchanged
+    for the caller to report. Nor is any of this the frozen-plan re-planning
+    DESIGN-DEBT.md rules out: every attempt happens before the first row is
+    written, so no freeze is ever reopened.
+    """
+    if attempts < 1:
+        raise ValueError(f"attempts must be at least 1; got {attempts}")
+    history: list[tuple[str, ...]] = []
+    for attempt in range(1, attempts + 1):
+        try:
+            return plan(
+                prompt,
+                interpretation,
+                backend,
+                conn,
+                run_id=run_id,
+                root=root,
+                generated_at=generated_at,
+                created_at=created_at,
+                model=model,
+                environment=environment,
+                prior_refusals=tuple(history),
+            )
+        except ChecklistRefused as exc:
+            if attempt == attempts:
+                raise
+            history.append(exc.problems)
+    # `attempts >= 1` and the loop either returns or raises on its last pass.
+    raise AssertionError("plan_until_accepted fell out of its attempt loop")
 
 
 # --- frontier growth (core-plan #20, open runs only) -------------------------
