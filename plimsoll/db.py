@@ -28,7 +28,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 STATE_DIR = ".plimsoll"
 # Run roots created before the tool was named carry `.harness/`. They are read
@@ -567,6 +567,35 @@ ALTER TABLE receipt ADD COLUMN output_tail TEXT;
 ALTER TABLE receipt ADD COLUMN output_truncated INTEGER NOT NULL DEFAULT 0;
 """
 
+# Schema v16: a dependency may say why it is one.
+#
+# PLAN of run r_8d33e3b4185c was given five unrelated defects in five modules,
+# produced six items, and chained them into a straight line: #1 on #0, #2 on
+# #1, #3 on #2, #4 on #3. Its own declared scopes said the four edges were
+# fiction (five disjoint sets of files, intersecting only in `tests/`, which
+# every item declared). Item #0 blocked twenty-one minutes in, five items that
+# could all have run sat `pending` behind it, the queue had nothing runnable,
+# the run exhausted, and the machine did nothing for nine hours.
+#
+# `plan.validate_dependency_justification` refuses that shape at freeze, where
+# refusal is cheap because no work has happened yet. This column is its escape
+# hatch: genuine dependencies between items with disjoint files exist (A writes
+# a document B reads; A adds a flag B's test invokes without B editing the file
+# that defines it), and an edge that would otherwise be refused is allowed if
+# PLAN states why. Deliberately weak enforcement, since a model will write a
+# plausible sentence if asked for one; the mechanical rule catches the
+# pathological chain for free and the reason turns the rest into something a
+# reading operator can audit.
+#
+# NULL is the overwhelming common case, so this is an ADD COLUMN. The v3 freeze
+# triggers need no change: `trg_item_dep_frozen_no_insert/update/delete` fire on
+# the table and name no columns, so the new one is already immutable once the
+# item is frozen. Unlike v13's verify amendment there is no door to open here, a
+# reason is written with its row while the item is still frozen=0.
+_DDL_V16 = """
+ALTER TABLE item_dep ADD COLUMN reason TEXT;
+"""
+
 _MIGRATIONS: dict[int, str] = {
     1: _DDL_V1,
     2: _DDL_V2,
@@ -583,6 +612,7 @@ _MIGRATIONS: dict[int, str] = {
     13: _DDL_V13,
     14: _DDL_V14,
     15: _DDL_V15,
+    16: _DDL_V16,
 }
 
 TABLES = (
