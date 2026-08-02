@@ -335,6 +335,46 @@ def _render_spec_body(spec: _SpecArgs) -> str:
     )
 
 
+def read_spec_bullets(root: str | Path, heading: str) -> tuple[str, ...]:
+    """The bullet lines under one ``SPEC.md`` heading, verbatim, minus markers.
+
+    The reader half of ``_render_spec_body``. Growth (``plan.consider_growth``)
+    is the first caller: mid-run it has the goal on the ``run`` row and nothing
+    else, because ``acceptance`` and ``out_of_scope`` are rendered into
+    ``SPEC.md`` and stored in no column. Reading the rendering back is the only
+    route that needs no migration, and SPEC.md §2 makes it a safe one for a
+    *read*: the file is the harness's own projection of what INTERPRET emitted.
+
+    Tolerant by construction, because every way this can be absent is legal:
+    an ``adopt`` run writes no SPEC.md at all, an operator's own SPEC.md has
+    whatever headings they chose, and an older run's file predates a heading
+    added later. All of those return ``()``: a growth prompt missing a
+    boundary paragraph is worse than one that has it, and far better than a
+    finished run that dies reading a file.
+
+    ``- (none)`` is the renderer's own placeholder for an empty list and comes
+    back as ``()`` rather than as a bullet saying "(none)".
+    """
+    path = Path(root) / "SPEC.md"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return ()
+    bullets: list[str] = []
+    inside = False
+    for line in text.splitlines():
+        if line.startswith("## "):
+            if inside:
+                break
+            inside = line[3:].strip().casefold() == heading.strip().casefold()
+            continue
+        if inside and line.startswith("- "):
+            bullet = line[2:].strip()
+            if bullet and bullet != "(none)":
+                bullets.append(bullet)
+    return tuple(bullets)
+
+
 def _refuse_if_human(path: Path) -> None:
     """§2 fail-safe: an existing file without a valid stamp is read-only."""
     if path.exists() and parse_stamp(path.read_text(encoding="utf-8")) is None:

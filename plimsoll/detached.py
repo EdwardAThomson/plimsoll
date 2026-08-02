@@ -648,8 +648,18 @@ def main(argv: list[str] | None = None) -> int:
         # default, so a run's model was whatever the CLI happened to be
         # configured to regardless of what the operator asked for.
         executor = DelegateExecutor(model=args.model)
+        # Frontier growth is a harness-side model call of PLAN's shape rather
+        # than an item step, so it needs a transport even where the delegate
+        # owns the tool loop. Same class `cli.cmd_run` builds for INTERPRET
+        # and PLAN on this path; without it an open delegate run reaches its
+        # growth boundary with nobody to ask and ends on the checklist it
+        # froze, which is the defect this parameter exists to close.
+        from plimsoll.delegate_backend import DelegateBackend
+
+        planner = DelegateBackend(model=args.model, cwd=root)
     else:
         backend = _build_backend(args.backend, args.script, args.model)
+        planner = backend
         # executor=None: run_item builds the default LoopExecutor — the
         # pre-seam path, byte-identical (test_executor_protocol.py).
         executor = None
@@ -671,6 +681,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_parallel=args.max_parallel,
                 control_root=state_root,
                 executor=executor,
+                planner=planner,
                 # A live clock, not the frozen ``now``: each step boundary
                 # re-reads it so the heartbeat actually advances (1b-11).
                 clock=lambda: int(time.time()),
