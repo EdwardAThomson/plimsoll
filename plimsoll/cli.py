@@ -526,19 +526,34 @@ def cmd_finding(args: argparse.Namespace) -> int:
     caught and re-raised as `CliError`, so the agent reads the same sentence
     the library raises rather than a traceback or a second, drifting copy of
     the rules. What this function owns is everything `record_finding` cannot
-    see: which run, that the run is still open, that it is an open-mode run at
-    all, and that a named item belongs to it.
+    see: which run, and that a named item belongs to it. It no longer owns any
+    restriction on the run's mode or lifecycle, because there is not one left:
+    both were retired, and the comments below say by what.
     """
     root = Path(args.directory).expanduser().resolve()
     _require_state(root)
     conn = open_db(root)
     try:
         run = _latest_open_run(conn)
-        if run["ended_at"] is not None:
-            raise CliError(
-                f"run {run['id']} already ended ({run['end_reason']}); a finished"
-                " run's ledger is history, not a place to write"
-            )
+        # An ended run may record a finding too, and this is the second half of
+        # the same refusal `amend-verify` dropped, retired for the same reason
+        # and necessarily at the same time. The amendment gate is paid with an
+        # established finding of the run whose verify is being replaced. A
+        # verify proved wrong after its run ended is proved wrong with evidence
+        # gathered after the end, so refusing the finding there would have left
+        # the reopened door with nothing able to unlock it: the correction path
+        # reachable in principle and not in fact, which is the exact failure
+        # 5be7909 fixed one case of and this file's own comments call this
+        # codebase's signature bug.
+        #
+        # Nothing about a run's completion claim moves. A finding is not a
+        # receipt and never ticked anything; `amend.unpark` refuses an ended
+        # run, so no item changes state either. What the record gains is the
+        # ability to say why an item really blocked, and what it keeps is the
+        # ability to tell the two apart: `recorded_at` is after `run.ended_at`,
+        # `finding.recorded` lands after `run.ended` in the stream, and
+        # `FINDINGS.md` marks the block as recorded after the run ended.
+        #
         # A closed run may record a finding. It could not until 2026-08-01, and
         # the refusal's own reasoning is what retired it: "a closed run's
         # progress rendering never reads the finding table, so a finding
@@ -616,24 +631,36 @@ def cmd_amend(args: argparse.Namespace) -> int:
     Validation belongs to `amend.amend_verify`, which owns the evidential
     gate; its refusals are re-raised verbatim so the agent reads the sentence
     the library raises rather than a second, drifting copy. What this owns is
-    which run, and that the run is still open: amending a finished run's
-    checklist edits history.
+    which run, and saying afterwards what the amendment did and did not move.
+
+    An ended run is no longer refused. It used to be, on the ground that a
+    finished run's checklist is history rather than a place to write, and the
+    ground was half right. The incident that motivated this whole correction
+    path was a closed run whose verify was proved wrong *after* it ended, and
+    after the end is exactly when the evidence usually exists: the run has
+    stopped competing for the tree, and the failing command can be re-run
+    honestly. Refusing there left the ledger with a false statement about why
+    an item blocked, permanently, which is a worse record than a corrected one.
+
+    What is not opened is the tally. `amend.unpark` refuses an ended run, so
+    the item stays blocked and "9 of 11 complete, 1 blocked" still describes
+    the moment the run stopped. The amendment lands beside that as a later
+    correction, marked as one on the `verify.amended` event and by its position
+    after `run.ended` in the stream, and this prints which of the two happened.
     """
     root = Path(args.directory).expanduser().resolve()
     _require_state(root)
     conn = open_db(root)
     try:
         run = _latest_open_run(conn)
-        if run["ended_at"] is not None:
-            raise CliError(
-                f"run {run['id']} already ended ({run['end_reason']}); a finished"
-                " run's checklist is history, not a place to write"
-            )
+        after_end = run["ended_at"] is not None
+        end_reason = run["end_reason"]
         try:
             new_id = amend.amend_verify(
                 conn,
                 events_path(root),
                 run["id"],
+                root=root,
                 verify_cmd_id=args.verify,
                 command=args.command,
                 justified_by=args.justified_by,
@@ -654,7 +681,13 @@ def cmd_amend(args: argparse.Namespace) -> int:
 
     print(f"amended {args.verify} -> {new_id} on {item_id} (run {run_id})")
     print(f"justified by {args.justified_by}; the superseded verify is kept")
-    if moved:
+    if after_end:
+        print(
+            f"run {run_id} had already ended ({end_reason}): this is a"
+            f" correction to the run's record, not a change to what it did."
+            f" {item_id} stays blocked and the run's own tally is untouched"
+        )
+    elif moved:
         print(f"{item_id} returned to ready; resume with: plimsoll resume {root}")
     else:
         print(f"{item_id} was not parked; nothing to unblock")
@@ -841,13 +874,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     find = sub.add_parser(
         "finding",
-        help="record what an open run established, or ruled out",
+        help="record what a run established, or ruled out",
         description="Record one finding against this directory's latest run."
-        " Open runs only: a finding is the open-mode unit of result (SPEC.md"
-        " §7), and it is what `plimsoll progress` renders and what the stall"
-        " check counts as progress. Every finding carries its evidence and the"
-        " route that obtained it; a ruled-out one also carries the obstruction"
-        " that closed the route.",
+        " Any run: a finding is the open-mode unit of result (SPEC.md §7), and"
+        " on an open run it is what `plimsoll progress` renders and what the"
+        " stall check counts as progress. A closed run records findings too"
+        " (5be7909), and so does a run that has already ended, because"
+        " `plimsoll amend-verify` is paid for with an established finding and a"
+        " verify proved wrong parks on exactly those runs. On those a finding"
+        " is not progress and earns no tick; it is evidence. Every finding"
+        " carries its evidence and the route that obtained it; a ruled-out one"
+        " also carries the obstruction that closed the route.",
     )
     find.add_argument("directory", help="the run's root")
     # Exactly one of the two SCHEMA.md §1 statuses, and no default: an
@@ -909,7 +946,11 @@ def build_parser() -> argparse.ArgumentParser:
         " justified it. That finding must be established, must belong to this"
         " run, and must name the verify id, because the freeze is what makes"
         " a completion count mean anything and evidence is the only thing"
-        " worth opening it for.",
+        " worth opening it for. The replacement also ships a negative control"
+        " and both are run before anything is written: the control must fail"
+        " and neither may be unrunnable. The replacement need not pass here:"
+        " an item at this door is usually parked with work still owed, and"
+        " whether the new verify passes is the verify path's question.",
     )
     amd.add_argument("directory", help="the run's root")
     amd.add_argument(
@@ -926,9 +967,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     amd.add_argument(
         "--negative-control",
-        default=None,
-        help="optional: a command that must exit non-zero, proving the new"
-        " verify can fail (SPEC.md §3)",
+        required=True,
+        help="a command that must exit non-zero, proving the replacement can"
+        " fail (SPEC.md §3 rule 3). It is run here, before the amendment is"
+        " written, and the amendment is refused if it passes",
     )
     amd.set_defaults(func=cmd_amend)
 

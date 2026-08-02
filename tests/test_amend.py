@@ -33,10 +33,22 @@ ITEM = "i_00000000000a"
 VERIFY = "v_000000000001"
 NOW = 1_753_747_200
 GOOD = "test $(ls reviews | wc -l) -ge 10"
+# The control for GOOD: the same shape against a threshold the tree cannot
+# meet, so it fails for the reason a control is supposed to fail for. `false`
+# would satisfy the gate too and prove nothing, which is the limit of what any
+# mechanical check can see and is said out loud in `plimsoll/amend.py`.
+CONTROL = "test $(ls reviews | wc -l) -ge 1000"
 
 
 @pytest.fixture
 def env(tmp_path):
+    # `_prove` runs both commands in the run root before writing anything, so
+    # the tree the fixture builds is now part of the fixture: ten reviews make
+    # GOOD pass and CONTROL fail, which is the legitimate amendment's shape.
+    reviews = tmp_path / "reviews"
+    reviews.mkdir()
+    for n in range(10):
+        (reviews / f"{n}.md").write_text("x", encoding="utf-8")
     conn = open_db(tmp_path)
     with conn:
         conn.execute(
@@ -78,14 +90,16 @@ def _finding(conn, path, root, *, names=VERIFY, status="established", **over):
     return record_finding(conn, path, RUN_ID, **kwargs)
 
 
-def _amend(conn, path, fid, *, command=GOOD, verify=VERIFY):
+def _amend(conn, path, root, fid, *, command=GOOD, verify=VERIFY, control=CONTROL):
     return amend.amend_verify(
         conn,
         path,
         RUN_ID,
+        root=root,
         verify_cmd_id=verify,
         command=command,
         justified_by=fid,
+        negative_control=control,
         now=NOW,
     )
 
@@ -94,7 +108,7 @@ class TestTheDoorOpens:
     def test_an_evidenced_amendment_replaces_the_verify(self, env):
         conn, path, root = env
         fid = _finding(conn, path, root)
-        new_id = _amend(conn, path, fid)
+        new_id = _amend(conn, path, root, fid)
 
         row = conn.execute(
             "SELECT command, supersedes, justified_by FROM verify_cmd WHERE id = ?",
@@ -105,7 +119,7 @@ class TestTheDoorOpens:
     def test_the_superseded_verify_is_kept(self, env):
         """Append-only: the old row and any receipt against it survive."""
         conn, path, root = env
-        _amend(conn, path, _finding(conn, path, root))
+        _amend(conn, path, root, _finding(conn, path, root))
         assert conn.execute(
             "SELECT COUNT(*) FROM verify_cmd WHERE item_id = ?", (ITEM,)
         ).fetchone()[0] == 2
@@ -117,14 +131,14 @@ class TestTheDoorOpens:
         """The point of the whole feature. An amended item still held by the
         test that was proved wrong would be a cosmetic correction."""
         conn, path, root = env
-        new_id = _amend(conn, path, _finding(conn, path, root))
+        new_id = _amend(conn, path, root, _finding(conn, path, root))
         live = amend.live_verifies(conn, ITEM)
         assert [v["id"] for v in live] == [new_id]
         assert [v["command"] for v in live] == [GOOD]
 
     def test_unparking_clears_the_failures_that_the_old_verify_caused(self, env):
         conn, path, root = env
-        _amend(conn, path, _finding(conn, path, root))
+        _amend(conn, path, root, _finding(conn, path, root))
         assert amend.unpark(conn, path, RUN_ID, ITEM, now=NOW) is True
         assert conn.execute(
             "SELECT state, consecutive_failures, block_reason FROM item WHERE id = ?",
@@ -134,7 +148,7 @@ class TestTheDoorOpens:
     def test_the_amendment_is_in_the_event_stream(self, env):
         conn, path, root = env
         fid = _finding(conn, path, root)
-        new_id = _amend(conn, path, fid)
+        new_id = _amend(conn, path, root, fid)
         import json
 
         (data,) = conn.execute(
@@ -148,10 +162,10 @@ class TestTheDoorOpens:
     def test_a_chain_of_amendments_is_allowed(self, env):
         """A correction can itself be wrong; only the last link gates."""
         conn, path, root = env
-        first = _amend(conn, path, _finding(conn, path, root))
+        first = _amend(conn, path, root, _finding(conn, path, root))
         second_finding = _finding(conn, path, root, names=first)
         second = _amend(
-            conn, path, second_finding, command="test -s AXES.md", verify=first
+            conn, path, root, second_finding, command="test -s AXES.md", verify=first
         )
         assert [v["id"] for v in amend.live_verifies(conn, ITEM)] == [second]
 
@@ -160,7 +174,7 @@ class TestTheDoorStaysShut:
     def test_an_unknown_finding_is_refused(self, env):
         conn, path, root = env
         with pytest.raises(amend.UnjustifiedAmendment):
-            _amend(conn, path, "f_000000000000")
+            _amend(conn, path, root, "f_000000000000")
         assert len(amend.live_verifies(conn, ITEM)) == 1
 
     def test_a_ruled_out_finding_cannot_justify_an_amendment(self, env):
@@ -168,7 +182,7 @@ class TestTheDoorStaysShut:
         conn, path, root = env
         fid = _finding(conn, path, root, status="ruled_out")
         with pytest.raises(amend.UnjustifiedAmendment, match="established"):
-            _amend(conn, path, fid)
+            _amend(conn, path, root, fid)
 
     def test_a_finding_that_names_another_verify_is_refused(self, env):
         """Without this the gate is a formality: any established finding
@@ -176,13 +190,13 @@ class TestTheDoorStaysShut:
         conn, path, root = env
         fid = _finding(conn, path, root, names="v_999999999999")
         with pytest.raises(amend.UnjustifiedAmendment, match="does not name"):
-            _amend(conn, path, fid)
+            _amend(conn, path, root, fid)
 
     def test_a_second_amendment_of_the_same_verify_is_refused(self, env):
         conn, path, root = env
-        first = _amend(conn, path, _finding(conn, path, root))
+        first = _amend(conn, path, root, _finding(conn, path, root))
         with pytest.raises(amend.AlreadyAmended, match=first):
-            _amend(conn, path, _finding(conn, path, root), command="test -f x")
+            _amend(conn, path, root, _finding(conn, path, root), command="test -f x")
 
     def test_an_identical_replacement_is_refused(self, env):
         """An amendment that changes nothing spends the door for nothing, and
@@ -192,6 +206,7 @@ class TestTheDoorStaysShut:
             _amend(
                 conn,
                 path,
+                root,
                 _finding(conn, path, root),
                 command="test $(ls . | wc -l) -ge 10",
             )
@@ -199,12 +214,12 @@ class TestTheDoorStaysShut:
     def test_an_empty_replacement_is_refused(self, env):
         conn, path, root = env
         with pytest.raises(amend.UselessAmendment):
-            _amend(conn, path, _finding(conn, path, root), command="   ")
+            _amend(conn, path, root, _finding(conn, path, root), command="   ")
 
     def test_a_verify_from_another_run_is_refused(self, env):
         conn, path, root = env
         with pytest.raises(amend.UnknownVerify):
-            _amend(conn, path, _finding(conn, path, root), verify="v_deadbeefdead")
+            _amend(conn, path, root, _finding(conn, path, root), verify="v_deadbeefdead")
 
     def test_a_refusal_leaves_the_checklist_untouched(self, env):
         conn, path, root = env
@@ -212,10 +227,157 @@ class TestTheDoorStaysShut:
             "SELECT id, command FROM verify_cmd WHERE item_id = ?", (ITEM,)
         ).fetchall()
         with pytest.raises(amend.AmendError):
-            _amend(conn, path, "f_000000000000")
+            _amend(conn, path, root, "f_000000000000")
         assert conn.execute(
             "SELECT id, command FROM verify_cmd WHERE item_id = ?", (ITEM,)
         ).fetchall() == before
+
+
+class TestTheDoorCostsEvidence:
+    """The price is a run, not a sentence (SPEC.md §3 rule 3, amended 2026-08-01).
+
+    The finding gate above is a substring test on prose the same agent wrote,
+    so on its own it charges a paragraph for a test replacement. §3 rule 3
+    requires a negative control because "a verification that has never failed
+    is not evidence", and until this class existed a replacement installed
+    here shipped `negative_control = NULL` and was the one verify in the run
+    exempt from the rule. Nothing executed anything at amendment time either,
+    so a replacement that the shell could not even start would have been
+    written into the frozen checklist and discovered one attempt later.
+    """
+
+    def test_an_amendment_with_no_negative_control_is_refused_control(self, env):
+        """The control for the whole fix, and the pre-fix behaviour it names.
+
+        Before this, exactly this call returned a new verify id: the row went
+        in with a NULL control, the item was unparked, and neither command had
+        been run. That is the door costing a sentence. It must now cost a run,
+        so the refusal is typed, the checklist is untouched, and the item is
+        still gated by the verify it arrived with.
+        """
+        conn, path, root = env
+        fid = _finding(conn, path, root)
+        with pytest.raises(amend.UncontrolledAmendment, match="never failed"):
+            _amend(conn, path, root, fid, control=None)
+        assert [v["id"] for v in amend.live_verifies(conn, ITEM)] == [VERIFY]
+        assert conn.execute(
+            "SELECT COUNT(*) FROM verify_cmd WHERE item_id = ?", (ITEM,)
+        ).fetchone()[0] == 1
+
+    def test_a_check_that_cannot_fail_is_refused(self, env):
+        """The control is run, and passing is the one result it may not have."""
+        conn, path, root = env
+        with pytest.raises(amend.ControlDidNotFail, match="exited 0"):
+            _amend(conn, path, root, _finding(conn, path, root), control="true")
+        assert [v["id"] for v in amend.live_verifies(conn, ITEM)] == [VERIFY]
+
+    def test_a_check_the_shell_could_not_run_is_refused(self, env):
+        """127 is an exit, not a result. Without this the whole requirement is
+        defeated by a typo: a misspelt control "fails" every time and proves
+        nothing at all about the replacement."""
+        conn, path, root = env
+        with pytest.raises(amend.NothingRan, match="127"):
+            _amend(
+                conn,
+                path,
+                root,
+                _finding(conn, path, root),
+                control="plimsoll-no-such-binary-9f2c",
+            )
+
+    def test_a_check_identical_to_the_replacement_is_refused(self, env):
+        """Running one command twice cannot separate "this test can fail" from
+        "this tree is broken"."""
+        conn, path, root = env
+        with pytest.raises(amend.UncontrolledAmendment, match="byte-identical"):
+            _amend(conn, path, root, _finding(conn, path, root), control=GOOD)
+
+    def test_a_replacement_the_shell_could_not_run_is_refused(self, env):
+        """The other direction. A replacement that cannot start would re-park
+        the item on its next attempt, having spent the one door the freeze
+        allows and left the checklist gated by nothing runnable."""
+        conn, path, root = env
+        with pytest.raises(amend.NothingRan, match="127"):
+            _amend(
+                conn,
+                path,
+                root,
+                _finding(conn, path, root),
+                command="plimsoll-no-such-binary-9f2c",
+            )
+
+    def test_a_replacement_that_fails_now_is_still_installed(self, env):
+        """The ordering decision, asserted rather than left to the docstring.
+
+        An item is at this door because it parked, and parked usually means
+        the work is unfinished as well as the test wrong. Requiring exit 0
+        here would refuse the honest correction written before the remaining
+        work lands, and would select replacements for passing against the
+        current tree, which is the failure the module is a defence against.
+        `test -s AXES.md` exits 1 in this fixture and the amendment stands.
+        """
+        conn, path, root = env
+        assert not (root / "AXES.md").exists()
+        new_id = _amend(
+            conn, path, root, _finding(conn, path, root), command="test -s AXES.md"
+        )
+        assert [v["id"] for v in amend.live_verifies(conn, ITEM)] == [new_id]
+
+    def test_both_commands_are_really_executed(self, env):
+        """Required-but-never-run is the shape of the defect this replaces, so
+        the proof is a side effect on disk rather than an exit code we chose."""
+        conn, path, root = env
+        _amend(
+            conn,
+            path,
+            root,
+            _finding(conn, path, root),
+            command="touch replacement-ran",
+            control="touch check-ran; false",
+        )
+        assert (root / "check-ran").exists()
+        assert (root / "replacement-ran").exists()
+
+    def test_nothing_is_executed_before_the_finding_gate_answers(self, env):
+        """A verify command is routinely a whole test suite. Every refusal the
+        database can answer is answered first, so a request with no evidence
+        never costs the wall clock."""
+        conn, path, root = env
+        with pytest.raises(amend.UnjustifiedAmendment):
+            _amend(
+                conn,
+                path,
+                root,
+                "f_000000000000",
+                command="touch replacement-ran",
+                control="touch check-ran; false",
+            )
+        assert not (root / "check-ran").exists()
+        assert not (root / "replacement-ran").exists()
+
+    def test_the_exit_codes_reach_the_event_stream(self, env):
+        """`verify_cmd` stores the control command; nothing stored that it was
+        run or what it returned, and an operator reading the amendment later
+        could not tell an executed door from the paragraph it replaced."""
+        import json
+
+        conn, path, root = env
+        _amend(conn, path, root, _finding(conn, path, root))
+        (data,) = conn.execute(
+            "SELECT data FROM event WHERE type = 'verify.amended'"
+        ).fetchone()
+        event = json.loads(data)
+        assert event["negative_control_exit"] != 0
+        assert event["replacement_exit"] == 0
+
+    def test_the_check_is_stored_on_the_replacement_row(self, env):
+        """Amendment time is not the only time it matters: `check_gate` reads
+        `negative_control` on every tick, and a NULL there exempts the row."""
+        conn, path, root = env
+        new_id = _amend(conn, path, root, _finding(conn, path, root))
+        assert conn.execute(
+            "SELECT negative_control FROM verify_cmd WHERE id = ?", (new_id,)
+        ).fetchone()[0] == CONTROL
 
 
 class TestTheStorageLayerAlso:
@@ -351,6 +513,8 @@ class TestReachable:
                     GOOD,
                     "--justified-by",
                     fid,
+                    "--negative-control",
+                    CONTROL,
                 ]
             )
             == 0
@@ -385,6 +549,8 @@ class TestReachable:
                     GOOD,
                     "--justified-by",
                     fid,
+                    "--negative-control",
+                    CONTROL,
                 ]
             )
             == 1

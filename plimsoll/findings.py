@@ -269,23 +269,48 @@ def render_findings_body(conn: sqlite3.Connection, run_id: str) -> str:
     end, and the finding that replaced it carries a ``- supersedes:`` line.
     Nothing is dropped: the ledger is append-only, and a claim that had to be
     corrected is itself a fact about how the run went.
+
+    A finding recorded after the run ended says so, on a ``- recorded:`` line.
+    Ended runs accept findings because ``amend-verify`` is paid for with one
+    and a verify proved wrong after the end is proved wrong with evidence
+    gathered after the end. That is a correction *to* the run rather than
+    something the run did, and the difference has to survive into the
+    rendering, or a reader of ``FINDINGS.md`` sees a flat list in which the
+    run appears to have known things it did not know while it was running.
+    Derived from ``recorded_at`` against ``run.ended_at``, both of which are
+    already stored: nothing here needs a column.
     """
     rows = conn.execute(
-        "SELECT id, status, claim, evidence, obtained_by, obstruction, supersedes"
+        "SELECT id, status, claim, evidence, obtained_by, obstruction, supersedes,"
+        " recorded_at"
         " FROM finding WHERE run_id = ? ORDER BY recorded_at, id",
         (run_id,),
     ).fetchall()
+    (ended_at,) = conn.execute(
+        "SELECT ended_at FROM run WHERE id = ?", (run_id,)
+    ).fetchone() or (None,)
     replaced_by = {
         row[6]: row[0] for row in rows if row[6] is not None
     }  # old id -> the id that replaced it
 
     def block(row: sqlite3.Row, *, superseded_by: str | None) -> list[str]:
-        _, status, claim, evidence, obtained_by, obstruction, supersedes = row
+        (
+            _,
+            status,
+            claim,
+            evidence,
+            obtained_by,
+            obstruction,
+            supersedes,
+            recorded_at,
+        ) = row
         lines = [f"### {claim}", ""]
         lines += field_lines("evidence", evidence)
         lines += field_lines("obtained_by", obtained_by)
         if status == "ruled_out":
             lines += field_lines("obstruction", obstruction)
+        if ended_at is not None and recorded_at > ended_at:
+            lines.append("- recorded: after the run ended")
         if supersedes is not None:
             lines.append(f"- supersedes: {supersedes}")
         if superseded_by is not None:
