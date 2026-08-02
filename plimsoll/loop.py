@@ -131,6 +131,7 @@ from plimsoll.repo import (
     _numstat_totals,  # noqa: F401 — re-export
     _orientation,
     commit_item,
+    commit_subject,  # noqa: F401 — re-export
     out_of_part_changes,
     reset_worktree,
     stage_all,
