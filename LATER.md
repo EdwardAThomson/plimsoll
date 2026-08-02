@@ -334,3 +334,60 @@ July incident this section is about, therefore still has no correction path.
 Also outside what it can change: the timeout (copied off the superseded row),
 the assertion regex (a parameter of the library function that the subcommand
 does not expose), adding or removing a verify, and item text or scope.
+
+**2026-08-02: the door now costs a control, and it opens on ended runs.**
+`--negative-control` is required and is executed before the amendment is
+written: the control must exit non-zero and both commands must be runnable
+(126 and 127 are refused on either side, because a misspelt control "fails"
+every time and proves nothing). The replacement is deliberately *not* required
+to pass, since demanding exit 0 would select replacements for passing against
+the current tree, which is the failure this door exists to prevent
+reintroduced by the gate meant to close it. What it was before is worse than
+the paragraph above says: `--negative-control` existed, was optional, was
+stored, and was never run, and `receipts.check_gate` enforces a control only
+where one is defined, so a replacement installed through the door arrived
+NULL-controlled and became the one verify in the run exempt from §3 rule 3.
+Ended runs are now amendable, with the transition refused rather than the
+amendment: the item stays `blocked`, so the tally the run claimed still
+describes the moment it stopped, and `verify.amended` carries `after_run_ended`
+so a reader can tell a correction *of* a run from one made *by* it.
+`plimsoll finding` was opened on ended runs in the same change, because the
+gate demands a finding of the same run and the evidence for a verify proved
+wrong after the end is gathered after the end.
+
+What is still open is the half this section always said was the hard one. The
+gate is still a substring test, the finding is still written by the same agent
+whose work the verify is failing, and `false` is still a negative control that
+exits non-zero and proves nothing. No mechanical check can see that. The
+discrimination between a wrong test and correct-code-fails remains the
+operator's, exercised by reading amendments after the fact.
+
+## A parallel item's own DEVLOG and FINDINGS writes leave its part directory
+
+Found 2026-08-02 by the agent that fixed the surrounding defect, and left
+standing because it is a different bug with a different fix.
+
+A parallel item commits scoped to `parts/<item_id>`. Its own required
+documents are not written there. `audit.append_devlog` writes the item's
+`DEVLOG.md` entry at the *run root*, after the footprint capture and before
+the scoped commit, and `plimsoll finding` writes `FINDINGS.md` at the run root
+too. So a parallel item's DEVLOG entry is never in its own commit, and neither
+is the finding an inquiry item was instructed to record, which is the whole
+output of the only item class that runs parallel today.
+
+Those files then sit dirty at the root until one of two things happens to
+them, and neither is correct: a later serial item's `git add -A` sweeps them
+into *its* commit, attributing one item's record to another, or a serial
+retry's `git reset --hard` reverts them and the record is gone. The run's
+event stream still holds the finding, which is why this has not shown up as
+lost data, but SPEC.md §7's artifact table and the commit history disagree
+about what happened.
+
+The fix is not the one applied to escaping *agent* writes, which are now
+refused at the tool seam and reported at commit. These are the harness's own
+writes and they are correct to make; what is wrong is where they land relative
+to the pathspec that commits them. Either the documents move into the part
+directory and are assembled at the barrier, or the commit's pathspec learns
+about them by name. The four harness documents are currently excluded from the
+escape report by name, so the advisory signal stays useful, which means this
+gap is now silent again by deliberate choice rather than by oversight.
