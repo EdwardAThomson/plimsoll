@@ -29,9 +29,11 @@ import pytest
 from plimsoll import blocked, lifecycle, loop
 from plimsoll.db import open_db
 from plimsoll.events import events_path
+from plimsoll.executor import LoopExecutor
 from plimsoll.faux_backend import FauxBackend, text_response, tool_call_response
 from plimsoll.progress import render_progress
 from plimsoll.survey import parse_stamp
+from plimsoll.turn import AuthFailure, TransientBackendError
 
 RUN_ID = "r_1234567890ab"
 NOW = 1_753_747_200
@@ -328,7 +330,9 @@ def _git(root, *args):
     ).stdout
 
 
-def _loop_item(conn, *, verify, statement="write out.txt", max_retries=None):
+def _loop_item(
+    conn, *, verify, statement="write out.txt", max_retries=None, negative_control=None
+):
     with conn:
         conn.execute(
             "INSERT INTO item (id, run_id, ordinal, statement, kind, owner, state,"
@@ -336,10 +340,12 @@ def _loop_item(conn, *, verify, statement="write out.txt", max_retries=None):
             " VALUES (?, ?, 0, ?, 'build', 'agent', 'ready', ?, 0, 0, ?)",
             (LOOP_ITEM, RUN_ID, statement, max_retries, NOW),
         )
+        # The control goes in at insert time: once the checklist is frozen the
+        # verify is immutable, which is the point of freezing it.
         conn.execute(
-            "INSERT INTO verify_cmd (id, item_id, command, timeout_s)"
-            " VALUES (?, ?, ?, 60)",
-            (f"v_{LOOP_ITEM}_0", LOOP_ITEM, verify),
+            "INSERT INTO verify_cmd (id, item_id, command, negative_control, timeout_s)"
+            " VALUES (?, ?, ?, ?, 60)",
+            (f"v_{LOOP_ITEM}_0", LOOP_ITEM, verify, negative_control),
         )
         conn.execute("UPDATE item SET frozen = 1 WHERE run_id = ?", (RUN_ID,))
 
@@ -443,3 +449,187 @@ class TestThePerItemPaths:
         assert (item_state, kind) == ("blocked", "sticky")
         raised = _events_of(conn, "blocked.raised")
         assert raised[0]["owed"] == "exit 2"
+
+
+# --- the other three sticky parks -------------------------------------------
+#
+# D6 stopped at SPEC.md §7's two names on purpose, reasoning that widening a
+# trigger silently is how a rule stops meaning what it says. What that reasoning
+# could not weigh is the change D6 itself made. Before it, no BLOCKED.md existed
+# mid-run and a park that wrote nothing left an absence. After it, the file
+# exists and is a whole-file rendering of current state, so a park that skips
+# the re-render leaves a "Parked" ledger that presents itself as complete with
+# the item that just parked missing from it. That is §7's own opening failure,
+# "the check reported nothing and that looked like all-clear".
+#
+# `blocked.foreign_report` does not catch this. It refuses a file belonging to
+# another run, and a stale file of ours carries this run's id in its stamp.
+#
+# The three: the §5 ceiling trip, §4 rung 3 with rotations exhausted, and the
+# gate anomaly. All three end `blocked(sticky)`, which is a §7 watcher alert
+# condition and, by each recorder's own reasoning, a state only an operator can
+# clear.
+
+
+class AlwaysRaises:
+    """A backend that raises the same exception on every ``complete``."""
+
+    def __init__(self, exc: Exception):
+        self.exc = exc
+
+    def complete(self, messages, tools=None):
+        raise self.exc
+
+
+def _second_item(conn, item_id, *, verify, statement, ordinal=1):
+    with conn:
+        conn.execute(
+            "INSERT INTO item (id, run_id, ordinal, statement, kind, owner, state,"
+            " max_retries, consecutive_failures, frozen, created_at)"
+            " VALUES (?, ?, ?, ?, 'build', 'agent', 'ready', NULL, 0, 0, ?)",
+            (item_id, RUN_ID, ordinal, statement, NOW),
+        )
+        conn.execute(
+            "INSERT INTO verify_cmd (id, item_id, command, timeout_s)"
+            " VALUES (?, ?, ?, 60)",
+            (f"v_{item_id}_0", item_id, verify),
+        )
+        conn.execute("UPDATE item SET frozen = 1 WHERE id = ?", (item_id,))
+
+
+class TestTheOtherThreeParks:
+    def test_a_cost_cap_trip_renders_blocked_md(self, repo, loop_db):
+        """SPEC.md §5's ceiling parks sticky and only an operator raising the
+        cap or unblocking clears it. That is precisely what §7 says BLOCKED.md
+        is for, and the operator whose item died on the cap was reading a file
+        that did not mention it. `faux` is metered, so the $5 absolute cap
+        applies and one $6 PREPARE trips it before EXECUTE is ever asked for."""
+        conn, path = loop_db
+        _loop_item(conn, verify="true", statement="the expensive one")
+        backend = FauxBackend(script=[text_response("pricey note", cost_usd=6.0)])
+
+        state = loop.run_item(conn, path, LOOP_ITEM, backend, repo, now=NOW)
+
+        assert state == "blocked"
+        assert len(backend.calls) == 1, "aborted at the trip, never wound down"
+        text = (repo / "BLOCKED.md").read_text(encoding="utf-8")
+        assert "the expensive one" in text
+        assert "item cost cap tripped" in text
+        assert "- block_kind: sticky" in text
+        assert parse_stamp(text) is not None
+
+    def test_an_exhausted_credential_renders_blocked_md(self, repo, loop_db):
+        """§4 rung 3 with no rotation left. The credential is the operator's to
+        replace and nothing else in the run will ask for it."""
+        conn, path = loop_db
+        _loop_item(conn, verify="true", statement="needs a working key")
+        executor = LoopExecutor(
+            backend=AlwaysRaises(AuthFailure("key revoked")), model="faux-1"
+        )
+
+        state = loop.run_item(
+            conn,
+            path,
+            LOOP_ITEM,
+            FauxBackend(script=[]),
+            repo,
+            now=NOW,
+            executor=executor,
+        )
+
+        assert state == "blocked"
+        text = (repo / "BLOCKED.md").read_text(encoding="utf-8")
+        assert "needs a working key" in text
+        assert "auth failure: key revoked" in text
+        assert "- block_kind: sticky" in text
+
+    def test_a_lying_verify_renders_blocked_md(self, repo, loop_db):
+        """The gate anomaly: the verify passed and so did its negative control,
+        so the verify cannot fail and is not evidence. A retry re-runs the same
+        lie, so the item parks for a human, who needs to be told which verify.
+        """
+        conn, path = loop_db
+        _loop_item(
+            conn,
+            verify="true",
+            statement="asserts nothing at all",
+            negative_control="true",
+        )
+
+        state = loop.run_item(conn, path, LOOP_ITEM, _two_steps(), repo, now=NOW)
+
+        assert state == "blocked"
+        text = (repo / "BLOCKED.md").read_text(encoding="utf-8")
+        assert "asserts nothing at all" in text
+        assert "negative control for `true` did not fail" in text
+        assert "- block_kind: sticky" in text
+
+    def test_a_cap_trip_after_an_exit_2_park_is_not_left_out_of_the_ledger(
+        self, repo, loop_db
+    ):
+        """The shape the defect actually took. One item parks on exit 2 and
+        BLOCKED.md is written naming it. A second trips the cap. Unfixed, the
+        file on disk still says one item is parked, carries this run's stamp,
+        and passes `foreign_report`: a complete-looking ledger that is wrong.
+        """
+        conn, path = loop_db
+        _loop_item(conn, verify="exit 2", statement="needs an API key")
+        second = "i_bbbbbbbbbbbb"
+        _second_item(conn, second, verify="true", statement="the expensive one")
+
+        assert loop.run_item(conn, path, LOOP_ITEM, _two_steps(), repo, now=NOW) == (
+            "blocked"
+        )
+        after_first = (repo / "BLOCKED.md").read_text(encoding="utf-8")
+        assert "the expensive one" not in after_first
+
+        backend = FauxBackend(script=[text_response("pricey", cost_usd=6.0)])
+        assert loop.run_item(conn, path, second, backend, repo, now=NOW + 10) == (
+            "blocked"
+        )
+
+        text = (repo / "BLOCKED.md").read_text(encoding="utf-8")
+        assert "needs an API key" in text, "the first park must survive the render"
+        assert "the expensive one" in text
+        # And the staleness guard cannot save a reader here: the file is ours.
+        assert blocked.foreign_report(repo, RUN_ID) is None
+
+    def test_park_control_a_released_attempt_renders_no_blocked_md(
+        self, repo, loop_db
+    ):
+        """The control on the widening. `park_recorded` renders only when the
+        recorder returned ``blocked``, and the two endings either side of the
+        three above are releases, not parks: a pause and a transport-exhausted
+        abandon each end the attempt with nothing owed and the item back on the
+        queue. Neither may leave a report saying a human is needed."""
+        conn, path = loop_db
+        _loop_item(conn, verify="true", statement="interrupted, not parked")
+
+        paused = loop.run_item(
+            conn,
+            path,
+            LOOP_ITEM,
+            _two_steps(),
+            repo,
+            now=NOW,
+            control=lambda: "pause",
+        )
+        assert paused == "paused"
+        assert not (repo / "BLOCKED.md").exists()
+
+        executor = LoopExecutor(
+            backend=AlwaysRaises(TransientBackendError("502 upstream")),
+            model="faux-1",
+            sleep=lambda _s: None,
+        )
+        exhausted = loop.run_item(
+            conn,
+            path,
+            LOOP_ITEM,
+            FauxBackend(script=[]),
+            repo,
+            now=NOW + 10,
+            executor=executor,
+        )
+        assert exhausted == "transport_exhausted"
+        assert not (repo / "BLOCKED.md").exists()

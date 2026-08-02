@@ -17,11 +17,17 @@ SPEC.md §8–§9 in one module, three legs:
   to a plain shell when it does not, because a hardened kernel without
   user namespaces must not brick the loop.
 - ``MASKED_FILENAMES`` / ``is_masked_path`` name that same set of secrets
-  for the loop's ``read_file`` tool, which is the other door onto the
-  worktree and reads in-process, where no mount can reach it. The two
-  doors close differently and must: the shell door masks (the command
-  succeeds and sees an empty file, a property nothing can bypass), the
-  tool door refuses (SPEC.md §8, DIVERGENCES.md D11).
+  for the loop's ``read_file`` and ``write_file`` tools, which are the
+  other door onto the worktree and run in-process, where no mount can
+  reach them. The two doors close differently and must: the shell door
+  masks (the command succeeds and sees an empty file, a property nothing
+  can bypass), the tool door refuses (SPEC.md §8, DIVERGENCES.md D11).
+  Both close in *both directions*. The bind mount above is not a read
+  mask: a shell write through it lands in ``/dev/null`` and the real
+  secret survives, so the shell door has always been shut to writes too.
+  D11 shut only the tool door's read half, which left a secret an agent
+  could not read but could destroy. Destroy is literal: a masked file is
+  untracked, so no worktree reset restores it.
 - ``assert_not_main_checkout`` refuses to run where the operator's own
   checkout is: the agent gets a worktree, never the main checkout
   (SPEC.md §8).
