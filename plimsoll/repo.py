@@ -155,6 +155,55 @@ def stage_all(
     return files, insertions, deletions, paths
 
 
+def footprint(root: Path) -> tuple[str, ...]:
+    """Every path that differs from HEAD right now, repo-relative POSIX.
+
+    The same name-list `stage_all` reports, read at a moment of the caller's
+    choosing rather than at commit time. `run_item` takes one before it runs
+    the item's verify commands and one after, and the difference is the set of
+    files the *harness* created by running them.
+    """
+    return _diff_vs_head(Path(root), None)[1]
+
+
+def discard(root: Path, paths: tuple[str, ...]) -> tuple[str, ...]:
+    """Delete untracked ``paths`` from the worktree; return what actually went.
+
+    Narrow on purpose. Only files, only untracked ones, and only the paths the
+    caller hands over: a tracked path is never touched, so a verify that
+    *modified* something the item owns cannot be undone from here, and a
+    deletion the verify performed is left as the item's business.
+
+    Empty directories are left standing. They are invisible to git, so they
+    reach no commit and no scope diff, and `reset_worktree`'s ``git clean
+    -fd`` takes them on the next retry. Removing them here would be a second
+    kind of write for no gain.
+    """
+    root = Path(root)
+    if not paths:
+        return ()
+    tracked = {
+        p
+        for p in _git(root, "ls-files", "-z", "--", *paths).split("\0")
+        if p
+    }
+    gone = []
+    for path in paths:
+        if path in tracked:
+            continue
+        target = root / path
+        try:
+            if target.is_file() or target.is_symlink():
+                target.unlink()
+                gone.append(path)
+        except OSError:
+            # Reported by omission from the return value. A file the harness
+            # cannot remove is a file it will commit, which is the pre-fix
+            # behaviour and not worth failing an earned tick over.
+            continue
+    return tuple(gone)
+
+
 def out_of_part_changes(root: Path) -> tuple[str, ...]:
     """What a parallel item wrote that its own scoped commit will not take.
 

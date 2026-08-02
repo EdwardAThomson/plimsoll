@@ -164,6 +164,7 @@ class StepPayload:
             f"You are the {self.step} step of an autonomous build harness, "
             "working one checklist item. Do this step's job, then reply with "
             "a short plain-text note for the next step.\n\n"
+            f"{self._commit_block()}"
             "Pinned context:\n"
             f"## Goal\n{self.pinned.goal}\n\n"
             f"## Current item\n{self.pinned.item_id} "
@@ -173,6 +174,52 @@ class StepPayload:
             f"## Open blocked items (do not re-attempt)\n{blocked}\n\n"
             f"{self._findings_block()}"
             f"## {self.step} input\n{self.carry}\n"
+        )
+
+    def _commit_block(self) -> str:
+        """The one git operation the harness keeps for itself (SPEC.md §9).
+
+        "One item, one commit" is stated in `loop.py`'s docstring as "the
+        COMMIT session summarizes for the commit body; the git commit itself
+        is made mechanically by the harness, citing the item id", and nothing
+        ever said so to the agent. On the delegate path (SPEC.md §16) the
+        agent owns its own tool loop and runs with
+        ``--permission-mode bypassPermissions``, so nothing stops it reaching
+        for git — and a step named COMMIT is an invitation. Run
+        r_bf597934b31e committed twice for every one of its six items: the
+        delegate's own commit with a model-chosen subject and the operator's
+        git identity on it, then the harness's.
+
+        That is not a cosmetic duplication. The delegate's commit takes the
+        item's real diff, so the harness's mechanical commit is left holding
+        DEVLOG.md and whatever the verify dropped — and the property
+        DESIGN-DEBT.md files as an axis where this project is ahead, a
+        derived subject under a distinct unsigned identity, ends up on the
+        commit that contains none of the work while the work itself carries
+        an ambient identity and a subject a model chose.
+
+        Rendered for every step, not only COMMIT. PREPARE and EXECUTE hold
+        the same tools and the same worktree, and an instruction that arrives
+        only at the step named after the mistake arrives too late.
+
+        This is a prompt and prompts are not guarantees.
+        ``isolation.COMMIT_LOCK`` is a ``threading.RLock`` and the delegate is
+        another process, so nothing in the harness can currently exclude it
+        from git; what closes that is enforcement, and it is not here.
+        """
+        return (
+            "## The commit is the harness's, not yours\n"
+            "One item, one commit, and the harness makes it: after this step "
+            "it stages the worktree and commits under a subject it derives "
+            "from the item id, as an identity that marks the work as an "
+            "agent's. Do not run `git commit`, `git add`, `git reset`, `git "
+            "stash` or anything else that writes to git history or the index. "
+            "A commit you make carries whatever git identity is ambient and a "
+            "subject nobody derived, and it takes the diff out of the "
+            "harness's commit, which then records the item as having changed "
+            "almost nothing. Leave your work in the worktree; that is what "
+            "gets committed. Reading git — `git status`, `git log`, `git "
+            "diff` — is fine and often useful.\n\n"
         )
 
     def _prior_attempt_block(self) -> str:
