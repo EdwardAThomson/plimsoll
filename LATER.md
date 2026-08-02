@@ -554,6 +554,14 @@ the check needs scoping to commits touching the item's own paths. Half a day.
 `PARALLEL-BUILD.md` §4 lists the same fact as the assumption most worth
 checking before its stage 2, and this is the measurement: it does not hold.
 
+**2026-08-02, stage 1: not closed, and it does not need to be.** The hand-off
+out of a work worktree is a diff between two tree objects computed from the
+working files, so an agent commit inside the worktree is already in what
+crosses, and the item still produces exactly one harness-made commit in the run
+root. What remains open is a delegate committing in the *run root* itself,
+which stage 1 makes rarer, since no executor step runs there any more, without
+making it impossible.
+
 ## A parallel item's verify droppings are still reported as escapes
 
 `loop._verify_artifacts` (2026-08-02) discards a verify's out-of-scope

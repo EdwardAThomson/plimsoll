@@ -880,6 +880,25 @@ earlier ones, and because it touches documents a human also edits.
   so the worktree has to survive between attempts rather than being created per
   attempt, and something has to prune the ones whose items never come back. I
   did not work out where that lifecycle belongs.
+
+  > **Amendment, 2026-08-02, stage 1 as built.** Answered by removing the
+  > premise. The worktree is per *attempt*, and a work-phase abandon lands its
+  > partial work into the run root before releasing the claim, unverified and
+  > uncommitted, which is precisely the tree the pre-split loop left behind for
+  > the same reason. The next attempt seeds from that. §4's meaning is
+  > unchanged, since the written work is not wiped; the worktree's lifetime
+  > stays inside one `run_item` call; and nothing has to prune the worktrees
+  > whose items never come back, because none survive. Three existing tests
+  > kept their assertions unaltered as a result, because they simulate the
+  > surviving work by writing into the run root, which is where it now is.
+  > **Answered, 2026-08-02: yes.** All six items of run `r_bf597934b31e`
+  > self-committed, unprompted, under `--permission-mode bypassPermissions`.
+  > Stage 1 is designed for it rather than against it: the hand-off is a diff
+  > between two tree objects read from the *working files*, so committed,
+  > staged, dirty and untracked work all cross by one route and the patch
+  > cannot tell which was which. That is why a cherry-pick was refused, since
+  > it takes commits only and would drop everything the agent left dirty.
+
 - **Whether the agent still commits on its own.** `a0e185d` proves it did on
   2026-08-01, and `plan.validate_verify_targets` has since removed the verify
   shape that caused it. Whether a delegate under `bypassPermissions` does it
