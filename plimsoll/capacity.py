@@ -29,10 +29,32 @@ a check built on it would refuse to work at all.
 Everything here fails open. A machine we cannot measure gets the benefit of the
 doubt, because a capacity probe that blocks a run on its own inability to read
 a file has invented a failure rather than prevented one.
+
+**Capacity is not SPEC.md §5's ceiling, and the two answer different
+questions.** §5's ceiling is about spend: it is what makes an unbounded open
+run safe to walk away from, it is fixed by the operator when the run is
+created, it alerts and the run continues. Capacity is about the machine: it is
+what makes *concurrency* safe, nobody sets it, it is re-read at every dispatch
+because the machine changes underneath a run while a budget does not, and it
+narrows a batch instead of alerting. A run that is within budget and out of
+memory is not over its ceiling, it is about to be killed, and no ceiling in
+`bounds.py` would have seen it coming. Nothing here reads a ceiling and nothing
+in `bounds.py` reads the machine; the vocabularies are kept apart on purpose,
+because the one word covering both is how an operator comes to believe that a
+run inside its budget is a run that is safe to dispatch work on.
+
+**What is pinned, and where.** `probe()` is read once at run start and pinned
+into `run.started` (`Capacity.pinned`, written by `lifecycle`), for the same
+reason `environment.py` pins the toolchain: a run that was throttled cannot
+otherwise be told apart afterwards from one that was not, which is precisely
+the question run r_b2c588921361's own data could not answer. Those pinned facts
+are a record, never an input: `affordable_workers` re-probes, because a value
+read at run start is stale by the time a batch is dispatched.
 """
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -42,7 +64,21 @@ from pathlib import Path
 # and is named as one; it is deliberately generous, because the cost of
 # over-reserving is a narrower batch and the cost of under-reserving is the
 # OOM killer choosing which worker dies.
+#
+# It is still a guess on 2026-08-02 and is deliberately left as one. Measuring
+# it honestly means observing a real worker: sampling the peak RSS of a
+# delegate step's whole process tree (the `claude -p` session, the node
+# processes it forks, and the verify suite beside them) across enough real
+# steps to have a distribution rather than an anecdote. That cannot be done
+# from a worktree with no live run in it, and a number sourced from something
+# other than a measurement (`free` on an idle box, a container's own limit,
+# another project's figure) would read as measured while being exactly as
+# unfounded as this one, minus the label. So it keeps the label. Every run now
+# pins it beside the reading it was applied to, with `worker_memory_measured`
+# false, so a reader of a narrowed run can see which half of the arithmetic
+# was observed and which half was assumed.
 WORKER_MEMORY_MB = 1024
+WORKER_MEMORY_MEASURED = False
 
 # Kept back for everything that is not this run: the operator's shell, the
 # editor, the host's own services. A run that consumes the last megabyte has
@@ -52,15 +88,51 @@ HEADROOM_MB = 512
 
 @dataclass(frozen=True)
 class Capacity:
-    """What we could read, and how. ``available_mb`` is None when unreadable."""
+    """What we could read, and how. A reading is None when unreadable.
+
+    ``cpus`` is how many CPUs this process may actually use, which on a
+    throttled container is not how many the host has. It is recorded and never
+    acted on: memory is what the OOM killer counts, and a starved CPU makes a
+    run slow rather than dead. LATER.md asked for it because it is the same
+    class of fact as memory, and a run that took four times as long as its
+    twin is a question somebody will ask later.
+    """
 
     available_mb: int | None
     source: str
+    cpus: float | None = None
+    cpu_source: str = ""
 
     def render(self) -> str:
         if self.available_mb is None:
-            return f"- memory: UNREADABLE   (probe: {self.source})"
-        return f"- memory available: {self.available_mb} MiB   (probe: {self.source})"
+            memory = f"- memory: UNREADABLE   (probe: {self.source})"
+        else:
+            memory = (
+                f"- memory available: {self.available_mb} MiB   (probe: {self.source})"
+            )
+        if self.cpus is None:
+            return memory
+        return f"{memory}\n- cpus: {self.cpus:g}   (probe: {self.cpu_source})"
+
+    def pinned(self) -> dict:
+        """The run-start record, for ``run.started``'s ``data``.
+
+        Both readings and both constants, because the reader's question is
+        "was this run throttled", and the reading alone does not answer it:
+        whether 2000 MiB was tight depends on what a worker was assumed to
+        want and what was held back, and neither of those is in the reading.
+        ``worker_memory_measured`` is false and says so in the record rather
+        than only in a comment nobody reading a run's data will see.
+        """
+        return {
+            "memory_available_mb": self.available_mb,
+            "memory_probe": self.source,
+            "cpus": self.cpus,
+            "cpu_probe": self.cpu_source,
+            "worker_memory_mb": WORKER_MEMORY_MB,
+            "worker_memory_measured": WORKER_MEMORY_MEASURED,
+            "headroom_mb": HEADROOM_MB,
+        }
 
 
 def _cgroup_available_mb() -> int | None:
@@ -85,15 +157,63 @@ def _meminfo_available_mb() -> int | None:
     return None
 
 
+def _cgroup_cpus() -> tuple[float, str] | None:
+    """CPUs this cgroup's quota allows, or None if uncapped or unreadable.
+
+    ``cpu.max`` is "quota period" in microseconds, or "max period" when no
+    quota is set. Same order of authority as memory: a container capped at
+    half a CPU has half a CPU, whatever ``nproc`` says.
+    """
+    try:
+        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
+        if quota == "max":
+            return None
+        cpus = int(quota) / int(period)
+    except (OSError, ValueError):
+        return None
+    if cpus <= 0:
+        return None
+    return cpus, "/sys/fs/cgroup/cpu.max quota over period"
+
+
+def _schedulable_cpus() -> tuple[float, str] | None:
+    """CPUs this process is allowed on, which is not always what the box has."""
+    try:
+        return float(len(os.sched_getaffinity(0))), "sched_getaffinity"
+    except (AttributeError, OSError):
+        count = os.cpu_count()
+        return (float(count), "os.cpu_count") if count else None
+
+
+def _cpus() -> tuple[float | None, str]:
+    reading = _cgroup_cpus() or _schedulable_cpus()
+    if reading is None:
+        return None, "no cgroup quota and no schedulable-CPU count"
+    return reading
+
+
 def probe() -> Capacity:
-    """Read available memory, preferring the limit that would actually kill."""
+    """Read the machine, preferring the limit that would actually kill.
+
+    Fails open in every direction: an unreadable reading is None and no
+    exception leaves here, because this is called on the run-start path and a
+    probe that can stop a run from starting is worse than no probe at all.
+    """
+    cpus, cpu_source = _cpus()
     cgroup = _cgroup_available_mb()
     if cgroup is not None:
-        return Capacity(cgroup, "/sys/fs/cgroup/memory.max minus memory.current")
+        return Capacity(
+            cgroup,
+            "/sys/fs/cgroup/memory.max minus memory.current",
+            cpus,
+            cpu_source,
+        )
     meminfo = _meminfo_available_mb()
     if meminfo is not None:
-        return Capacity(meminfo, "/proc/meminfo MemAvailable")
-    return Capacity(None, "no cgroup limit and /proc/meminfo unreadable")
+        return Capacity(meminfo, "/proc/meminfo MemAvailable", cpus, cpu_source)
+    return Capacity(
+        None, "no cgroup limit and /proc/meminfo unreadable", cpus, cpu_source
+    )
 
 
 def affordable_workers(
@@ -114,6 +234,13 @@ def affordable_workers(
     memory looks tight would turn a capacity check into an outage. If there is
     genuinely no memory, the OOM killer is a better judge of that than a
     constant in this file.
+
+    ``capacity=None`` probes here rather than reading what was pinned at run
+    start, and that is the point: this answers "is it safe to dispatch this
+    batch now", so it takes a reading now. The run-start pin answers a
+    different question, asked afterwards by a reader. Nothing in this function
+    is a §5 ceiling: it never ends a run, never alerts, and narrows a batch the
+    caller then dispatches in full.
     """
     capacity = probe() if capacity is None else capacity
     if capacity.available_mb is None:
