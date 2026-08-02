@@ -210,10 +210,15 @@ def run_item(
     ``record_precondition_unmet``; gate anomaly → ``record_halt``; anything
     else non-zero (or a stale receipt) → ``record_failure``.
 
-    The two of those that SPEC.md §7 names — exit 2, and ``record_failure``
-    reaching the §3 ladder's limit — re-render BLOCKED.md through
+    Every one of those that parks the item re-renders BLOCKED.md through
     ``park_recorded`` before returning, so what an item is owed is legible
-    while the run carries on rather than only when the queue runs dry.
+    while the run carries on rather than only when the queue runs dry. SPEC.md
+    §7 names two of them, exit 2 and ``record_failure`` reaching the §3
+    ladder's limit; the ceiling trip, the exhausted credential and the gate
+    anomaly park ``blocked(sticky)`` just as finally, and BLOCKED.md is a
+    whole-file rendering of current state, so a park that skipped the re-render
+    left a complete-looking ledger with the parked item missing from it. See
+    ``ItemAttempt.park_recorded``.
 
     Two run-level bounds (#14): the iteration budget is checked before the
     claim — an exhausted run raises ``bounds.IterationBudgetExhausted`` and
@@ -429,15 +434,7 @@ def run_item(
     )
     if verdict.status in ("drop", "control_passed"):
         # The verify itself is lying; a retry re-runs the same lie. Halt.
-        return queue.record_halt(
-            conn,
-            path,
-            item_id,
-            attempt,
-            now=now,
-            reason=verdict.detail,
-            transport_retries=att.transport,
-        )
+        return att.record_gate_halt(verdict.detail, at=now)
     if verdict.status != "ok":
         # 'stale' (tree changed under a passing verify) or a missing/failed
         # receipt: suspicious on an unattended run, but a retry from the last

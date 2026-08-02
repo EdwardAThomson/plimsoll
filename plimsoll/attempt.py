@@ -208,9 +208,15 @@ class ItemAttempt:
     The endings, and what distinguishes them: ``pause_item`` and
     ``release_exhausted`` are releases — nothing failed and no attempt was
     consumed. ``record_failure`` and ``record_empty`` ride the §3 breaker.
-    ``abort_over_cap`` and ``park_auth`` park sticky without touching the
-    failure counter, because a retry into the same bound or the same rejected
-    credential is the one response guaranteed not to work.
+    ``abort_over_cap``, ``park_auth`` and ``record_gate_halt`` park sticky
+    without touching the failure counter, because a retry into the same bound,
+    the same rejected credential or the same lying verify is the one response
+    guaranteed not to work.
+
+    Every ending that parks goes through ``park_recorded``, so the set of
+    endings that re-render BLOCKED.md is now the same set as the endings that
+    park. See that method for why the three sticky parks joined the two SPEC.md
+    §7 names.
     """
 
     conn: sqlite3.Connection
@@ -345,6 +351,29 @@ class ItemAttempt:
         current state and never an accreted history, so two parks in one run
         leave one file rather than two halves that disagree.
 
+        **Every sticky park now comes through here, not only §7's two names.**
+        D6 stopped at exit 2 and attempt exhaustion deliberately, on the
+        grounds that the audit named those two and that widening a trigger
+        silently is how a rule stops meaning what it says. That reasoning was
+        right for the change D6 was making and does not survive the change it
+        made. Before D6 no BLOCKED.md existed mid-run, so a park that did not
+        write one left an absence. After D6 the file exists and is a whole-file
+        rendering of current state, so a park that does not re-render leaves a
+        *wrong* file: a "Parked" ledger that presents itself as complete and
+        omits the item that just parked. That is §7's own opening failure
+        ("the check reported nothing and that looked like all-clear"), and it
+        is invisible to the one guard the project has, because
+        ``blocked.foreign_report`` catches a file belonging to another run and
+        a stale file of our own carries this run's id in its stamp and passes.
+        The three that joined are ``abort_over_cap`` (the §5 ceiling),
+        ``park_auth`` (§4 rung 3, rotations exhausted) and ``record_gate_halt``
+        (a verify that lied). All three leave ``blocked(sticky)``, which is a
+        watcher alert condition in §7 and, by their own docstrings, a state
+        only an operator can clear, which is exactly what §7 says BLOCKED.md
+        is for. Not widened silently: the widening is stated here, pinned by
+        ``tests/test_exhausted.py``, and filed against SPEC.md §7 and
+        DIVERGENCES.md D6.
+
         ``RefusingHumanOverwrite`` is swallowed for the reason
         ``lifecycle._record_exhausted`` swallows it: the park is already
         durable in the item row and the ``blocked.raised`` event, and writing
@@ -402,17 +431,42 @@ class ItemAttempt:
         consumed on the way to a park that was never going to clear itself),
         and clearing it takes an operator raising the cap or unblocking, both
         of which are decisions the harness does not have the standing to make.
+        Both of those decisions need the park to be legible, which is why this
+        re-renders BLOCKED.md through ``park_recorded``: an operator whose item
+        parked on a cost cap was reading a file that did not mention it.
         """
         if from_running:
             queue.start_verifying(self.conn, self.path, self.item_id, reason=reason)
-        return queue.record_halt(
-            self.conn,
-            self.path,
-            self.item_id,
-            self.attempt,
-            now=self.beat_now(),
-            reason=reason,
-            transport_retries=self.transport,
+        return self._halt(reason, at=self.beat_now())
+
+    def record_gate_halt(self, reason: str, *, at: int) -> str:
+        """The gate said the verify is lying: ``verifying`` → ``blocked(sticky)``.
+
+        A receipt whose assertion count dropped, or whose negative control
+        passed. A retry would re-run the same lying verify, so this parks for
+        an operator rather than riding the §3 breaker (#28712). Already in
+        ``verifying`` when it is reached, so unlike the two parks either side of
+        it there is no state to move first.
+
+        Lives here rather than inline in ``run_item`` for the reason the rest of
+        this class does: it is one of the recorded ways an attempt ends, and it
+        parks, so it owes BLOCKED.md the same re-render they do.
+        """
+        return self._halt(reason, at=at)
+
+    def _halt(self, reason: str, *, at: int) -> str:
+        """The shared tail of the two halts: record, then re-render the report."""
+        return self.park_recorded(
+            queue.record_halt(
+                self.conn,
+                self.path,
+                self.item_id,
+                self.attempt,
+                now=at,
+                reason=reason,
+                transport_retries=self.transport,
+            ),
+            at=at,
         )
 
     def pause_requested(self) -> bool:
@@ -471,17 +525,25 @@ class ItemAttempt:
         """§4 rung 3, rotations exhausted: the credential is rejected and no
         replacement exists. "If none left, ``blocked`` with the reason" — a
         sticky park waiting on a credential, not a failure the counter sees:
-        a retry re-presents the same rejected key."""
+        a retry re-presents the same rejected key.
+
+        The credential is the operator's to replace and nothing else in the run
+        will ask for it, so the park is re-rendered into BLOCKED.md through
+        ``park_recorded`` like every other sticky park."""
         if from_running:
             queue.start_verifying(self.conn, self.path, self.item_id, reason="auth failure")
-        return queue.record_auth_blocked(
-            self.conn,
-            self.path,
-            self.item_id,
-            self.attempt,
-            now=self.beat_now(),
-            reason=str(exc),
-            transport_retries=self.transport,
+        at = self.beat_now()
+        return self.park_recorded(
+            queue.record_auth_blocked(
+                self.conn,
+                self.path,
+                self.item_id,
+                self.attempt,
+                now=at,
+                reason=str(exc),
+                transport_retries=self.transport,
+            ),
+            at=at,
         )
 
     def tick(self) -> None:
