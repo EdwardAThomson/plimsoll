@@ -78,5 +78,7 @@ def test_the_child_is_the_detached_loop(spawned):
     """Anchors the argv being asserted about: if `start` ever spawns something
     else, the assertions above would be checking a flag on the wrong command."""
     argv = spawned(max_parallel=2)["argv"]
-    assert argv[1:3] == ["-m", "plimsoll.detached"]
-    assert str(argv[3]).endswith("/" + argv[3].rsplit("/", 1)[-1])
+    # `-P` since 2026-08-02: the child must not import the clone it is
+    # editing (tests/test_detached_safepath.py).
+    assert argv[1:4] == [detached.SAFE_PATH, "-m", "plimsoll.detached"]
+    assert str(argv[4]).endswith("/" + argv[4].rsplit("/", 1)[-1])

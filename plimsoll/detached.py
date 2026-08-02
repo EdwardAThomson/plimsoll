@@ -21,11 +21,15 @@ The loop writes ``loop.heartbeat`` to the event stream (emitted in
 watcher (#17) read to tell "working" from "dead" — a killed loop reads as
 *stale*, never as quiet.
 
-The child entry is ``python -m plimsoll.detached`` — ``sys.executable``
+The child entry is ``python -P -m plimsoll.detached``. ``sys.executable``
 is absolute, per the core-plan #16b supervisor lesson (a unit that resolves
-binaries against a login PATH reports active while finding nothing). The
-process boundary is the one place wall-clock time is legitimately read;
-``lifecycle.run_loop`` itself stays parameterized on ``now``.
+binaries against a login PATH reports active while finding nothing), and
+``-P`` is what keeps the child importing the operator's plimsoll while it
+runs with ``cwd=root``, which it must, since root is the tree the item's own
+work happens in. See ``SAFE_PATH`` below for why the flag and not the
+environment variable. The process boundary is the one place wall-clock time
+is legitimately read; ``lifecycle.run_loop`` itself stays parameterized on
+``now``.
 
 ``start_watcher`` spawns the #17 watcher beside that child, by the same
 conventions (absolute interpreter, new session, stdio appended to a log
@@ -65,6 +69,38 @@ PID_FILENAME = "run.pid"
 LOCK_FILENAME = "run.lock"
 LOG_FILENAME = "run.log"
 WATCHER_LOG_FILENAME = "watcher.log"
+
+# Every child spawned from here runs with ``cwd=root``, and it has to: root
+# is the tree being built. ``-m`` prepends the working directory to
+# ``sys.path``. Every tree this harness drives is a clone of this project, so
+# each of those trees contains a ``plimsoll/``: without this flag the child
+# imported the copy it was editing, and a run that broke the harness broke its
+# own driver mid-flight. Recorded five times (DEVLOG.md, 2026-08-01/02),
+# including a resume of r_6323a6e98c87 that re-blocked on the very parser it
+# had just been handed a fix for, and a subprocess that read a v16 state.db as
+# "newer than supported v15" because it resolved plimsoll from another tree.
+#
+# The flag and not ``PYTHONSAFEPATH=1``, for three reasons, the last decisive:
+#
+# - ``start`` takes an ``env`` from its caller and hands it on through
+#   ``safety.agent_env``. An environment variable set here is one caller-built
+#   dict away from being silently absent, and its absence looks like nothing.
+#   The argv is built in this module and no caller can drop it.
+# - Argv is visible: it is in ``ps``, and it is in whatever the operator was
+#   shown. A detached process's environment is readable only out of
+#   ``/proc/<pid>/environ`` by the same user, and only while it lives.
+# - The environment is inherited; argv is not. The child's env reaches every
+#   verify command, every delegate session and every tool the agent runs in
+#   the tree under construction (``safety.agent_env`` defaults to
+#   ``os.environ``). ``PYTHONSAFEPATH`` there would change the import
+#   semantics of the built project's own test suite: a ``python -m pytest``
+#   verify that relies on its rootdir being on ``sys.path`` would start
+#   failing for a reason nothing in the harness explains. ``-P`` binds to
+#   exactly the one process this module controls.
+#
+# Named once and used by both ``child_argv`` and ``watcher_argv``: the watcher
+# is spawned the same way into the same directory and had the same defect.
+SAFE_PATH = "-P"
 
 
 class AlreadyRunning(lifecycle.LifecycleError):
@@ -115,11 +151,15 @@ def child_argv(
 ) -> list[str]:
     """The real child entry — absolute paths only (#16b supervisor lesson).
 
+    ``SAFE_PATH`` goes immediately after the interpreter: it is an interpreter
+    option, and anything after ``-m`` belongs to the module.
+
     ``executor=None`` sends no flag: the child selects for itself from its
     own environment, which is the one the choice must be truthful about.
     """
     argv = [
         sys.executable,
+        SAFE_PATH,
         "-m",
         "plimsoll.detached",
         str(Path(root).resolve()),
@@ -234,9 +274,13 @@ def watcher_argv(
     """The watcher child's argv, built here beside ``child_argv``.
 
     One place for both, deliberately: they share the ``sys.executable``
-    absolute-interpreter rule (#16b) and the ``-m plimsoll.<module>`` entry,
-    so a correction to how a child is invoked applies to the watcher without
-    anybody having to remember it exists.
+    absolute-interpreter rule (#16b), the ``SAFE_PATH`` flag and the
+    ``-m plimsoll.<module>`` entry, so a correction to how a child is invoked
+    applies to the watcher without anybody having to remember it exists. That
+    is not hypothetical: the watcher is spawned with ``cwd=root`` too, and
+    until 2026-08-02 it was reading its liveness rules out of the clone it was
+    watching. Being the thing that reports a run dead makes it the worst
+    possible candidate for running the code under construction.
 
     ``--alert-log`` is left off: ``watcher.main`` already defaults it to the
     watched root's ``.plimsoll/alerts.jsonl``, and naming it here would be a
@@ -244,6 +288,7 @@ def watcher_argv(
     """
     argv = [
         sys.executable,
+        SAFE_PATH,
         "-m",
         "plimsoll.watcher",
         str(Path(root).resolve()),
@@ -314,7 +359,8 @@ def start_watcher(
         print(
             f"harness: watcher not started ({exc}); the run continues, but"
             " nothing will alert you if it halts. Start one by hand with:"
-            f"\n  {sys.executable} -m plimsoll.watcher {root} --run-id {run_id}",
+            f"\n  {sys.executable} {SAFE_PATH} -m plimsoll.watcher {root}"
+            f" --run-id {run_id}",
             file=sys.stderr,
             flush=True,
         )
@@ -518,6 +564,18 @@ def main(argv: list[str] | None = None) -> int:
         " API key or OpenRouter route is configured, else 'delegate'",
     )
     args = parser.parse_args(argv)
+
+    # First line in run.log, before anything that can fail. `-P` decides which
+    # `plimsoll/` this process imported, and the whole cost of the bug it
+    # fixes was that nothing ever said which one won: a wrong copy surfaced
+    # hours later as a stale parser, or as "state.db is schema v16, newer than
+    # supported v15" with no hint that the reader came from another tree.
+    # Naming both paths on one line makes them comparable at a glance, and
+    # this is written where `attach` and the operator already look.
+    print(
+        f"harness: {Path(__file__).resolve().parent} driving {Path(args.root).resolve()}",
+        flush=True,
+    )
 
     root = Path(args.root)
     state_root = Path(args.state_root) if args.state_root else root

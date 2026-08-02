@@ -318,7 +318,14 @@ class TestDetachedEntry:
 class TestChildArgv:
     def test_flag_is_forwarded_when_given(self, tmp_path):
         argv = detached.child_argv(tmp_path, RUN_ID, executor="delegate")
-        assert argv[:3] == [sys.executable, "-m", "plimsoll.detached"]
+        # `-P` since 2026-08-02: the child must not import the clone it is
+        # editing (tests/test_detached_safepath.py).
+        assert argv[:4] == [
+            sys.executable,
+            detached.SAFE_PATH,
+            "-m",
+            "plimsoll.detached",
+        ]
         index = argv.index("--executor")
         assert argv[index + 1] == "delegate"
 

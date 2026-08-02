@@ -22,6 +22,11 @@ point" and "the loop is running" are different claims, and only the second is
 what an operator reads this for. So liveness is probed — pid and heartbeat,
 not the database — and a state word that the process contradicts is marked
 stale rather than printed as news.
+
+The header names the harness for a related reason (``harness_line``). Every
+tree this project drives is a clone of it, so "which plimsoll is executing"
+is a real question with an expensive wrong answer, and until 2026-08-02 no
+rendering anywhere answered it.
 """
 
 from __future__ import annotations
@@ -33,6 +38,7 @@ import sys
 import textwrap
 import time
 from datetime import UTC, datetime
+from pathlib import Path
 
 from plimsoll import blocked, detached, safety
 from plimsoll.db import db_path, open_db
@@ -494,6 +500,38 @@ def _goal_line(goal: str, full: bool) -> tuple[str, str | None]:
     return cut + "…", f"  (clipped; --full shows all {len(goal)} characters)"
 
 
+def harness_line(root: str | None) -> str:
+    """Which copy of plimsoll rendered this report.
+
+    Every tree this harness drives is a clone of this project, so every one of
+    them contains a ``plimsoll/`` that a stray ``sys.path`` entry can pick up
+    instead of the operator's. That has now cost hours five separate times,
+    and each time the report on screen was silent about it: a run re-blocked
+    on a parser it had already been given a fix for, and a subprocess refused
+    a worktree with "state.db is schema v16, newer than supported v15" because
+    it had resolved plimsoll from a different tree entirely. The path is one
+    line and it settles the question in seconds.
+
+    It is unconditional, unlike the liveness and last-commit lines, because
+    the reason those are omitted does not apply: there is nothing to guess.
+    The module doing the rendering knows exactly where it was imported from.
+    The suffix is the part worth reading: when the harness lives inside the
+    run's own root, the report is being written by the code under
+    construction, which is the defect itself rather than a clue about it.
+    """
+    package = Path(__file__).resolve().parent
+    line = f"  harness: {package}"
+    if root is None:
+        return line
+    try:
+        resolved = Path(root).resolve()
+    except OSError:  # pragma: no cover - resolve() is strict=False
+        return line
+    if package.is_relative_to(resolved):
+        line += " (inside this run's own root: the harness is the code being built)"
+    return line
+
+
 def _header(
     run: sqlite3.Row, root: str | None, now: float, full: bool = True
 ) -> list[str]:
@@ -513,6 +551,7 @@ def _header(
         # Omitted rather than guessed when there is no root to probe, the same
         # way the last-commit line is omitted without a repo.
         lines.append(f"  loop: {loop_liveness(run, root, now)[1]}")
+    lines.append(harness_line(root))
     lines.append("")
     lines.append("GOAL")
     goal, clipped = _goal_line(run["goal"], full)
