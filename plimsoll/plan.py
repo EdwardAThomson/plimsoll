@@ -21,13 +21,21 @@ Decisions scoped to this item:
   from SCHEMA.md §2: unique ids / resolving deps, no cycles, agent items
   carry a verify command, ``bears_on`` non-empty on open runs, ``ordinal``
   topological.
-- **A sixth check, of a different character**, in its own call and its own
-  error type: ``validate_dependency_justification`` refuses a dependency
-  edge whose two items declare no file in common, unless the edge states a
-  ``reason`` (schema v16). The five are structural; this one is a judgement
-  about plausibility that can be wrong, which is why it is separable and why
-  it has an escape hatch. Run r_8d33e3b4185c chained six unrelated items into
-  a total order and lost nine hours to it.
+- **Three further checks, of a different character**, each with its own call
+  and error type and all run together by ``validate_freeze_judgements``:
+  ``validate_dependency_justification`` refuses a dependency edge whose two
+  items declare no file in common unless the edge states a ``reason`` (schema
+  v16); ``validate_verify_targets`` refuses a verify reading
+  ``<baseline>..HEAD``, a range that cannot contain the item's own commit
+  because the harness commits after the verify passes;
+  ``validate_negative_controls`` enforces SPEC.md §3's D13 amendment, a
+  control on every ``build`` item's verify. The five are structural, these are
+  judgements about whether the checklist can do what it claims. They refuse
+  **once, listing everything**: a planner that must re-plan three times to
+  learn three things is a worse door than one told everything at once. All
+  three are evidenced by run r_8d33e3b4185c, which chained six unrelated items
+  into a total order (nine hours lost) and wrote item i_c140e5bbe4ac's verify
+  against its own unmade commit (blocked after two correct attempts).
 - **YAML is hand-rendered** with JSON-quoted scalars (JSON strings are valid
   YAML) — no PyYAML dependency, consistent with the survey stamp parser.
   The stamp is ``interpret.render_stamp(regenerable=False)``, which
@@ -48,6 +56,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -189,12 +198,24 @@ EMIT_CHECKLIST_TOOL: dict[str, Any] = {
                                 "type": "object",
                                 "required": ["command"],
                                 "properties": {
-                                    "command": {"type": "string"},
+                                    "command": {
+                                        "type": "string",
+                                        "description": (
+                                            "Runs BEFORE the item is committed,"
+                                            " so it must assert on the working"
+                                            " tree. A range ending at HEAD"
+                                            " cannot contain this item's own"
+                                            " commit and is refused."
+                                        ),
+                                    },
                                     "negative_control": {
                                         "type": "string",
                                         "description": (
-                                            "Command that must exit non-zero; "
-                                            "omit if not yet built."
+                                            "Command that must exit non-zero. "
+                                            "REQUIRED on build items (the "
+                                            "checklist is refused at freeze "
+                                            "without it); optional on inquiry "
+                                            "items."
                                         ),
                                     },
                                     "assertion_regex": {
@@ -266,6 +287,50 @@ class UnjustifiedDependency(PlanError):
     means "this checklist is malformed" and should not start meaning "this
     checklist is implausible"; ``PlanError`` still catches both.
     """
+
+
+class VerifyAssertsOwnCommit(PlanError):
+    """A verify asks git for a commit the harness has not made yet.
+
+    The loop runs `verify` before it stages and commits (``loop.run_verify`` at
+    the item pipeline's line 1506, ``stage_all`` at 1572, ``commit_item`` at
+    1670), so at verify time the item's own commit does not exist and cannot.
+    A verify that greps ``<baseline>..HEAD`` for its own work asserts something
+    that is false however correct the work is, and the freeze makes it
+    permanent. Run r_8d33e3b4185c item i_c140e5bbe4ac did exactly that, did its
+    work correctly, failed twice on the unsatisfiable assertion, and blocked.
+    """
+
+
+class MissingNegativeControl(PlanError):
+    """A ``build`` item carries a verify with no negative control.
+
+    SPEC.md §3, amendment of 2026-08-01 resolving divergence D13: "a negative
+    control is **required on `build` items and optional on `inquiry` items**,
+    and the requirement is enforced where the checklist is frozen rather than
+    requested in a prompt". This is that enforcement. The amendment's own
+    verdict on the alternative: optional everywhere "has had a full trial and
+    failed it", since the column has been nullable since the schema was written
+    and most ticks in this repository were earned without one.
+    """
+
+
+class ChecklistRefused(PlanError):
+    """Every freeze-time judgement the checklist failed, in one refusal.
+
+    Three rules are checked here and none of them is structural: a dependency
+    edge the declared scopes cannot justify, a verify that asserts on a commit
+    that will not exist when it runs, and a build item whose verify cannot be
+    shown to fail. Raising the first and stopping would send PLAN back for a
+    whole call per problem, and a planner that has to re-plan three times to
+    learn three things is a worse door than one told everything at once. Each
+    rule keeps its own function and its own error type for direct use;
+    ``plan()`` runs all three and raises this.
+    """
+
+    def __init__(self, message: str, problems: tuple[str, ...] = ()) -> None:
+        super().__init__(message)
+        self.problems = problems
 
 
 class ClosedRunGrowth(PlanError):
@@ -459,14 +524,29 @@ def _informative_scopes(checklist: Checklist) -> dict[str, tuple[str, ...]]:
     }
 
 
+# The discard needs enough items to be uninformative *about*. With two scoped
+# items, "every item declared it" and "both ends of this edge declared it" are
+# the same sentence, so discarding would delete the only evidence the rule
+# could ever have used: `[a.py, common.py]` against `[b.py, common.py]` would
+# be refused for sharing `common.py`, which is a plain false refusal. From
+# three up, a universal pattern is one that failed to distinguish any pair from
+# any other, which is what uninformative means. Below the threshold every
+# declared pattern counts as evidence.
+MIN_ITEMS_FOR_UNIVERSAL_DISCARD = 3
+
+
 def universal_scope_patterns(checklist: Checklist) -> tuple[str, ...]:
     """The patterns every item declares, in first-declared order (may be empty).
 
-    One item declaring no scope empties the intersection and nothing is
-    discarded, which is the conservative direction: discarding less can only
-    make the rule quieter, and a false refusal is the expensive mistake here.
+    Empty below ``MIN_ITEMS_FOR_UNIVERSAL_DISCARD`` scoped items, for the
+    reason recorded there. One item declaring no scope also empties the
+    intersection and nothing is discarded, which is the conservative direction:
+    discarding less can only make the rule quieter, and a false refusal is the
+    expensive mistake here.
     """
     scopes = [set(item.scope) for item in checklist.items]
+    if sum(1 for s in scopes if s) < MIN_ITEMS_FOR_UNIVERSAL_DISCARD:
+        return ()
     universal: set[str] = set.intersection(*scopes) if scopes else set()
     seen: list[str] = []
     for item in checklist.items:
@@ -509,6 +589,13 @@ def validate_dependency_justification(checklist: Checklist) -> None:
     work at all. Evidence: run r_8d33e3b4185c, whose four chain edges cost
     nine hours and five items that could all have run.
     """
+    problems = _unjustified_dependencies(checklist)
+    if problems:
+        raise UnjustifiedDependency(_dependency_message(checklist, problems))
+
+
+def _unjustified_dependencies(checklist: Checklist) -> tuple[str, ...]:
+    """One line per edge the declared scopes cannot justify (see above)."""
     informative = _informative_scopes(checklist)
     by_id = {item.id: item for item in checklist.items}
     offences: list[str] = []
@@ -530,14 +617,16 @@ def validate_dependency_justification(checklist: Checklist) -> None:
                 f"    {item.id} scope: {', '.join(item.scope)}\n"
                 f"    {parent.id} scope: {', '.join(parent.scope)}"
             )
-    if not offences:
-        return
+    return tuple(offences)
+
+
+def _dependency_message(checklist: Checklist, problems: tuple[str, ...]) -> str:
     discarded = universal_scope_patterns(checklist)
-    plural = "edge" if len(offences) == 1 else "edges"
-    raise UnjustifiedDependency(
-        f"{len(offences)} dependency {plural} unjustified: the two items"
+    plural = "edge" if len(problems) == 1 else "edges"
+    return (
+        f"{len(problems)} dependency {plural} unjustified: the two items"
         " declare no file in common and no reason is given.\n"
-        + "\n".join(offences)
+        + "\n".join(problems)
         + (
             "\n  (patterns every item declares carry no information and were"
             f" discarded: {', '.join(discarded)})"
@@ -550,6 +639,177 @@ def validate_dependency_justification(checklist: Checklist) -> None:
         " failure take out everything behind it (run r_8d33e3b4185c: one"
         " blocked item left five runnable ones pending and the run"
         " exhausted). Drop the edge, or give it a reason if it is real."
+    )
+
+
+# A revision range whose right end is the bare tip: `<baseline>..HEAD` or the
+# symmetric `...HEAD`. `HEAD~1` and `HEAD^` are deliberately not matched: they
+# name an ancestor that exists before the item runs, so a verify reading them
+# is asking about history the item did not create, which is legitimate.
+_HEAD_RANGE = re.compile(r"\.\.\.?HEAD(?![A-Za-z0-9_~^@{])")
+# Directed at another repository, so not this worktree's pending commit. The
+# real precedent is a verify that checks the *parent* repository has no new
+# harness-authored commits, which is a good verify and must keep working.
+_OTHER_REPO = re.compile(r"(^|\s)(-C\s|--git-dir[=\s]|--work-tree[=\s])")
+
+
+def _verifies_asserting_own_commit(checklist: Checklist) -> tuple[str, ...]:
+    """One line per verify that reads a range ending at this worktree's HEAD."""
+    offences: list[str] = []
+    for item in checklist.items:
+        for v in item.verify:
+            command = v.command
+            if "git" not in command:
+                continue
+            if not _HEAD_RANGE.search(command):
+                continue
+            if _OTHER_REPO.search(command):
+                continue
+            offences.append(
+                f"  {item.id} (ordinal {item.ordinal}, {item.statement!r})\n"
+                f"    verify: {command}"
+            )
+    return tuple(offences)
+
+
+def validate_verify_targets(checklist: Checklist) -> None:
+    """Refuse a verify that asserts on a commit the harness has not made yet.
+
+    The loop verifies, then stages, then commits (``run_verify`` at line 1506
+    of the item pipeline in loop.py, ``stage_all`` at 1572, ``commit_item`` at
+    1670): the commit is mechanical and follows the tick, so at verify time no
+    commit exists for the item being verified. A verify that reads
+    ``<baseline>..HEAD`` in this worktree is therefore asking for a range that
+    cannot contain the work it is checking, and because the checklist is
+    frozen, the item can never be made to pass. Run r_8d33e3b4185c item
+    i_c140e5bbe4ac grepped that range for its own commit message, did its work
+    correctly, failed twice and blocked.
+
+    Narrow on purpose, since verifies that read history are otherwise
+    legitimate. Refused: a git command with a ``..HEAD`` (or ``...HEAD``)
+    range against this worktree. Allowed, deliberately:
+
+    - ``git -C <path> log ...`` / ``--git-dir`` / ``--work-tree``, which name
+      another repository. The verify that checks the parent repository has
+      gained no harness-authored commits is exactly this shape and is a real
+      verify this project has used;
+    - ``git diff HEAD``, ``git status``, ``git diff --stat``: at verify time
+      the item's work is present and uncommitted, so comparing the tree
+      against HEAD is the *right* way to see it;
+    - ``..HEAD~1``, ``..HEAD^``, or any range not ending at the bare tip:
+      those name history that already exists;
+    - ``git log`` with no range at all, which reads committed history the item
+      did not create.
+    """
+    problems = _verifies_asserting_own_commit(checklist)
+    if problems:
+        raise VerifyAssertsOwnCommit(_own_commit_message(problems))
+
+
+def _own_commit_message(problems: tuple[str, ...]) -> str:
+    plural = "verify" if len(problems) == 1 else "verifies"
+    return (
+        f"{len(problems)} {plural} assert on a commit that will not exist:\n"
+        + "\n".join(problems)
+        + "\nThe harness commits after the verify passes (loop.py: run_verify,"
+        " then stage_all, then commit_item), so at verify time the item's own"
+        " commit has not been made and a <baseline>..HEAD range cannot contain"
+        " it. Frozen, that item can never pass however correct the work is:"
+        " run r_8d33e3b4185c item i_c140e5bbe4ac failed twice this way and"
+        " blocked. Assert on the working tree instead (the files, the tests,"
+        " git diff HEAD), which is where the item's work actually is when the"
+        " verify runs."
+    )
+
+
+def _build_items_without_controls(checklist: Checklist) -> tuple[str, ...]:
+    """One line per ``build`` item verify carrying no negative control."""
+    offences: list[str] = []
+    for item in checklist.items:
+        if item.kind != "build":
+            continue
+        for v in item.verify:
+            if v.negative_control and v.negative_control.strip():
+                continue
+            offences.append(
+                f"  {item.id} (ordinal {item.ordinal}, {item.statement!r})\n"
+                f"    verify with no negative_control: {v.command}"
+            )
+    return tuple(offences)
+
+
+def validate_negative_controls(checklist: Checklist) -> None:
+    """Enforce SPEC.md §3's D13 amendment: controls on build items, at freeze.
+
+    The amendment, dated 2026-08-01, narrows §3 rule 3 rather than repealing
+    it: "a negative control is **required on `build` items and optional on
+    `inquiry` items**, and the requirement is enforced where the checklist is
+    frozen rather than requested in a prompt". This is the enforcement it
+    names. A build item's evidence is a test it wrote itself and a test that
+    cannot fail is worth nothing; an inquiry item's evidence is a finding
+    carrying a command, its output and its exit status, which is a different
+    and sufficient kind of proof.
+
+    Asked for in the prompt since PLAN existed, and that was tried: the
+    amendment records that optional everywhere "has had a full trial and
+    failed it", the column having been nullable since the schema was written
+    while most ticks in this repository were earned without a control. Every
+    verify on a build item needs one, not one verify per item: rule 3 is about
+    each check being able to report failure, and an item with three verifies
+    of which one has a control has two checks that have never been shown to go
+    red.
+    """
+    problems = _build_items_without_controls(checklist)
+    if problems:
+        raise MissingNegativeControl(_control_message(problems))
+
+
+def _control_message(problems: tuple[str, ...]) -> str:
+    plural = "verify" if len(problems) == 1 else "verifies"
+    return (
+        f"{len(problems)} build-item {plural} carry no negative control:\n"
+        + "\n".join(problems)
+        + "\nSPEC.md §3 (amendment of 2026-08-01, divergence D13): a negative"
+        " control is required on build items and optional on inquiry items,"
+        " enforced where the checklist is frozen. A verify that has never"
+        " failed is not evidence that it works. The cheap construction is to"
+        " assert the negation of what the verify asserts, through the same"
+        " machinery; the affordable implementation is usually to run the same"
+        " command against the parent commit and require a non-zero exit."
+    )
+
+
+def validate_freeze_judgements(checklist: Checklist) -> None:
+    """Run every freeze-time judgement and refuse once, listing all of them.
+
+    The three rules are independent and each can be run alone
+    (``validate_dependency_justification``, ``validate_verify_targets``,
+    ``validate_negative_controls``); this is what ``plan()`` calls, because
+    stopping at the first would cost a whole PLAN call per problem. None of
+    them is structural: SCHEMA.md §2's five are facts about the graph, these
+    are judgements about whether the checklist can do what it claims.
+    """
+    sections: list[str] = []
+    problems: list[str] = []
+    dependency = _unjustified_dependencies(checklist)
+    if dependency:
+        sections.append(_dependency_message(checklist, dependency))
+        problems.extend(dependency)
+    own_commit = _verifies_asserting_own_commit(checklist)
+    if own_commit:
+        sections.append(_own_commit_message(own_commit))
+        problems.extend(own_commit)
+    controls = _build_items_without_controls(checklist)
+    if controls:
+        sections.append(_control_message(controls))
+        problems.extend(controls)
+    if not sections:
+        return
+    raise ChecklistRefused(
+        "the checklist was refused at freeze, before any work, and PLAN can"
+        f" be run again. {len(sections)} of 3 freeze checks failed:\n\n"
+        + "\n\n".join(sections),
+        tuple(problems),
     )
 
 
@@ -894,7 +1154,17 @@ def _render_prompt(
         "- Assert the behaviour the spec states, not an internal structure you "
         "are imagining. Naming a module or function the implementation has not "
         "been told to create makes the verify a guess about someone else's "
-        "design decision.\n\n"
+        "design decision.\n"
+        "- Do NOT assert on the item's own commit. The harness runs the verify "
+        "FIRST and commits only after it passes, so at verify time the item's "
+        "work is in the working tree and no commit for it exists: a verify "
+        "that greps `git log <baseline>..HEAD` for its own change asserts "
+        "something that is false however correct the work is, and the freeze "
+        "makes that permanent. Run r_8d33e3b4185c item i_c140e5bbe4ac did this, "
+        "did its work correctly, failed twice and blocked. Assert on the files "
+        "and the tests, which is where the work is when the verify runs. "
+        "Reading history the item did not create is fine (another repository "
+        "with `git -C`, or a range ending before HEAD).\n\n"
         "Negative controls — a verify that has never failed is not evidence "
         "that it works. A check can be green because it covered nothing: "
         "fractal shipped a harness where `die` inside a command substitution "
@@ -905,7 +1175,11 @@ def _render_prompt(
         "shown to be capable of going red.\n"
         "- Give every verify a `negative_control`: a command that MUST exit "
         "non-zero. It is what proves the check can report failure, and a pass "
-        "means nothing without it.\n"
+        "means nothing without it. On `build` items this is REQUIRED and the "
+        "checklist is refused at freeze without it (SPEC.md section 3, "
+        "amendment of 2026-08-01); on `inquiry` items it stays optional, "
+        "because a finding carries its command, its output and its exit "
+        "status and that is a sufficient kind of proof.\n"
         "- The cheap construction is to assert the negation of what the verify "
         "asserts, through the same machinery — if the verify checks f(x) == "
         "g(x), the control checks f(x) != g(x). No extra fixture, no parallel "
@@ -967,10 +1241,11 @@ def plan(
 
     checklist = _build_checklist(call.arguments, interpretation.mode, run_id)
     validate_checklist(checklist)
-    # The sixth check, after the five structural ones and before any side
+    # The judgements, after the five structural ones and before any side
     # effect: a checklist refused here writes no file and no rows, so PLAN can
-    # simply be run again (r_8d33e3b4185c).
-    validate_dependency_justification(checklist)
+    # simply be run again (r_8d33e3b4185c). One refusal listing everything,
+    # not three refusals costing a call each.
+    validate_freeze_judgements(checklist)
 
     checklist_path = root / CHECKLIST_FILENAME
     stamp = render_stamp(run_id, generated_at, regenerable=False)

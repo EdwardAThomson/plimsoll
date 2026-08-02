@@ -83,7 +83,16 @@ def _checklist_call() -> dict:
                 "owner": "agent",
                 "bears_on": "half the goal",
                 "deps": [],
-                "verify": [{"command": "test -f out1.txt"}],
+                # The control asserts the negation through the same machinery,
+                # which is the cheap construction SPEC.md §3 asks for. Required
+                # on build items since the D13 amendment of 2026-08-01, and
+                # enforced at freeze, so a driver without one no longer plans.
+                "verify": [
+                    {
+                        "command": "test -f out1.txt",
+                        "negative_control": "test ! -f out1.txt",
+                    }
+                ],
             },
             {
                 "statement": "write out2.txt",
@@ -91,7 +100,12 @@ def _checklist_call() -> dict:
                 "owner": "agent",
                 "bears_on": "the other half",
                 "deps": [0],
-                "verify": [{"command": "test -f out2.txt"}],
+                "verify": [
+                    {
+                        "command": "test -f out2.txt",
+                        "negative_control": "test ! -f out2.txt",
+                    }
+                ],
             },
         ]
     }
