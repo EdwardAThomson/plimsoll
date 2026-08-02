@@ -52,6 +52,7 @@ from plimsoll import (
     db,
     isolation,
     loop,
+    plan,
     presets,
     queue,
     stall,
@@ -309,12 +310,21 @@ def end_run(
     *,
     end_reason: str,
     now: int,
+    detail: dict | None = None,
 ) -> None:
     """Close the run row and emit ``run.ended`` — the only path to an end.
 
     ``end_reason`` is constrained by the schema CHECK to the two legal
     reasons; anything else is a harness bug and the INSERT-side constraint is
     allowed to say so.
+
+    ``detail`` is merged into the event's ``data``. It exists for the one end
+    whose reason the two legal values cannot express: an open run reaching
+    ``goal_verified`` because its frontier stopped growing is a different
+    event from a closed run ticking its last box, and the `growth` key is
+    where the operator reads which of the two they got, and why the frontier
+    stopped. The CHECK stays a closed list of two (widening it is a
+    migration), so the honesty goes in the payload.
     """
     ended_at = _run_row(conn, run_id)[0]
     if ended_at is not None:
@@ -325,13 +335,10 @@ def end_run(
             (now, end_reason, run_id),
         )
     done, total = _item_counts(conn, run_id)
-    append_event(
-        conn,
-        path,
-        run_id,
-        "run.ended",
-        data={"end_reason": end_reason, "items_done": done, "items_total": total},
-    )
+    data = {"end_reason": end_reason, "items_done": done, "items_total": total}
+    if detail:
+        data.update(detail)
+    append_event(conn, path, run_id, "run.ended", data=data)
 
 
 def _emit_run_started_once(
@@ -485,6 +492,14 @@ def run_loop(
     stall_window: int = stall.DEFAULT_STALL_WINDOW,
     executor: Executor | None = None,
     clock: Callable[[], int] | None = None,
+    # The backend frontier growth asks, which is a harness-side model call of
+    # PLAN's shape rather than an item step. `None` means "the same one the
+    # items use", which is right everywhere except the delegate path, where
+    # `backend` is deliberately None because the delegate owns the tool loop
+    # and `run_item` never touches it. There, `cli` and `detached` pass the
+    # DelegateBackend they already build for INTERPRET and PLAN, so a delegate
+    # run's frontier can grow like any other run's.
+    planner: Backend | None = None,
 ) -> str:
     """Drive the run item by item until done, halted, or told otherwise.
 
@@ -521,6 +536,17 @@ def run_loop(
     compares the last ``stall_window`` attempts against what they yielded and
     emits ``stall.detected`` when they were dry — detection, never a stop
     (SPEC.md §3). The closed-run path is untouched.
+
+    Open runs only, again: when the queue empties with every item done, the
+    frontier gets a chance to grow (``plan.consider_growth``, SPEC.md §1's
+    "the frontier grows and shrinks as the work demands"). A closed run
+    reaches the same point and ends ``goal_verified``, because its checklist
+    froze whole at PLAN; an open run asks whether what it has established
+    opens the next sub-problem, and continues if it does. Bounded four ways:
+    the ``auto_grow`` preset flag, ``plan.MAX_GROWTH_ROUNDS``, the dead-end
+    ledger (a ruled-out statement is refused), and the planner's own answer,
+    which is the intended terminator. Whichever of them stops the growth, the
+    reason is on the ``run.ended`` event.
 
     Autonomy (SPEC.md §1, 1b-12): ``run.preset`` is resolved here — the
     schema carries no CHECK, so ``presets.UnknownPreset`` at start IS the
@@ -611,11 +637,63 @@ def run_loop(
         if row is None:
             done, total = _item_counts(conn, run_id)
             if done == total:
+                # Every item done. On a CLOSED run that is the goal reached:
+                # the checklist was frozen whole at PLAN and ticking the last
+                # box is what "done" means (SPEC.md §1).
+                #
+                # On an OPEN run it is not. §1's table says a closed run is
+                # done "when every item ticks" and an open one "when the goal
+                # verifies, or you stop it", and §1 again: "on an open run the
+                # goal is frozen and the frontier is not ... sub-problems can
+                # be added, split and abandoned freely". So an empty queue on
+                # an open run is a question, not an ending: does what has been
+                # established answer the goal, or does it open the next
+                # sub-problem? Until this call existed, nothing asked it.
+                # `plan.grow_frontier` had been written, validated, tested and
+                # documented as core-plan #20, and its only callers were
+                # `e2e_open` and the tests, so the checklist frozen at PLAN
+                # was the checklist every real open run died with, and
+                # `plan.ruled_out_ledger` was dead behind it.
+                #
+                # `consider_growth` never raises for anything the planner
+                # does; a decision not to grow falls straight through to the
+                # ending below, carrying the reason.
+                growth_detail: dict | None = None
+                if mode == "open":
+                    decision = plan.consider_growth(
+                        conn,
+                        path,
+                        run_id,
+                        planner if planner is not None else backend,
+                        root=root,
+                        generated_at=_stamp_time(tick()),
+                        created_at=tick(),
+                        model=model,
+                        preset=preset,
+                    )
+                    if decision.grew:
+                        # Back to the top: the new rows are `pending`, and the
+                        # next pass promotes whichever of them have their deps
+                        # met. No audit here, because the run is not ending.
+                        continue
+                    growth_detail = {
+                        "growth": {
+                            "rounds": decision.round,
+                            "declined": decision.declined,
+                        }
+                    }
                 # Run-end audit (SPEC.md §3, 1b-13) before the row closes.
                 audit.run_audit(
                     conn, path, run_id, root, backend=backend, model=model, now=now
                 )
-                end_run(conn, path, run_id, end_reason="goal_verified", now=tick())
+                end_run(
+                    conn,
+                    path,
+                    run_id,
+                    end_reason="goal_verified",
+                    now=tick(),
+                    detail=growth_detail,
+                )
                 return "goal_verified"
             # Nothing ready and not everything done: blocked items hold the
             # queue. The run stays open, because a parked item can be
@@ -699,6 +777,7 @@ def resume(
     sleep: Callable[[float], None] = time.sleep,
     executor: Executor | None = None,
     clock: Callable[[], int] | None = None,
+    planner: Backend | None = None,
 ) -> str:
     """Carry on from queue state. No item or step arguments — the queue knows.
 
@@ -721,4 +800,5 @@ def resume(
         sleep=sleep,
         executor=executor,
         clock=clock,
+        planner=planner,
     )

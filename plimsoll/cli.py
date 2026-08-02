@@ -428,6 +428,13 @@ def cmd_run(args: argparse.Namespace) -> int:
             control_root=root,
             executor=executor,
             clock=lambda: int(time.time()),
+            # The backend an open run's frontier growth asks. It is the one
+            # already built above for INTERPRET and PLAN, and it is passed
+            # separately because the item argument beside it is deliberately
+            # None on the delegate path: growth is a harness-side model call
+            # of PLAN's shape, not an item step, so the delegate owning the
+            # tool loop does not mean there is nobody to ask.
+            planner=backend,
         )
         print(f"\nrun ended: {status}")
         return 0 if status == "goal_verified" else 1

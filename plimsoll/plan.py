@@ -79,6 +79,7 @@ from plimsoll.events import append_event, events_path
 from plimsoll.interpret import (
     InterpretResult,
     RefusingHumanOverwrite,
+    read_spec_bullets,
     render_stamp,
 )
 from plimsoll.presets import AutonomyRefused, Preset
@@ -1737,4 +1738,456 @@ def grow_frontier(
 
     stamp = render_stamp(run_id, generated_at, regenerable=False)
     _write_stamped(root / CHECKLIST_FILENAME, stamp, render_checklist_yaml(merged))
+
+    # The frontier moving is the one thing an open run does that a closed run
+    # cannot, and until now it reached the stream not at all: rows appeared,
+    # `checklist.yaml` was rewritten, and every reader that tells an operator
+    # what a run is doing saw a total that had silently changed. SCHEMA.md §3
+    # rule 1 is that every alerting condition has an event, and "the
+    # denominator moved" is one: SPEC.md §1 freezes the checklist precisely so
+    # that "22 of 24" keeps meaning something.
+    #
+    # It rides on `plan.frozen` rather than on a type of its own because the
+    # `type` CHECK is generated from `db.EVENT_TYPES` and adding to it is a
+    # schema migration. The fit is honest rather than convenient: this call
+    # freezes what it added (`freeze_checklist` above), so "checklist loaded
+    # and frozen" is exactly what happened, and the `growth` block is what
+    # tells a reader which of the two freezes they are looking at. A growth
+    # round is a whole PLAN-shaped decision, and the round number is read back
+    # from these events, so this is also the counter that bounds growth.
+    round_number = growth_rounds(conn, run_id) + 1
+    append_event(
+        conn,
+        # `path`, not `events_path(root)`: the state dir and the worktree are
+        # the same directory in production and deliberately different under
+        # test, and this is the first thing in `grow_frontier` to need the
+        # distinction. Until now the parameter was accepted and never read.
+        path,
+        run_id,
+        "plan.frozen",
+        data={
+            "item_count": len(merged.items),
+            "commit_sha": None,
+            "growth": {
+                "round": round_number,
+                "added": [item.id for item in new_items],
+                "statements": [item.statement for item in new_items],
+                "ledger_size": len(ledger),
+            },
+        },
+    )
     return GrowthResult(added=tuple(new_items), ledger=ledger)
+
+
+def growth_rounds(conn: sqlite3.Connection, run_id: str) -> int:
+    """How many times this run's frontier has already grown.
+
+    Read back from the stream rather than counted in memory, for the reason
+    ``lifecycle._emit_run_started_once`` and ``check_run_ceiling`` read theirs
+    back: a resumed run is a new process and a counter it holds in a local
+    starts again at zero, which would hand every resume a fresh growth budget.
+    """
+    return sum(
+        1
+        for (data,) in conn.execute(
+            "SELECT data FROM event WHERE run_id = ? AND type = 'plan.frozen'",
+            (run_id,),
+        )
+        if "growth" in json.loads(data)
+    )
+
+
+# --- growth, driven from the loop (SPEC.md §1's frontier) --------------------
+
+# The backstop on an open run's growth, and the one bound here that is a
+# number rather than a judgement.
+#
+# It is a backstop and not the design. SPEC.md §1 is explicit that an open run
+# is "done when the goal verifies, or you stop it", and §5 that "an open run
+# has no automatic end ... this is the mechanism that makes that safe to live
+# with: it cannot spend quietly". The intended terminators are therefore the
+# planner declining to grow, and the operator's `stop`. Both are honoured
+# ahead of this.
+#
+# What this covers is the case neither of those catches: a planner that
+# answers "what else does the goal need?" with more items every time it is
+# asked, on a run nobody is reading. Three rounds over a frozen checklist is
+# already a frontier several times the size PLAN thought the run needed, which
+# is enough depth for a finding to open a question and for that question to
+# open another, and few enough that an unattended run cannot quietly become a
+# different run. It is deliberately NOT the stall detector: SPEC.md §3 says
+# stall detection "does not end the run", and gating growth on it would make
+# the detector a stopper. The stall signal is fed to the planner instead, as
+# something to answer for.
+MAX_GROWTH_ROUNDS = 3
+
+EMIT_GROWTH_TOOL: dict[str, Any] = {
+    "name": "emit_growth",
+    "description": (
+        "Extend this open run's frontier, or say the goal is reached. Call "
+        "exactly once. Set goal_reached=true and give a reason when the "
+        "established findings already answer the goal, or when nothing "
+        "further can be established: that ends the run. Otherwise give the "
+        "items the findings so far have opened up.\n\n"
+        "Every item must carry bears_on, one line saying how it serves the "
+        "frozen goal below. An item that cannot state it does not enter the "
+        "frontier, and the whole growth is refused. Every agent item needs at "
+        "least one verify command that would fail if the work had not "
+        "happened; on an inquiry item the verify proves the investigation "
+        "ran, never that its conclusion is true.\n\n"
+        "deps may name an EXISTING item by its i_<hex> id, or an earlier item "
+        "in this same list by its zero-based index. A dependency means this "
+        "item cannot be done or verified until that one's commit exists; "
+        "independent questions are not dependencies, and chaining them costs "
+        "the run its parallelism.\n\n"
+        "Do not re-propose anything on the ruled-out ledger below: a "
+        "statement that matches one verbatim is refused and the round is "
+        "spent. Do not restate an item the frontier already holds. Do not "
+        "add work the spec put out of scope, however interesting."
+    ),
+    "input_schema": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+            "goal_reached": {
+                "type": "boolean",
+                "description": (
+                    "True when the goal is answered or nothing further can be"
+                    " established. The run ends. Give items: [] with it."
+                ),
+            },
+            "reason": {
+                "type": "string",
+                "description": (
+                    "Why the goal is reached, or why these items are what the"
+                    " findings so far have opened up. One or two sentences,"
+                    " read by the operator."
+                ),
+            },
+            "items": EMIT_CHECKLIST_TOOL["input_schema"]["properties"]["items"],
+        },
+    },
+}
+
+
+@dataclass(frozen=True)
+class GrowthDecision:
+    """What the growth boundary decided, and why. Exactly one of the two.
+
+    ``added`` non-empty means the frontier moved and the run continues;
+    ``declined`` is the sentence the operator reads when it did not. It is
+    never ``None`` when nothing was added: "the frontier did not grow" without
+    a reason is the silent outcome P6 rules out.
+    """
+
+    added: tuple[ChecklistItem, ...]
+    declined: str | None
+    round: int
+
+    @property
+    def grew(self) -> bool:
+        return bool(self.added)
+
+
+def _findings_by_status(
+    conn: sqlite3.Connection, run_id: str, status: str
+) -> tuple[tuple[str, str, str | None], ...]:
+    return tuple(
+        conn.execute(
+            "SELECT claim, evidence, obstruction FROM finding"
+            " WHERE run_id = ? AND status = ? ORDER BY recorded_at, id",
+            (run_id, status),
+        ).fetchall()
+    )
+
+
+def _active_stall(conn: sqlite3.Connection, run_id: str) -> dict | None:
+    """The last ``stall.detected``, if nothing has been established since.
+
+    A stall that a later finding answered is history rather than a signal, so
+    it is not put in front of the planner as though it were current.
+    """
+    latest_stall: dict | None = None
+    stall_seq = -1
+    result_seq = -1
+    for seq, type_, data in conn.execute(
+        "SELECT seq, type, data FROM event WHERE run_id = ?"
+        " AND type IN ('stall.detected', 'finding.recorded') ORDER BY seq",
+        (run_id,),
+    ):
+        if type_ == "stall.detected":
+            latest_stall, stall_seq = json.loads(data), seq
+        else:
+            result_seq = seq
+    if latest_stall is None or stall_seq < result_seq:
+        return None
+    return latest_stall
+
+
+def _frontier_lines(conn: sqlite3.Connection, run_id: str) -> str:
+    rows = conn.execute(
+        "SELECT id, ordinal, statement, state, bears_on FROM item"
+        " WHERE run_id = ? ORDER BY ordinal",
+        (run_id,),
+    ).fetchall()
+    return "\n".join(
+        f"- #{ordinal} {iid} [{state}] {statement}"
+        + (f"\n    bears on: {bears_on}" if bears_on else "")
+        for iid, ordinal, statement, state, bears_on in rows
+    )
+
+
+def render_growth_prompt(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    root: Path,
+    round_number: int,
+    max_rounds: int = MAX_GROWTH_ROUNDS,
+) -> str:
+    """The growth turn's prompt: goal, findings, ledger, frontier, boundary.
+
+    SPEC.md §7 says an open run's currency is "what is established, each with
+    the verification that carries it" and "what is ruled out, each with its
+    obstruction", so that is what growth is given: the findings, not the tick
+    count. The frozen goal is restated verbatim (§1: "an agent that cannot
+    restate the goal cannot drift toward an easier one"), and the acceptance
+    criteria come with it, because "the goal verifies" is the only thing that
+    legitimately ends an open run.
+
+    ``out_of_scope`` is read from SPEC.md and stated here as a boundary the
+    planner must respect. It is NOT enforced mechanically, and that is a
+    decision rather than an omission: the entries are free-text noun phrases
+    ("a browser extension", "installing or repairing anything") with nothing
+    constraining their form, so any mechanical match against an item statement
+    would refuse honest items on a shared word and pass dishonest ones that
+    avoided it. The traceability line SPEC.md §1 actually specifies is
+    ``bears_on``, "a sub-problem that serves the frozen goal belongs on the
+    frontier; one that does not is creep no matter how interesting", and that
+    one *is* enforced on every grown item, by validation 4.
+    """
+    (goal,) = conn.execute("SELECT goal FROM run WHERE id = ?", (run_id,)).fetchone()
+    established = _findings_by_status(conn, run_id, "established")
+    ruled_out = _findings_by_status(conn, run_id, "ruled_out")
+    acceptance = read_spec_bullets(root, "Acceptance")
+    out_of_scope = read_spec_bullets(root, "Out of scope")
+    stall = _active_stall(conn, run_id)
+
+    established_block = (
+        "\n".join(
+            f"- {claim}\n    evidence: {evidence}" for claim, evidence, _ in established
+        )
+        or "- (nothing established yet)"
+    )
+    ruled_out_block = (
+        "\n".join(
+            f"- {claim}\n    obstruction: {obstruction or '(none recorded)'}"
+            for claim, _, obstruction in ruled_out
+        )
+        or "- (nothing ruled out yet)"
+    )
+    acceptance_block = (
+        "\n".join(f"- {line}" for line in acceptance) or "- (none recorded)"
+    )
+    out_of_scope_block = (
+        "\n".join(f"- {line}" for line in out_of_scope) or "- (none recorded)"
+    )
+
+    stall_block = ""
+    if stall:
+        tried = "\n".join(f"  - {statement}" for statement in stall.get("tried", ()))
+        stall_block = (
+            "STALL SIGNAL. This run has completed"
+            f" {stall.get('items_since_result', '?')} attempts since anything was"
+            " established or ruled out. What was tried in the last window:\n"
+            f"{tried or '  - (not recorded)'}\n"
+            "More items of the same shape will not change that. Either propose"
+            " a different angle and say in bears_on why it is different, or"
+            " set goal_reached with the honest reason.\n\n"
+        )
+
+    return (
+        "You are the GROWTH step of an autonomous build harness. This is an"
+        " OPEN run: its goal is frozen and its checklist is not. Every item on"
+        " the frontier is finished, so the run either extends the frontier"
+        " from what it has established or it ends here. Call emit_growth"
+        " exactly once.\n\n"
+        f"This is growth round {round_number} of at most {max_rounds} for this"
+        " run. After the last one the frontier stops moving whatever you"
+        " propose, so do not save the important question for later.\n\n"
+        f"THE FROZEN GOAL, verbatim:\n{goal}\n\n"
+        f"The goal is verified when these pass:\n{acceptance_block}\n\n"
+        "OUT OF SCOPE. The spec put these outside this run. Work that serves"
+        " them does not belong on the frontier however interesting it is; it"
+        f" belongs in LATER.md:\n{out_of_scope_block}\n\n"
+        f"ESTABLISHED so far, each with what carries it:\n{established_block}\n\n"
+        "RULED OUT, the dead-end ledger. A statement matching one of these"
+        " verbatim is refused and this round is wasted; more usefully, an item"
+        " that walks into the same obstruction by another route wastes the"
+        f" run:\n{ruled_out_block}\n\n"
+        f"{stall_block}"
+        f"THE FRONTIER as it stands, all of it done:\n{_frontier_lines(conn, run_id)}\n\n"
+        "Ask one question: what does the frozen goal still need that these"
+        " findings have opened up? If the answer is nothing, say so with"
+        " goal_reached=true and a reason. An open run that ends because it has"
+        " its answer is a success, and inventing sub-problems to look busy is"
+        " the failure this step is bounded against."
+    )
+
+
+def consider_growth(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    run_id: str,
+    backend: Backend | None,
+    *,
+    root: Path,
+    generated_at: str,
+    created_at: int,
+    model: str = "faux-1",
+    preset: Preset | None = None,
+    # Resolved here rather than as a default argument, so the module constant
+    # is the single answer at call time: a default binds at def time and a
+    # test (or an operator patching the module) would be silently overridden.
+    max_rounds: int | None = None,
+) -> GrowthDecision:
+    """One growth boundary: ask whether the frontier should move, and move it.
+
+    The caller is ``lifecycle.run_loop``, at the point where an open run has
+    nothing ready and nothing left undone. On a closed run that point means
+    the goal is reached; on an open one SPEC.md §1 says the run is "done when
+    the goal verifies, or you stop it", and a checklist running out is
+    neither. This is what turns that boundary into the question it should have
+    been asking all along.
+
+    Never raises for anything the planner does. Every refusal (a withheld
+    preset, no backend to ask, the round cap, a reply with no tool call, a
+    proposal the §2 validations refuse) comes back as a ``GrowthDecision``
+    with ``declined`` set, because the alternative is a run that finished all
+    its work and then died with a traceback over an extension it did not need.
+    The loop then ends the run exactly as it did before this existed, and the
+    reason rides on ``run.ended`` either way.
+    """
+    root = Path(root)
+    max_rounds = MAX_GROWTH_ROUNDS if max_rounds is None else max_rounds
+    rounds = growth_rounds(conn, run_id)
+    if preset is not None and not preset.auto_grow:
+        return GrowthDecision(
+            (),
+            "the active preset withholds auto_grow, so the frontier does not"
+            " move without the operator (SPEC.md §1)",
+            rounds,
+        )
+    if backend is None:
+        # The delegate path used to arrive here: `run_loop`'s backend is None
+        # when the delegate owns the tool loop, and growth is a harness-side
+        # model call like PLAN. `cli` and `detached` now hand the driver a
+        # planner backend on that path, so this is a last resort rather than
+        # the normal case, and it says which one it is.
+        return GrowthDecision(
+            (),
+            "no planner backend is configured, so growth cannot be asked for",
+            rounds,
+        )
+    if rounds >= max_rounds:
+        return GrowthDecision(
+            (),
+            f"the frontier has already grown {rounds} time(s), the cap for one"
+            f" run (plan.MAX_GROWTH_ROUNDS = {max_rounds})",
+            rounds,
+        )
+
+    if not _findings_by_status(conn, run_id, "established") and not _findings_by_status(
+        conn, run_id, "ruled_out"
+    ):
+        # Nothing to grow from, so the question is not worth a model call.
+        # SPEC.md §7 makes an open run's currency "what is established, each
+        # with the verification that carries it" and "what is ruled out, each
+        # with its obstruction", and growth is asked what those have opened
+        # up. With neither, the only answer available is invented
+        # sub-problems, which is the failure this whole step is bounded
+        # against; it is also SPEC.md §3's stalled window ("nothing
+        # established, no approach ruled out") arriving at the one boundary
+        # where more items would cost most.
+        return GrowthDecision(
+            (),
+            "nothing has been established or ruled out, so the frontier has"
+            " nothing to grow from (SPEC.md §7)",
+            rounds,
+        )
+
+    turn = Turn(backend=backend, model=model, tools=[EMIT_GROWTH_TOOL])
+    turn.add_user(
+        render_growth_prompt(
+            conn, run_id, root=root, round_number=rounds + 1, max_rounds=max_rounds
+        )
+    )
+    response = turn.send()
+    call = next((c for c in response.tool_calls if c.name == "emit_growth"), None)
+    if call is None:
+        return GrowthDecision(
+            (),
+            "the growth turn returned no emit_growth call"
+            f" (finish_reason={response.finish_reason!r})",
+            rounds,
+        )
+
+    args = call.arguments if isinstance(call.arguments, dict) else {}
+    reason = str(args.get("reason") or "").strip()
+    raw_items = args.get("items") or []
+    if args.get("goal_reached") or not raw_items:
+        return GrowthDecision(
+            (),
+            "the planner did not extend the frontier: " + (reason or "no reason given"),
+            rounds,
+        )
+    if not isinstance(raw_items, list):
+        return GrowthDecision((), "emit_growth items was not a list", rounds)
+
+    # One refusal this layer owns rather than `grow_frontier`, because it is
+    # about the boundary and not about the checklist. A statement the frontier
+    # already holds is the shape a planner out of ideas produces, and
+    # `grow_frontier` would happily add it: nothing in the five §2 validations
+    # makes statements unique, so an open run could re-add a finished item,
+    # run it again, and arrive back here with the same question and one more
+    # round spent.
+    held = {
+        statement
+        for (statement,) in conn.execute(
+            "SELECT statement FROM item WHERE run_id = ?", (run_id,)
+        )
+    }
+    repeats = [
+        raw.get("statement")
+        for raw in raw_items
+        if isinstance(raw, dict) and raw.get("statement") in held
+    ]
+    if repeats:
+        return GrowthDecision(
+            (),
+            "the growth restated items the frontier already holds: "
+            + "; ".join(repr(statement) for statement in repeats),
+            rounds,
+        )
+
+    try:
+        result = grow_frontier(
+            conn,
+            path,
+            run_id,
+            raw_items,
+            root=root,
+            generated_at=generated_at,
+            created_at=created_at,
+            preset=preset,
+        )
+    except PlanError as exc:
+        # Includes `RuledOutStatement` and all five §2 validations.
+        # `grow_frontier` validates before any side effect, so nothing was
+        # written and no round was recorded; the model call was paid for, and
+        # asking the same planner the same question would get the same answer.
+        return GrowthDecision(
+            (), f"the proposed growth was refused: {type(exc).__name__}: {exc}", rounds
+        )
+
+    return GrowthDecision(result.added, None, rounds + 1)

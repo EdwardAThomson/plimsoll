@@ -747,8 +747,44 @@ def _item_tally(conn: sqlite3.Connection, run_id: str, mode: str) -> str:
         parts.append(f"{parked} parked")
     line = ", ".join(parts)
     if mode == "open":
-        line += " (an open run may still add items)"
+        rounds, added = growth_so_far(conn, run_id)
+        if rounds:
+            # The denominator has moved, so the line says by how much and how
+            # often. SPEC.md §1 freezes a closed run's checklist so that "22 of
+            # 24 complete" keeps meaning something; an open run's frontier
+            # legitimately grows, and the honest version of that is not to hide
+            # the fraction but to show what it was before. A total that changes
+            # while nobody says so is the exact harm the freeze exists to
+            # prevent, arriving by the one door SPEC.md leaves open.
+            line += (
+                f" (frontier grown {rounds}x: {total - added} at PLAN,"
+                f" {added} added since)"
+            )
+        else:
+            line += " (an open run may still add items)"
     return line
+
+
+def growth_so_far(conn: sqlite3.Connection, run_id: str) -> tuple[int, int]:
+    """``(growth rounds, items added by them)`` for one run.
+
+    Read from ``plan.frozen`` events carrying a ``growth`` block, which is
+    where ``plan.grow_frontier`` records each extension: the item rows
+    themselves cannot answer this, since a grown row and a planned row are the
+    same shape by design.
+    """
+    rounds = 0
+    added = 0
+    for (data,) in conn.execute(
+        "SELECT data FROM event WHERE run_id = ? AND type = 'plan.frozen'"
+        " ORDER BY seq",
+        (run_id,),
+    ):
+        growth = json.loads(data).get("growth")
+        if growth:
+            rounds += 1
+            added += len(growth.get("added", ()))
+    return rounds, added
 
 
 def _stale_suffix(state: str, alive: bool | None) -> str:
