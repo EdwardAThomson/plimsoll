@@ -15,11 +15,19 @@ and it is untouched; the formatting is what was wrong.
 
 ``_orientation`` is here for the same reason, small as it is: it is a ``git
 ls-files``, and PREPARE's carry is the only thing it is for.
+
+**The work worktree and the hand-off** (PARALLEL-BUILD.md stage 1).
+``open_work_tree``/``close_work_tree`` are the lifecycle of the per-item
+checkout the work phase runs in, and ``transfer`` is the single operation that
+moves an item's work out of it into the real tree. Everything git does on
+either side of that hand-off is in this module, so the mechanic every later
+stage depends on reads in one sitting.
 """
 
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -55,6 +63,26 @@ def _git(root: Path, *args: str, env: dict[str, str] | None = None) -> str:
     return proc.stdout
 
 
+def _git_bytes(root: Path, *args: str, stdin: bytes | None = None) -> bytes:
+    """``_git`` without the text decode, for patches.
+
+    A patch is not text. ``git diff --binary`` renders a *binary* file as
+    base85, which decodes fine, but a file git's own heuristic calls text can
+    still hold bytes that are not UTF-8 (any latin-1 source file with no NUL),
+    and ``text=True`` would raise ``UnicodeDecodeError`` on the one path whose
+    whole job is to lose nothing. So the patch is produced and consumed as
+    bytes end to end and is never decoded at all.
+    """
+    proc = subprocess.run(
+        ["git", "-C", str(root), "-c", "core.hooksPath=/dev/null", *args],
+        input=stdin,
+        capture_output=True,
+        check=True,
+        env=safety.agent_env(dict(os.environ)),
+    )
+    return proc.stdout
+
+
 def reset_worktree(root: Path) -> None:
     """Discard a prior attempt's half-work before retrying (SPEC.md §3).
 
@@ -70,6 +98,259 @@ def reset_worktree(root: Path) -> None:
     root = Path(root)
     _git(root, "reset", "--hard")
     _git(root, "clean", "-fd")
+
+
+# --- the work worktree, and the hand-off out of it ---------------------------
+
+
+def head_sha(root: Path) -> str | None:
+    """``HEAD``'s commit, or ``None`` in a repository with no commits yet.
+
+    The no-commit case is real and already handled elsewhere in this module
+    (`_diff_vs_head`): it is the first item of a run against a freshly
+    ``git init``-ed tree.
+    """
+    proc = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--verify", "-q", "HEAD"],
+        capture_output=True,
+        text=True,
+        env=safety.agent_env(dict(os.environ)),
+    )
+    return proc.stdout.strip() or None if proc.returncode == 0 else None
+
+
+def content_tree(root: Path) -> str:
+    """The tree object for everything in ``root`` that a verify could see.
+
+    The same computation `receipts.worktree_sha` performs, and deliberately
+    not a call to it: that function is the *receipt's* view of the tree, tests
+    monkeypatch it to count exactly the calls a receipt makes
+    (``test_stale_tree_sha_does_not_tick``), and a hand-off borrowing the name
+    would have changed what those counts mean. The two agree on the number by
+    construction, which is the property that matters: the tree an item's
+    verify ran against and the tree its diff is measured from have to be the
+    same object, or the receipt attests to something other than what landed.
+
+    Tracked, staged and untracked alike, ignored files excluded, through a
+    throwaway ``GIT_INDEX_FILE`` — the technique `_diff_vs_head` documents.
+    So it sees an agent's own commits (they are already in the working files),
+    its uncommitted edits, and the files it never added; and it does not see
+    ``.plimsoll/``, which is where the work worktrees themselves live.
+    """
+    root = Path(root)
+    with tempfile.TemporaryDirectory(prefix="pl-tree-") as tmp:
+        env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        _git(root, "add", "-A", env=env)
+        return _git(root, "write-tree", env=env).strip()
+
+
+def transfer(main: Path, into: Path, from_tree: str, to_tree: str) -> None:
+    """Make ``into``'s working tree hold ``to_tree`` wherever ``from_tree`` differs.
+
+    The hand-off, and the one mechanic every later stage of PARALLEL-BUILD.md
+    rests on. A patch, produced with ``git diff --binary`` between two tree
+    objects and applied with ``git apply``, and deliberately none of the three
+    alternatives:
+
+    - **A merge or a fast-forward** needs a branch per worktree (git refuses
+      two worktrees on one branch), and lands the agent's own commits in
+      history. One item is one commit, made by the harness, citing the item id
+      (SPEC.md §9); a merge makes it one item, several commits, most of them
+      authored by a model. It also invents "conflicted" as a repository state
+      the harness has no concept of.
+    - **A cherry-pick** takes commits and only commits. The delegate commits
+      unprompted — all six items of ``r_bf597934b31e`` did, under
+      ``--permission-mode bypassPermissions`` (LATER.md, "The delegate commits,
+      and nothing can stop it") — but not reliably, and never the files it
+      left dirty or never added. A cherry-pick would take some items' work
+      whole and others' not at all, decided by whether a model happened to run
+      ``git commit``.
+    - **Copying the files** cannot express a deletion, a mode change or a
+      symlink, and would have to reimplement ``.gitignore``.
+
+    Between two *trees*, not between two commits, which is what makes the
+    agent's commits a non-question: ``content_tree`` reads the working files,
+    and an agent commit is already in them. Committed, staged, dirty and
+    untracked work arrive by the same route and the patch cannot tell which
+    was which.
+
+    What it does with the awkward cases, each checked against a scratch
+    repository before this was written:
+
+    - **binary**: ``--binary`` emits git's own base85 literal, and the applied
+      bytes compare equal. Without the flag ``git apply`` refuses the patch,
+      which is the honest failure but not the useful one.
+    - **deletion**: a ``deleted file mode`` header; the file goes.
+    - **rename**: ``--no-renames``, so a rename is a delete plus an add.
+      Lossless, and it removes rename *detection* — a heuristic — from a path
+      whose correctness must not depend on a similarity threshold.
+    - **mode change**: ``old mode``/``new mode`` headers, applied.
+    - **symlink**: mode ``120000`` with the target as the blob; recreated as a
+      symlink.
+
+    ``git apply`` is all-or-nothing: it checks every hunk before writing any.
+    A half-applied item — some files landed, some not, the verify then run
+    against neither state — is the loss this whole phase exists to prevent, so
+    atomicity is the property being bought, not a convenience.
+
+    ``main`` is where the diff is computed (any worktree of the repository
+    will do; they share one object database) and ``into`` is where the patch
+    is applied, which is the only reason the two are separate arguments.
+    """
+    if from_tree == to_tree:
+        return
+    patch = _git_bytes(main, "diff", "--binary", "--no-renames", from_tree, to_tree)
+    if not patch:
+        # Two distinct tree objects with no diff between them is not possible;
+        # a guard rather than a case, because `git apply` exits 128 on empty
+        # input and that would be a crash for a no-op.
+        return
+    _git_bytes(Path(into), "apply", "--whitespace=nowarn", "-", stdin=patch)
+
+
+@dataclass(frozen=True)
+class WorkTree:
+    """Where an item's work phase runs, and the tree it started from.
+
+    ``seed`` is the whole of the hand-off's state, and there is deliberately
+    no more of it. It is the run root's content at the moment the worktree was
+    opened, so the land phase's patch (``seed`` -> the worktree's content now)
+    is exactly the item's own delta and *nothing else*: a file that appeared
+    in the run root while the work phase ran belongs to somebody else and is
+    left alone rather than reverted. Diffing against the run root as it stands
+    at landing time would be simpler and would quietly delete that file, which
+    is the failure this whole phase exists to prevent, one direction over.
+
+    ``path == root`` is the degenerate case where git could not give us a
+    worktree; see `open_work_tree`.
+    """
+
+    path: Path
+    seed: str
+    root: Path
+
+    @property
+    def isolated(self) -> bool:
+        """Whether the work actually happened somewhere other than the run root."""
+        return self.path != self.root
+
+
+def open_work_tree(root: Path, item_id: str) -> WorkTree:
+    """A worktree for this item's work phase, seeded to match the real tree.
+
+    PARALLEL-BUILD.md stage 1: PREPARE and EXECUTE stop running in the tree
+    that holds the harness's database, its documents and its verify commands.
+    That is the hazard class ``fix/safe-path`` (`396ef35`) closed for spawned
+    children and could not close for the agent itself, and DEVLOG.md:283-284
+    is the same family — *"running the harness from a working directory that
+    contains a ``plimsoll/`` package uses that copy. Nothing warns."*
+
+    **Seeded, not merely checked out.** ``git worktree add`` gives a tree at
+    ``HEAD``; the run root at that moment may hold uncommitted work — the
+    checklist, a previous item's re-rendered document, anything an operator
+    left there. The agent has always seen those, so the worktree is brought up
+    to the run root's *content* rather than to its last commit, by the same
+    `transfer` that will later carry the work back the other way.
+
+    **Per attempt, not per item.** The alternative was considered and refused:
+    a transport-exhausted abandon resumes rather than restarts (SPEC.md §4),
+    and keeping the worktree alive between attempts would make it the thing
+    being resumed. What resumes is the *content*, and content lives in the run
+    root between attempts — `loop.run_item` lands a work-phase abandon's
+    partial work before it releases the claim, so the next attempt's seed
+    already contains it. That keeps §4's meaning exactly (the model's written
+    work is not wiped), keeps the worktree's lifetime inside one ``run_item``
+    call, and answers PARALLEL-BUILD.md §6's open question — *"the worktree
+    has to survive between attempts, and something has to prune the ones whose
+    items never come back"* — by removing the premise rather than building the
+    pruner.
+
+    **Returns the run root when it cannot have a worktree**, and says so. Two
+    cases: a repository with no commits at all (``git worktree add`` has no
+    reference to check out; ``--orphan`` covers it from git 2.42, and older
+    git falls through), and any other refusal from git. That is not a second
+    isolation mechanism to keep in step with the first: the seed is then the
+    run root's own content, so the land phase's patch is empty and the
+    hand-off is a no-op, and what is left is precisely the pre-split behaviour
+    reached by the same lines of code.
+    """
+    root = Path(root)
+    target = isolation.work_tree_dir(root, item_id)
+    # Debris from a crash between the mkdir and the add, or a directory whose
+    # administrative state was pruned from under it. Both halves are cleared
+    # before trying again: `git worktree add` refuses a path that exists.
+    shutil.rmtree(target, ignore_errors=True)
+    prune_work_trees(root)
+    isolation.ensure_work_tree_dir(root)
+    head = head_sha(root)
+    added = subprocess.run(
+        [
+            "git", "-C", str(root), "-c", "core.hooksPath=/dev/null",
+            "worktree", "add", "-q",
+            *(("--detach", str(target), head) if head else ("--orphan", str(target))),
+        ],
+        capture_output=True,
+        text=True,
+        env=safety.agent_env(dict(os.environ)),
+    )
+    if added.returncode != 0:
+        isolation.log(
+            f"{item_id}: no work worktree ({added.stderr.strip() or 'git refused'});"
+            " this item's work phase runs in the run root, as it did before"
+            " PARALLEL-BUILD stage 1"
+        )
+        shutil.rmtree(target, ignore_errors=True)
+        seed = content_tree(root)
+        return WorkTree(path=root, seed=seed, root=root)
+    # Before the seed is measured, and before anything runs in there: the
+    # run root's `.plimsoll/.gitignore` is untracked, so no checkout carries
+    # it, and a worktree without one would let an agent's write to
+    # `.plimsoll/` be applied over the run's own database.
+    isolation.ensure_ignored_state_dir(target)
+    seed = content_tree(root)
+    transfer(root, target, content_tree(target), seed)
+    return WorkTree(path=target, seed=seed, root=root)
+
+
+def close_work_tree(root: Path, item_id: str) -> None:
+    """Give the item's worktree back. Best-effort, and never raises.
+
+    This runs on the way out of every ending `run_item` has, including the
+    ones already reporting a failure and including an exception on its way to
+    ``lifecycle._drive_batch``. A tidying step that turned a recorded park
+    into a crash would lose the park, so nothing here is allowed to fail the
+    item. What a failure costs is a directory and an entry under
+    ``.git/worktrees/``, and both are cleared by the next `open_work_tree`;
+    in the meantime `safety.assert_not_main_checkout` knows to ignore them
+    (`isolation.is_work_tree_dir`), which is what stops a killed process
+    turning the next launch on this root into a hard refusal.
+    """
+    target = isolation.work_tree_dir(root, item_id)
+    if target.exists():
+        subprocess.run(
+            ["git", "-C", str(root), "worktree", "remove", "--force", str(target)],
+            capture_output=True,
+            env=safety.agent_env(dict(os.environ)),
+        )
+        shutil.rmtree(target, ignore_errors=True)
+    prune_work_trees(root)
+
+
+def prune_work_trees(root: Path) -> None:
+    """Drop administrative state for worktrees whose directories are gone.
+
+    ``git worktree`` keeps a directory per linked worktree under
+    ``.git/worktrees/`` that outlives the checkout, and outlives a crash. It
+    is not only clutter: `safety.assert_not_main_checkout` refuses a main
+    checkout whose ``worktrees/`` is non-empty, so a leaked entry would turn
+    the next ``detached.start`` on that root into a hard refusal telling the
+    operator to point the run at a worktree that no longer exists.
+    """
+    subprocess.run(
+        ["git", "-C", str(root), "worktree", "prune"],
+        capture_output=True,
+        env=safety.agent_env(dict(os.environ)),
+    )
 
 
 @dataclass(frozen=True)

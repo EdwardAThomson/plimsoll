@@ -43,6 +43,36 @@ Build items are refused outright: their whole purpose is to change the shared
 tree, and a build item confined to a scratch directory has not built anything.
 Every run authored before this existed is serial by default, which is the
 direction a mistake should fail in.
+
+**The second unit: a git worktree for the work phase** (PARALLEL-BUILD.md
+stage 1). An item that is *not* confined to a part directory does its PREPARE
+and EXECUTE in `work_tree_dir(root, item_id)` and lands in the real tree
+afterwards (`repo.transfer`, `loop._land_phase`). The two units do not overlap
+and are chosen by one predicate:
+
+    scope_of(...) is not None  ->  parts/<item_id>/, no worktree
+    scope_of(...) is None      ->  a worktree, no part directory
+
+That is deliberately the *same* question `scope_of` already answers, so there
+is never a moment where an item has both or neither. They are not two rival
+isolations racing to become the one: they isolate different things. A part
+directory isolates an item's **output** inside the shared tree, because a
+parallel inquiry item's deliverable is a directory a later join item reads —
+so it must be visible to its siblings, and a worktree would hide it. A
+worktree isolates an item's **work** from the tree that holds the harness's
+own database, documents and verify commands, because a build item's
+deliverable is a diff to the repository itself — so it must not be visible
+until it has been verified. Stage 2 gives build items the worktree unit and
+leaves the part directory to inquiry items, which is what it is for.
+
+The worktree lives under the state dir (``<root>/.plimsoll/worktrees/<id>``),
+which carries a self-ignoring ``.gitignore`` (`db.ensure_state_dir`, contents
+``*``). So the real tree's ``git add -A``, its ``receipts.worktree_sha`` and
+its ``git clean -fd`` are all blind to it: a nested checkout inside the run
+root that no whole-tree operation can see, stage or delete. `repo` holds the
+git verbs (`open_work_tree`, `close_work_tree`, `transfer`); the naming and
+the policy above are here, because this is the module that decides what an
+item is allowed to touch.
 """
 
 from __future__ import annotations
@@ -54,7 +84,7 @@ import threading
 from collections.abc import Iterable
 from pathlib import Path
 
-from plimsoll import assumptions, audit, blocked, capacity, findings
+from plimsoll import assumptions, audit, blocked, capacity, db, findings
 
 
 def log(message: str) -> None:
@@ -65,6 +95,17 @@ def log(message: str) -> None:
 
 
 PARTS_DIRNAME = "parts"
+
+# Where the per-item work worktrees live, relative to the state dir. Under
+# `.plimsoll/` rather than beside it, because that directory ignores itself
+# (`db.ensure_state_dir` writes a `.gitignore` of `*`), so a checkout placed
+# here is invisible to every whole-tree operation the real tree runs — the
+# staging `git add -A`, `receipts.worktree_sha`, and `git clean -fd`, which
+# takes ignored files only with `-x` and is never given it. Placing it outside
+# the run root instead would need a second cleanup story for a directory
+# nothing in the run knows about; here, `git worktree list` and a directory
+# listing agree.
+WORKTREES_DIRNAME = "worktrees"
 
 # One thread inside git at a time, process-wide. git's index is a single file
 # with its own lock, and two concurrent `git add` calls against one repo fail
@@ -150,6 +191,74 @@ def part_dir(root: str | Path, item_id: str) -> Path:
 def part_pathspec(item_id: str) -> str:
     """The item's directory as a git pathspec, POSIX separators always."""
     return f"{PARTS_DIRNAME}/{item_id}"
+
+
+def work_tree_dir(root: str | Path, item_id: str) -> Path:
+    """Where this item's work phase runs, when it gets a worktree at all.
+
+    Named after the item although the directory's life is one attempt: the
+    name has to identify what would be found there after a crash, and "the
+    item that was mid-flight" is that. Nothing resumes into it — SPEC.md §4's
+    resume is of the model's written *content*, which `loop.run_item` lands in
+    the run root before it releases the claim.
+
+    The last path component is the item id, which is also the name
+    ``git worktree`` records under ``.git/worktrees/``. Item ids are unique
+    per repository (`i_<12 hex>`), so two items never contend for one entry,
+    and a retry reuses the name after the previous attempt gave it back.
+    """
+    return db.state_dir(root) / WORKTREES_DIRNAME / item_id
+
+
+def ensure_ignored_state_dir(root: str | Path) -> Path:
+    """Give ``root`` a state dir that ignores itself, and return it.
+
+    `db.ensure_state_dir` writes the ``.gitignore`` of ``*``; this is only the
+    two-line wrapper that resolves *which* directory, so that both trees in
+    the work/land split can be given one. Both need it, for reasons that are
+    mirror images:
+
+    - **The run root** needs it before a checkout appears underneath, or its
+      own ``git add -A`` stages the work worktree as a gitlink and the item's
+      commit carries a bare ``Subproject commit`` line. That is not
+      hypothetical: it is what ``test_events_emitted_for_verify_and_commit``
+      reported the first time this directory was made with a plain ``mkdir``.
+    - **The work worktree** needs it because the file is untracked in the run
+      root — it ignores itself, so no checkout carries it — and a worktree
+      without it treats ``.plimsoll/`` as ordinary content. An agent writing
+      there would have its file picked up by `repo.content_tree` and applied
+      into the run root's *state* directory, on top of the run's database.
+      Found by ``test_land_phase.py``'s T6 control, which is the only test
+      that writes where the hand-off is supposed to be blind.
+
+    A run root the harness has opened a database on already has the file;
+    a run root that keeps its state elsewhere (every test fixture) does not.
+    """
+    return db.ensure_state_dir(db.state_dir(root))
+
+
+def ensure_work_tree_dir(root: str | Path) -> Path:
+    """Make the parent the work worktrees live in, ignoring itself first."""
+    target = ensure_ignored_state_dir(root) / WORKTREES_DIRNAME
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def is_work_tree_dir(root: str | Path, candidate: str | Path) -> bool:
+    """Whether ``candidate`` is one of this run root's own work worktrees.
+
+    Used by `safety.assert_not_main_checkout` to tell the harness's own
+    administrative state apart from the operator's linked worktrees. The test
+    is containment in the state dir rather than a name prefix: a name is a
+    convention an operator could accidentally match, and the directory is
+    ours by construction.
+    """
+    home = (Path(root) / db.STATE_DIR / WORKTREES_DIRNAME).resolve()
+    legacy = (Path(root) / db.LEGACY_STATE_DIR / WORKTREES_DIRNAME).resolve()
+    candidate = Path(candidate).resolve()
+    return any(
+        candidate == owner or owner in candidate.parents for owner in (home, legacy)
+    )
 
 
 def is_parallel(conn: sqlite3.Connection, item_id: str) -> bool:

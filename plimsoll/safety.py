@@ -161,6 +161,23 @@ def sandboxed_argv(command: str, root: str | Path) -> list[str]:
     return ["unshare", "--user", "--map-root-user", "--mount", "sh", "-c", setup]
 
 
+def _is_harness_worktree(root: str | Path, entry: Path) -> bool:
+    """Whether one ``.git/worktrees/<name>/`` entry is one of ours.
+
+    The entry's ``gitdir`` file holds the absolute path of the worktree's own
+    ``.git`` file, which is how git finds its way back; its parent is the
+    checkout. An entry with no readable ``gitdir`` is malformed and counted as
+    foreign, because the refusal is the safe direction.
+    """
+    from plimsoll import isolation
+
+    try:
+        gitdir = (entry / "gitdir").read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+    return bool(gitdir) and isolation.is_work_tree_dir(root, Path(gitdir).parent)
+
+
 class MainCheckoutRefused(RuntimeError):
     """The loop was pointed at the main checkout of a repo whose linked
     worktrees exist precisely so the agent would not run here."""
@@ -176,12 +193,33 @@ def assert_not_main_checkout(root: str | Path) -> None:
     fixture) and passes — there is no safer sibling the run should have
     used. Stale (unpruned) worktree entries still refuse: err toward the
     operator's checkout staying untouched.
+
+    **The harness's own work worktrees do not count** (PARALLEL-BUILD.md
+    stage 1). Since the work phase runs in a per-item worktree under
+    ``<root>/.plimsoll/worktrees/``, this root creates linked worktrees of its
+    own, and two of them outlive the moment they were made: one held across a
+    transport-exhausted abandon, so the next attempt can resume the work in
+    it, and any that a killed process left behind. Counting those would make
+    the run's own bookkeeping refuse the run's next launch, with a message
+    telling the operator to point at a worktree the harness had just deleted.
+    The test is where the worktree lives, not what it is called
+    (`isolation.is_work_tree_dir`): a name is a convention an operator could
+    match by accident, and the state dir is the harness's by construction. An
+    operator's own linked worktrees still refuse, which is the whole of what
+    this guard was for.
     """
     git = Path(root) / ".git"
     if not git.is_dir():
         return  # a linked worktree (.git file) or not a repo at all
     worktrees = git / "worktrees"
-    if worktrees.is_dir() and any(worktrees.iterdir()):
+    if not worktrees.is_dir():
+        return
+    foreign = [
+        entry
+        for entry in worktrees.iterdir()
+        if not _is_harness_worktree(root, entry)
+    ]
+    if foreign:
         raise MainCheckoutRefused(
             f"{root} is the main checkout of a repo with linked worktrees;"
             " point the run at one of the worktrees instead (SPEC.md §8)"
