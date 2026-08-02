@@ -22,8 +22,9 @@ from pathlib import Path
 
 import pytest
 
-from plimsoll import detached, safety
-from plimsoll.loop import _run_shell, commit_item
+from plimsoll import detached, loop, safety
+from plimsoll.faux_backend import FauxBackend, text_response, tool_call_response
+from plimsoll.loop import PinnedContext, _run_shell, assemble_payload, commit_item
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SENTINEL = "s3cr3t-canary-1a"
@@ -130,6 +131,124 @@ class TestSandbox:
         exit_code, output = _run_shell("printenv SSH_AUTH_SOCK", tmp_path, 30)
         assert exit_code == 1
         assert "/tmp/agent.sock" not in output
+
+
+# --- the other door: the read_file tool --------------------------------------
+
+
+def _prepare_with(backend, root):
+    """Drive one real PREPARE step, so what is asserted is what a step saw."""
+    pinned = PinnedContext(
+        goal="build the thing",
+        item_id="i_aaaaaaaaaaaa",
+        statement="do it",
+        state="running",
+        verify_commands=("test -f out.txt",),
+        blocked=(),
+    )
+    payload = assemble_payload("PREPARE", pinned, carry="orientation")
+    result = loop.run_step(payload, backend, root, model="faux-1")
+    tool_results = [
+        m["content"]
+        for m in backend.calls[-1]["messages"]
+        if m.get("role") == "tool"
+    ]
+    return result, tool_results
+
+
+class TestReadFileDoor:
+    """SPEC.md §8's secret is unreachable through the tool door too.
+
+    The two doors close differently on purpose. The shell door *masks*: the
+    command succeeds and reads an empty file, a property nothing inside the
+    namespace can bypass. This door reads in the harness process, where no
+    mount reaches, so it can only *refuse* — and it must do so
+    unconditionally, never behind ``sandbox_available()``, which is false on
+    a kernel without user namespaces (DIVERGENCES.md D11).
+    """
+
+    def test_read_file_refuses_the_env_file_the_sandbox_masks(self, tmp_path):
+        (tmp_path / ".env").write_text(f"API_KEY={SENTINEL}\n", encoding="utf-8")
+        backend = FauxBackend(
+            script=[
+                tool_call_response([("read_file", {"path": ".env"})]),
+                text_response("carried on without it"),
+            ]
+        )
+        result, tool_results = _prepare_with(backend, tmp_path)
+
+        assert SENTINEL not in "".join(tool_results)
+        # Refused visibly, and to the step rather than past it: an empty read
+        # would be indistinguishable from an empty file.
+        assert len(tool_results) == 1
+        assert tool_results[0].startswith("refused:")
+        assert ".env" in tool_results[0]
+        # A refusal is not model garbage, so it costs no requery and the step
+        # still ends with its note.
+        assert (result.text, result.requeries) == ("carried on without it", 0)
+
+    def test_read_file_refuses_a_symlink_pointing_at_the_masked_env(self, tmp_path):
+        (tmp_path / ".env").write_text(f"API_KEY={SENTINEL}\n", encoding="utf-8")
+        (tmp_path / "notes.txt").symlink_to(tmp_path / ".env")
+        backend = FauxBackend(
+            script=[
+                tool_call_response([("read_file", {"path": "notes.txt"})]),
+                text_response("done"),
+            ]
+        )
+        _, tool_results = _prepare_with(backend, tmp_path)
+
+        assert SENTINEL not in "".join(tool_results)
+        assert tool_results[0].startswith("refused:")
+
+    def test_read_file_refusal_holds_without_the_sandbox(self, tmp_path, monkeypatch):
+        """The shell door degrades to a plain shell on a kernel without user
+        namespaces. This door must not inherit that degradation."""
+        monkeypatch.setattr(safety, "sandbox_available", lambda: False)
+        (tmp_path / ".env").write_text(f"API_KEY={SENTINEL}\n", encoding="utf-8")
+        backend = FauxBackend(
+            script=[
+                tool_call_response([("read_file", {"path": ".env"})]),
+                text_response("done"),
+            ]
+        )
+        _, tool_results = _prepare_with(backend, tmp_path)
+
+        assert SENTINEL not in "".join(tool_results)
+        assert tool_results[0].startswith("refused:")
+
+    def test_read_file_negative_control_still_reads_an_ordinary_file(self, tmp_path):
+        """The refusal is aimed at the masked name, not at reading — prove
+        the tool still hands back an ordinary file's contents in full."""
+        (tmp_path / ".env").write_text(f"API_KEY={SENTINEL}\n", encoding="utf-8")
+        (tmp_path / "README.md").write_text("hello repo\n", encoding="utf-8")
+        backend = FauxBackend(
+            script=[
+                tool_call_response([("read_file", {"path": "README.md"})]),
+                text_response("read it"),
+            ]
+        )
+        result, tool_results = _prepare_with(backend, tmp_path)
+
+        assert tool_results == ["hello repo\n"]
+        assert result.text == "read it"
+
+    def test_read_file_negative_control_unmasked_name_leaks(self, tmp_path, monkeypatch):
+        """SPEC.md §10: prove the refusal test can fail. With the name out of
+        ``MASKED_FILENAMES`` the same read surfaces the sentinel, so the
+        assertions above are load-bearing on the mask and not on some other
+        accident of the fixture."""
+        monkeypatch.setattr(safety, "MASKED_FILENAMES", ())
+        (tmp_path / ".env").write_text(f"API_KEY={SENTINEL}\n", encoding="utf-8")
+        backend = FauxBackend(
+            script=[
+                tool_call_response([("read_file", {"path": ".env"})]),
+                text_response("done"),
+            ]
+        )
+        _, tool_results = _prepare_with(backend, tmp_path)
+
+        assert SENTINEL in tool_results[0]
 
 
 # --- detached child environment ---------------------------------------------

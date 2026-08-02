@@ -464,13 +464,25 @@ AMBIGUITY = [
 
 
 def _interpret(root, args, preset):
+    # INTERPRET now inserts its assumption rows (D8), so it needs a connection
+    # and a run row for them to reference.
+    conn = open_db(root)
+    with conn:
+        conn.execute(
+            "INSERT INTO run (id, prompt, mode, goal, disposition, backend, model,"
+            " started_at) VALUES (?, 'p', 'closed', 'g', 'create', 'faux',"
+            " 'faux-1', ?)",
+            (RUN_ID, NOW),
+        )
     return interpret(
         "sync my bookmarks",
         [],
         FauxBackend(script=[tool_call_response([("emit_spec", args)])]),
+        conn,
         run_id=RUN_ID,
         root=root,
         generated_at=GENERATED_AT,
+        recorded_at=NOW,
         preset=preset,
     )
 

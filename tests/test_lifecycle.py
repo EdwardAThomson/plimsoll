@@ -441,3 +441,132 @@ class TestRunOutcomes:
                 conn, path, "r_missing00000", FauxBackend(script=[]), repo,
                 now=NOW, control_root=state,
             )
+
+
+# --- the run ceiling alerts and the run carries on (SPEC.md §5) --------------
+
+
+def _set_ceiling(conn, unit, value, *, backend=None):
+    with conn:
+        conn.execute(
+            "UPDATE run SET ceiling_unit = ?, ceiling_value = ?"
+            " WHERE id = ?",
+            (unit, value, RUN_ID),
+        )
+        if backend is not None:
+            conn.execute("UPDATE run SET backend = ? WHERE id = ?", (backend, RUN_ID))
+
+
+def _spend(conn, seq, cost_usd, item="i_aaaaaaaaaaaa"):
+    with conn:
+        conn.execute(
+            "INSERT INTO attempt (id, item_id, seq, started_at, ended_at, outcome,"
+            " cost_usd) VALUES (?, ?, ?, ?, ?, 'ok', ?)",
+            (queue.attempt_id(item, seq), item, seq, NOW, NOW, cost_usd),
+        )
+
+
+class TestRunCeilingAlert:
+    """§5's run ceiling: "alerts loudly ... and **the run continues**".
+
+    The item cap is the other level and aborts an item; nothing here may stop,
+    park or refuse anything, and the multiple is announced once each.
+    """
+
+    def test_ceiling_alert_fires_at_each_multiple(self, db, repo, state):
+        conn, path = db
+        _mk_item(conn, "i_aaaaaaaaaaaa", ordinal=0)
+        _set_ceiling(conn, "usd", 10.0)
+
+        _spend(conn, 0, 10.0)
+        first = lifecycle.check_run_ceiling(conn, path, RUN_ID, now=NOW)
+        _spend(conn, 1, 12.5)
+        second = lifecycle.check_run_ceiling(conn, path, RUN_ID, now=NOW)
+
+        assert first["multiple"] == 1
+        assert second["multiple"] == 2
+        alerts = _events_of(path, "ceiling.alert")
+        assert [e["data"]["multiple"] for e in alerts] == [1, 2]
+        assert alerts[0]["data"]["unit"] == "usd"
+        assert alerts[0]["data"]["value"] == 10.0
+        assert alerts[1]["data"]["observed"] == 22.5
+        # An alert is not a halt: the run row is untouched and no item moved.
+        assert _run_row(conn) == (None, None)
+        assert _item_row(conn, "i_aaaaaaaaaaaa")[0] == "ready"
+
+    def test_no_ceiling_alert_below_the_first_multiple(self, db, repo, state):
+        """The negative control: under the ceiling, the stream stays silent."""
+        conn, path = db
+        _mk_item(conn, "i_aaaaaaaaaaaa", ordinal=0)
+        _set_ceiling(conn, "usd", 10.0)
+        _spend(conn, 0, 9.99)
+
+        assert lifecycle.check_run_ceiling(conn, path, RUN_ID, now=NOW) is None
+        assert _events_of(path, "ceiling.alert") == []
+
+    def test_no_ceiling_alert_when_the_operator_set_no_ceiling(self, db, repo, state):
+        """The other negative control, and the one every run before this item
+        exercises: both columns NULL means nothing to check, not zero."""
+        conn, path = db
+        _mk_item(conn, "i_aaaaaaaaaaaa", ordinal=0)
+        _spend(conn, 0, 4_000.0)
+
+        assert lifecycle.check_run_ceiling(conn, path, RUN_ID, now=NOW) is None
+        assert _events_of(path, "ceiling.alert") == []
+
+    def test_ceiling_alert_is_not_repeated_for_a_multiple_already_crossed(
+        self, db, repo, state
+    ):
+        """"At each multiple, not once" (SCHEMA.md §3) is not "at every check":
+        the second reading of the same multiple is silent, and the count is
+        read back off the stream so a resumed run inherits it."""
+        conn, path = db
+        _mk_item(conn, "i_aaaaaaaaaaaa", ordinal=0)
+        _set_ceiling(conn, "usd", 10.0)
+        _spend(conn, 0, 15.0)
+
+        assert lifecycle.check_run_ceiling(conn, path, RUN_ID, now=NOW)["multiple"] == 1
+        assert lifecycle.check_run_ceiling(conn, path, RUN_ID, now=NOW) is None
+        _spend(conn, 1, 1.0)  # still inside the first multiple
+        assert lifecycle.check_run_ceiling(conn, path, RUN_ID, now=NOW) is None
+        assert len(_events_of(path, "ceiling.alert")) == 1
+
+    def test_a_ceiling_alert_that_jumps_two_multiples_announces_the_highest(
+        self, db, repo, state
+    ):
+        conn, path = db
+        _mk_item(conn, "i_aaaaaaaaaaaa", ordinal=0)
+        _set_ceiling(conn, "usd", 10.0)
+        _spend(conn, 0, 31.0)
+
+        assert lifecycle.check_run_ceiling(conn, path, RUN_ID, now=NOW)["multiple"] == 3
+        # One alert naming the third multiple, not three alerts in a burst.
+        assert [e["data"]["multiple"] for e in _events_of(path, "ceiling.alert")] == [3]
+
+    def test_the_run_continues_after_a_ceiling_alert(self, db, repo, state):
+        """The whole point of the level, proved end to end: an hours ceiling on
+        a subscription run is two multiples past before the first item starts,
+        and the run still finishes both items and verifies its goal."""
+        conn, path = db
+        _two_item_run(conn)
+        _set_ceiling(conn, "hours", 1.0, backend="claude-cli")
+
+        status = lifecycle.run_loop(
+            conn,
+            path,
+            RUN_ID,
+            FauxBackend(script=_item_script(1) + _item_script(2) + _audit_ok()),
+            repo,
+            now=NOW,
+            control_root=state,
+            clock=lambda: NOW + 7200,  # two hours in: multiple 2
+        )
+
+        assert status == "goal_verified"
+        assert _run_row(conn)[1] == "goal_verified"
+        assert _commit_count(repo) == 3  # both items committed, none aborted
+        alerts = _events_of(path, "ceiling.alert")
+        assert [e["data"]["multiple"] for e in alerts] == [2]
+        assert alerts[0]["data"]["unit"] == "hours"
+        # And it alerted before the run ended, not as a parting note.
+        assert alerts[0]["seq"] < _events_of(path, "run.ended")[0]["seq"]

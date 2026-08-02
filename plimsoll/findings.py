@@ -235,13 +235,17 @@ def fence_for(value: str) -> str:
     return "`" * max(3, longest + 1)
 
 
-def _field(name: str, value: str) -> list[str]:
+def field_lines(name: str, value: str) -> list[str]:
     """``- name: value``, or an indented fenced block when value is multi-line.
 
     The indent keeps the block inside its list item; the fence keeps the
     content from being read as markdown at all. Both are needed: indentation
     alone still lets an ATX heading render as a heading, and a fence alone at
     column 0 would end the list item.
+
+    Public because ``assumptions.py`` renders the other §2 document from the
+    other table, out of the same free text, and a second private copy of this
+    is how one of the two renderers ends up without the containment.
     """
     if "\n" not in value:
         return [f"- {name}: {value}"]
@@ -278,10 +282,10 @@ def render_findings_body(conn: sqlite3.Connection, run_id: str) -> str:
     def block(row: sqlite3.Row, *, superseded_by: str | None) -> list[str]:
         _, status, claim, evidence, obtained_by, obstruction, supersedes = row
         lines = [f"### {claim}", ""]
-        lines += _field("evidence", evidence)
-        lines += _field("obtained_by", obtained_by)
+        lines += field_lines("evidence", evidence)
+        lines += field_lines("obtained_by", obtained_by)
         if status == "ruled_out":
-            lines += _field("obstruction", obstruction)
+            lines += field_lines("obstruction", obstruction)
         if supersedes is not None:
             lines.append(f"- supersedes: {supersedes}")
         if superseded_by is not None:

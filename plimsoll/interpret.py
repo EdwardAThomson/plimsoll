@@ -20,9 +20,11 @@ Decisions scoped to this item:
   ``## Acceptance`` (§2). Zero commanded criteria is a hard error: a spec
   whose acceptance cannot fail is not a spec.
 - ``Assumption`` mirrors the SCHEMA.md §1 ``assumption`` table columns
-  (ambiguity, choice, rejected, reversal_cost); ASSUMPTIONS.md is rendered
-  whole from those values. DB insertion is loop wiring (items 9+) — this
-  item's contract demands the files only.
+  (ambiguity, choice, rejected, reversal_cost). Each one is inserted here,
+  and ASSUMPTIONS.md is a rendering of the table (``plimsoll.assumptions``),
+  not of the tuple this step happens to be holding. That is §2's "the loop
+  inserts rows, the harness renders", which until D8 held for FINDINGS.md
+  alone.
 - The irreconcilable prompt-vs-document conflict stop (SPEC.md §1) is run
   control, owned by the loop; INTERPRET records reconcilable conflicts as
   assumptions.
@@ -32,10 +34,12 @@ Decisions scoped to this item:
 
 from __future__ import annotations
 
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 from typing import Any
 
+from plimsoll.events import events_path
 from plimsoll.presets import AutonomyRefused, Preset
 from plimsoll.survey import SurveyEntry, parse_stamp
 from plimsoll.turn import Backend, Turn, Usage
@@ -277,9 +281,20 @@ def _validate_args(args: dict[str, Any]) -> _SpecArgs:
             cost in REVERSAL_COSTS,
             f"reversal_cost must be one of {REVERSAL_COSTS}, got {cost!r}",
         )
+        ambiguity = _str_field(item, "ambiguity", "assumption")
+        # The ambiguity is the `###` heading of its rendered block, and a
+        # heading is one line. `assumptions.record_assumption` refuses a
+        # multi-line one too; catching it here keeps the refusal where every
+        # other malformed argument is caught, before SPEC.md is written, so a
+        # bad call cannot leave half the §2 output behind.
+        _require(
+            "\n" not in ambiguity,
+            "assumption ambiguity must be a single line (it is rendered as a"
+            " heading); put the detail in 'choice'",
+        )
         assumptions.append(
             Assumption(
-                ambiguity=_str_field(item, "ambiguity", "assumption"),
+                ambiguity=ambiguity,
                 choice=_str_field(item, "choice", "assumption"),
                 rejected=_str_field(item, "rejected", "assumption"),
                 reversal_cost=cost,
@@ -318,20 +333,6 @@ def _render_spec_body(spec: _SpecArgs) -> str:
         f"## Out of scope\n\n{_bullets(spec.out_of_scope)}\n\n"
         f"## Environment\n\n{environment}\n"
     )
-
-
-def _render_assumptions_body(assumptions: tuple[Assumption, ...]) -> str:
-    if not assumptions:
-        return "# Assumptions\n\nNo ambiguities required a decision.\n"
-    blocks = []
-    for a in assumptions:
-        blocks.append(
-            f"### {a.ambiguity}\n\n"
-            f"- choice: {a.choice}\n"
-            f"- rejected: {a.rejected}\n"
-            f"- reversal_cost: {a.reversal_cost}\n"
-        )
-    return "# Assumptions\n\n" + "\n".join(blocks)
 
 
 def _refuse_if_human(path: Path) -> None:
@@ -373,10 +374,12 @@ def interpret(
     prompt: str,
     inventory: list[SurveyEntry],
     backend: Backend,
+    conn: sqlite3.Connection,
     *,
     run_id: str,
     root: Path,
     generated_at: str,
+    recorded_at: int,
     model: str = "faux-1",
     preset: Preset | None = None,
     environment: str = "",
@@ -385,6 +388,12 @@ def interpret(
 
     On adopt, SPEC.md is the human's and is not written; ASSUMPTIONS.md is
     harness-owned output and is written (stamped) on every path.
+
+    Each decided ambiguity becomes an ``assumption`` row before the file is
+    written, and the file is then a rendering of the table (SCHEMA.md §2, D8).
+    That is why this takes ``conn``: the rows are the record and ASSUMPTIONS.md
+    is regenerable from them, so a resumed run re-renders from the database
+    rather than from a tuple it no longer holds.
 
     ``preset`` gates ``auto_decide`` (SPEC.md §1: "ambiguity halts instead of
     writing to ASSUMPTIONS.md"): when the active preset withholds it and the
@@ -435,7 +444,27 @@ def interpret(
             _refuse_if_human(target)
     if spec_path is not None:
         _write_stamped(spec_path, stamp, _render_spec_body(spec))
-    _write_stamped(assumptions_path, stamp, _render_assumptions_body(assumptions))
+    # Imported here, not at module scope: `assumptions` imports the stamp
+    # helpers from this module (as `findings` and `blocked` do), so a top-level
+    # import in this direction closes the cycle.
+    from plimsoll.assumptions import record_assumption, write_assumptions
+
+    for assumption in assumptions:
+        record_assumption(
+            conn,
+            events_path(root),
+            run_id,
+            ambiguity=assumption.ambiguity,
+            choice=assumption.choice,
+            rejected=assumption.rejected,
+            reversal_cost=assumption.reversal_cost,
+            root=root,
+            generated_at=generated_at,
+            recorded_at=recorded_at,
+        )
+    # Unconditional, and idempotent after the loop above: a run that decided
+    # nothing still owes the operator a stamped ASSUMPTIONS.md saying so.
+    write_assumptions(conn, run_id, root=root, generated_at=generated_at)
 
     return InterpretResult(
         mode=spec.mode,

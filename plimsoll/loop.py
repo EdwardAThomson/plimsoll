@@ -64,9 +64,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from plimsoll import audit, bounds, isolation, queue, receipts, safety, scope, toolchain
+from plimsoll import (
+    audit,
+    blocked,
+    bounds,
+    isolation,
+    queue,
+    receipts,
+    safety,
+    scope,
+    toolchain,
+)
 from plimsoll.db import LIVE_VERIFY_SQL
 from plimsoll.events import append_event
+from plimsoll.interpret import RefusingHumanOverwrite
 from plimsoll.turn import (
     AuthFailure,
     Backend,
@@ -341,8 +352,25 @@ def _dispatch_tool(root: Path, allowed: frozenset[str], call: ToolCall) -> str:
     """Execute one tool call; the result string goes back into the session."""
     if call.name not in allowed:
         raise UnknownTool(f"tool {call.name!r} is not available to this step")
-    path = _resolve(root, str(call.arguments["path"]))
+    rel = str(call.arguments["path"])
+    path = _resolve(root, rel)
     if call.name == "read_file":
+        # SPEC.md §8: the secret must be unreachable, not merely unread. The
+        # shell door is masked by a bind mount (safety.sandboxed_argv); this
+        # door reads in the harness process, where no mount reaches, so it
+        # refuses instead. Both doors read safety.MASKED_FILENAMES, and the
+        # refusal is never gated on sandbox_available() — the shell path
+        # degrades to an unsandboxed shell on a kernel without user
+        # namespaces, and inheriting that degradation would reopen the hole.
+        # The refusal is returned, not raised: the step should see why it was
+        # turned away and carry on, where an empty read would be
+        # indistinguishable from an empty file (DIVERGENCES.md D11).
+        if safety.is_masked_path(root, rel):
+            return (
+                f"refused: {rel!r} is a masked secret (SPEC.md §8) — the harness"
+                " makes it unreadable to shell commands and this tool will not"
+                " read it either. Continue without its contents."
+            )
         try:
             return path.read_text(encoding="utf-8")
         except OSError as exc:
@@ -1070,6 +1098,11 @@ def run_item(
     ``record_precondition_unmet``; gate anomaly → ``record_halt``; anything
     else non-zero (or a stale receipt) → ``record_failure``.
 
+    The two of those that SPEC.md §7 names — exit 2, and ``record_failure``
+    reaching the §3 ladder's limit — re-render BLOCKED.md through
+    ``park_recorded`` before returning, so what an item is owed is legible
+    while the run carries on rather than only when the queue runs dry.
+
     Two run-level bounds (#14): the iteration budget is checked before the
     claim — an exhausted run raises ``bounds.IterationBudgetExhausted`` and
     nothing is claimed or attempted — and the item ceiling is checked after
@@ -1164,6 +1197,42 @@ def run_item(
             else:
                 isolation.reset_part(root, item_id)
 
+    def park_recorded(state: str, *, at: float) -> str:
+        """Re-render BLOCKED.md whenever a recorder parked this item (D6).
+
+        SPEC.md §7's artifact table makes the harness write BLOCKED.md "on
+        exit 2 or attempt exhaustion", and the §3 bounds table ends every
+        retry ladder with "2 attempts, then BLOCKED.md". Only the queue's own
+        exhaustion ever wrote it, so an item could park on either of the two
+        named paths and the file would say nothing until the run ended —
+        which on an open run is never. The recorders are the only things that
+        know a park happened (``record_failure`` returns ``'blocked'`` only at
+        the limit, ``'ready'`` on the way there), so the write hangs off their
+        return value rather than off a second reading of the item row.
+
+        Whole-file from the item table, through the one writer the
+        queue-exhaustion path already uses: the document is a rendering of
+        current state and never an accreted history, so two parks in one run
+        leave one file rather than two halves that disagree.
+
+        ``RefusingHumanOverwrite`` is swallowed for the reason
+        ``lifecycle._record_exhausted`` swallows it: the park is already
+        durable in the item row and the ``blocked.raised`` event, and writing
+        a file must never be what stops an item being parked. It is a live
+        path, not a defensive one — ``audit._append_blocked`` appends doc-audit
+        findings to this same file unstamped, so any audited run reaches here
+        with a file this writer is obliged to refuse.
+        """
+        if state != "blocked":
+            return state
+        try:
+            blocked.write_blocked(
+                conn, run_id, root=root, generated_at=blocked.stamp_time(at)
+            )
+        except RefusingHumanOverwrite:
+            pass
+        return state
+
     # Toolchain preflight (SPEC.md §8, 1b-6): a verify naming an absent binary
     # can never pass, so park it exit-2-style now and spend zero executor
     # steps. After the claim because park mechanics need an open attempt;
@@ -1184,13 +1253,16 @@ def run_item(
             item_id,
             reason=f"toolchain preflight: missing {', '.join(absent)}",
         )
-        return queue.record_precondition_unmet(
-            conn,
-            path,
-            item_id,
-            attempt,
-            now=now,
-            command=toolchain.discharge_command(absent),
+        return park_recorded(
+            queue.record_precondition_unmet(
+                conn,
+                path,
+                item_id,
+                attempt,
+                now=now,
+                command=toolchain.discharge_command(absent),
+            ),
+            at=now,
         )
 
     spent = 0.0
@@ -1363,14 +1435,18 @@ def run_item(
         response logged in the attempt's error field."""
         if from_running:
             queue.start_verifying(conn, path, item_id, reason="empty extraction")
-        return queue.record_failure(
-            conn,
-            path,
-            item_id,
-            attempt,
-            now=beat_now(),
-            error=f"empty extraction: {exc.raw}",
-            transport_retries=transport,
+        at = beat_now()
+        return park_recorded(
+            queue.record_failure(
+                conn,
+                path,
+                item_id,
+                attempt,
+                now=at,
+                error=f"empty extraction: {exc.raw}",
+                transport_retries=transport,
+            ),
+            at=at,
         )
 
     def park_auth(exc: AuthFailure, *, from_running: bool) -> str:
@@ -1434,24 +1510,31 @@ def run_item(
     if exit_code == 2:
         # SPEC.md §3 on-verify rule 1: preconditions unmet, nothing asserted —
         # neither pass nor fail. Parks sticky with the command as what is owed.
-        return queue.record_precondition_unmet(
-            conn,
-            path,
-            item_id,
-            attempt,
-            now=now,
-            command=command,
-            transport_retries=transport,
+        return park_recorded(
+            queue.record_precondition_unmet(
+                conn,
+                path,
+                item_id,
+                attempt,
+                now=now,
+                command=command,
+                transport_retries=transport,
+            ),
+            at=now,
         )
     if exit_code != 0:
-        return queue.record_failure(
-            conn,
-            path,
-            item_id,
-            attempt,
-            now=beat_now(),
-            error=f"verify failed ({exit_code}): {command}",
-            transport_retries=transport,
+        at = beat_now()
+        return park_recorded(
+            queue.record_failure(
+                conn,
+                path,
+                item_id,
+                attempt,
+                now=at,
+                error=f"verify failed ({exit_code}): {command}",
+                transport_retries=transport,
+            ),
+            at=at,
         )
 
     verdict = receipts.check_gate(
@@ -1472,14 +1555,18 @@ def run_item(
         # 'stale' (tree changed under a passing verify) or a missing/failed
         # receipt: suspicious on an unattended run, but a retry from the last
         # commit can legitimately re-earn the tick — a failure, not a halt.
-        return queue.record_failure(
-            conn,
-            path,
-            item_id,
-            attempt,
-            now=beat_now(),
-            error=f"tick refused ({verdict.status}): {verdict.detail}",
-            transport_retries=transport,
+        at = beat_now()
+        return park_recorded(
+            queue.record_failure(
+                conn,
+                path,
+                item_id,
+                attempt,
+                now=at,
+                error=f"tick refused ({verdict.status}): {verdict.detail}",
+                transport_retries=transport,
+            ),
+            at=at,
         )
 
     files, insertions, deletions, staged_paths = stage_all(
@@ -1529,16 +1616,42 @@ def run_item(
     # item id appears in it. The grep is a structural obligation; a miss is
     # an ordinary recorded failure riding the §3 breaker, still in
     # 'verifying' with the tick never granted.
-    audit.append_devlog(root, item_id, statement, commit_step.text, now=now)
+    # A DEVLOG.md the §2 parser does not accept is human-authored and
+    # read-only (D7), which is a fact about the project, not a crash: the
+    # refusal joins the same recorded-failure ladder as a missing entry,
+    # naming the refusal so the operator is not sent looking for an id that
+    # was never allowed to be written.
+    try:
+        audit.append_devlog(
+            root, item_id, statement, commit_step.text, run_id=run_id, now=now
+        )
+    except RefusingHumanOverwrite as exc:
+        at = beat_now()
+        return park_recorded(
+            queue.record_failure(
+                conn,
+                path,
+                item_id,
+                attempt,
+                now=at,
+                error=f"doc audit: {exc}",
+                transport_retries=transport,
+            ),
+            at=at,
+        )
     if not audit.devlog_mentions(root, item_id):
-        return queue.record_failure(
-            conn,
-            path,
-            item_id,
-            attempt,
-            now=beat_now(),
-            error=f"doc audit: item id missing from {audit.DEVLOG}",
-            transport_retries=transport,
+        at = beat_now()
+        return park_recorded(
+            queue.record_failure(
+                conn,
+                path,
+                item_id,
+                attempt,
+                now=at,
+                error=f"doc audit: item id missing from {audit.DEVLOG}",
+                transport_retries=transport,
+            ),
+            at=at,
         )
 
     usages = [u for r in results for u in r.usages]

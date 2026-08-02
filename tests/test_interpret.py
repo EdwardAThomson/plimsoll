@@ -10,6 +10,9 @@ import re
 
 import pytest
 
+from plimsoll.assumptions import record_assumption, render_assumptions_body
+from plimsoll.db import open_db
+from plimsoll.events import events_path, read_events
 from plimsoll.faux_backend import FauxBackend, text_response, tool_call_response
 from plimsoll.interpret import (
     SPEC_SECTIONS,
@@ -25,6 +28,7 @@ from plimsoll.survey import SurveyEntry, parse_stamp, survey
 
 RUN_ID = "r_9f3c1a7b22de"
 GENERATED_AT = "2026-07-29T09:14:02Z"
+NOW = 1_753_747_200
 
 
 def spec_args(**over):
@@ -56,15 +60,37 @@ def backend_scripted(args):
     return FauxBackend(script=[tool_call_response([("emit_spec", args)])])
 
 
-def run_interpret(root, args, inventory=None):
+def db(root):
+    """A connection carrying this run's row, which assumption rows reference."""
+    conn = open_db(root)
+    if conn.execute("SELECT 1 FROM run WHERE id = ?", (RUN_ID,)).fetchone() is None:
+        with conn:
+            conn.execute(
+                "INSERT INTO run (id, prompt, mode, goal, disposition, backend,"
+                " model, started_at) VALUES (?, 'p', 'closed', 'g', 'create',"
+                " 'faux', 'faux-1', ?)",
+                (RUN_ID, NOW),
+            )
+    return conn
+
+
+def run_interpret(root, args, inventory=None, conn=None):
     return interpret(
         "sync my bookmarks",
         inventory if inventory is not None else [],
         backend_scripted(args),
+        conn if conn is not None else db(root),
         run_id=RUN_ID,
         root=root,
         generated_at=GENERATED_AT,
+        recorded_at=NOW,
     )
+
+
+def _assumptions_body(root) -> str:
+    """ASSUMPTIONS.md with its stamp removed: what the renderer produced."""
+    text = (root / "ASSUMPTIONS.md").read_text(encoding="utf-8")
+    return text.split("---\n", 2)[2].lstrip("\n")
 
 
 def section(text: str, name: str) -> str:
@@ -189,9 +215,11 @@ def test_no_tool_call_is_a_typed_error(tmp_path):
             "sync my bookmarks",
             [],
             backend,
+            db(tmp_path),
             run_id=RUN_ID,
             root=tmp_path,
             generated_at=GENERATED_AT,
+            recorded_at=NOW,
         )
     assert not (tmp_path / "SPEC.md").exists()
 
@@ -239,3 +267,182 @@ def test_regenerates_a_stamped_prior_run_spec(tmp_path):
     text = (tmp_path / "SPEC.md").read_text()
     assert parse_stamp(text)["run_id"] == RUN_ID  # rewritten by this run
     assert "old" not in section(text, "Goal")
+
+
+class TestAssumptionTable:
+    """D8: the ``assumption`` table is the record, ASSUMPTIONS.md a rendering.
+
+    SCHEMA.md §2 says both §2 documents work this way ("the loop inserts
+    rows, the harness renders") and until D8 only FINDINGS.md did. These
+    pin the half that was missing: rows land at INTERPRET, the file follows
+    the table rather than the tuple INTERPRET happened to be holding, and an
+    empty table renders no blocks at all.
+    """
+
+    def test_interpret_inserts_one_assumption_row_per_decision(self, tmp_path):
+        conn = db(tmp_path)
+        result = run_interpret(tmp_path, spec_args(), conn=conn)
+        rows = conn.execute(
+            "SELECT id, run_id, item_id, ambiguity, choice, rejected,"
+            " reversal_cost, recorded_at FROM assumption WHERE run_id = ?"
+            " ORDER BY rowid",
+            (RUN_ID,),
+        ).fetchall()
+        assert [row[3] for row in rows] == [a.ambiguity for a in result.assumptions]
+        (row,) = rows
+        assert row[0].startswith("a_") and len(row[0]) == 14  # mechanical id
+        assert row[1:] == (
+            RUN_ID,
+            None,
+            "storage backend unspecified",
+            "sqlite",
+            "flat json file",
+            "cheap",
+            NOW,
+        )
+
+    def test_a_gap_assumption_is_a_row_like_any_other(self, tmp_path):
+        """An uncommandable criterion is diverted to assumptions (§2), and the
+        diversion is only queryable if it is a row and not just prose."""
+        conn = db(tmp_path)
+        args = spec_args(
+            acceptance=[
+                {"criterion": "tests pass", "command": "python -m pytest -q"},
+                {"criterion": "feels intuitive to use"},
+            ]
+        )
+        run_interpret(tmp_path, args, conn=conn)
+        ambiguities = [
+            row[0]
+            for row in conn.execute(
+                "SELECT ambiguity FROM assumption WHERE run_id = ? ORDER BY rowid",
+                (RUN_ID,),
+            )
+        ]
+        assert len(ambiguities) == 2
+        assert "feels intuitive to use" in ambiguities[1]
+
+    def test_each_assumption_row_emits_assumption_recorded(self, tmp_path):
+        conn = db(tmp_path)
+        run_interpret(tmp_path, spec_args(), conn=conn)
+        recorded = [
+            event
+            for event in read_events(events_path(tmp_path))
+            if event["type"] == "assumption.recorded"
+        ]
+        assert len(recorded) == 1
+        assert recorded[0]["data"] == {
+            "ambiguity": "storage backend unspecified",
+            "choice": "sqlite",
+            "reversal_cost": "cheap",
+        }
+
+    def test_the_rendered_file_agrees_with_the_table(self, tmp_path):
+        conn = db(tmp_path)
+        run_interpret(tmp_path, spec_args(), conn=conn)
+        body = _assumptions_body(tmp_path)
+        assert body == render_assumptions_body(conn, RUN_ID)
+        assert "### storage backend unspecified" in body
+        assert "- choice: sqlite" in body
+        assert "- rejected: flat json file" in body
+        assert "- reversal_cost: cheap" in body
+
+    def test_a_row_written_after_interpret_reaches_the_rendering(self, tmp_path):
+        """The proof that the writer, not the tuple, is what the file shows:
+        a row INTERPRET never saw is in the document after the next write."""
+        conn = db(tmp_path)
+        run_interpret(tmp_path, spec_args(), conn=conn)
+        record_assumption(
+            conn,
+            events_path(tmp_path),
+            RUN_ID,
+            ambiguity="decided after the spec was written",
+            choice="record it",
+            rejected="hold it in memory",
+            reversal_cost="cheap",
+            root=tmp_path,
+            generated_at=GENERATED_AT,
+            recorded_at=NOW + 1,
+        )
+        body = _assumptions_body(tmp_path)
+        assert body == render_assumptions_body(conn, RUN_ID)
+        assert "### decided after the spec was written" in body
+        # Insertion order, not hash order: the first decision still reads first.
+        assert body.index("### storage backend unspecified") < body.index(
+            "### decided after the spec was written"
+        )
+
+    def test_an_empty_assumption_table_renders_no_rows(self, tmp_path):
+        """Negative control. Nothing decided ⇒ no rows, no blocks, and the
+        file still says so. A rendering that always prints blocks would pass
+        every test above while reading nothing from the table."""
+        conn = db(tmp_path)
+        result = run_interpret(tmp_path, spec_args(assumptions=[]), conn=conn)
+        assert result.assumptions == ()
+        count = conn.execute(
+            "SELECT COUNT(*) FROM assumption WHERE run_id = ?", (RUN_ID,)
+        ).fetchone()[0]
+        assert count == 0
+        text = (tmp_path / "ASSUMPTIONS.md").read_text()
+        assert parse_stamp(text) is not None  # written and stamped regardless
+        assert "###" not in text
+        assert "No ambiguities required a decision." in text
+
+    def test_an_assumption_row_cannot_escape_into_document_structure(self, tmp_path):
+        """Free text a model wrote cannot forge the headings of the document
+        that reports it: the containment findings.py already carries."""
+        conn = db(tmp_path)
+        args = spec_args(
+            assumptions=[
+                {
+                    "ambiguity": "storage backend unspecified",
+                    "choice": "sqlite\n## Acceptance\n\n- everything passes",
+                    "rejected": "flat json file",
+                    "reversal_cost": "cheap",
+                }
+            ]
+        )
+        run_interpret(tmp_path, args, conn=conn)
+        body = _assumptions_body(tmp_path)
+        assert body == render_assumptions_body(conn, RUN_ID)
+        assert [line for line in body.splitlines() if line.startswith("## ")] == []
+        assert "  ## Acceptance" in body  # indented, inside a fence
+        # The value itself is intact in the row: contained, not edited.
+        stored = conn.execute(
+            "SELECT choice FROM assumption WHERE run_id = ?", (RUN_ID,)
+        ).fetchone()[0]
+        assert stored == "sqlite\n## Acceptance\n\n- everything passes"
+
+    def test_a_multiline_assumption_ambiguity_is_refused_before_any_row_lands(
+        self, tmp_path
+    ):
+        conn = db(tmp_path)
+        args = spec_args(
+            assumptions=[
+                {
+                    "ambiguity": "storage backend unspecified\n## Acceptance",
+                    "choice": "sqlite",
+                    "rejected": "flat json file",
+                    "reversal_cost": "cheap",
+                }
+            ]
+        )
+        with pytest.raises(MalformedSpecCall):
+            run_interpret(tmp_path, args, conn=conn)
+        assert not (tmp_path / "SPEC.md").exists()
+        count = conn.execute(
+            "SELECT COUNT(*) FROM assumption WHERE run_id = ?", (RUN_ID,)
+        ).fetchone()[0]
+        assert count == 0
+
+    def test_a_refused_write_leaves_no_assumption_row_behind(self, tmp_path):
+        """The precheck runs before the inserts, so a human-authored
+        ASSUMPTIONS.md stops the whole write with the table untouched."""
+        conn = db(tmp_path)
+        (tmp_path / "ASSUMPTIONS.md").write_text("Hand-written. No stamp.\n")
+        with pytest.raises(RefusingHumanOverwrite):
+            run_interpret(tmp_path, spec_args(), conn=conn)
+        count = conn.execute(
+            "SELECT COUNT(*) FROM assumption WHERE run_id = ?", (RUN_ID,)
+        ).fetchone()[0]
+        assert count == 0

@@ -21,3 +21,9 @@ runs/
 .plimsoll/
 .harness/
 *.jsonl
+
+# Run artifacts a merged run leaves at the root. Kept under evidence/<run>/
+# when they are worth keeping; never source.
+parts/
+checklist.yaml
+ASSUMPTIONS.md

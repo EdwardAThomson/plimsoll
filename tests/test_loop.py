@@ -379,11 +379,14 @@ def test_events_emitted_for_verify_and_commit(repo, db):
     sha = _git(repo, "rev-parse", "HEAD").strip()
     # Two files: the item's own write plus the DEVLOG entry (1b-13) — the
     # dated header, a blank line, the COMMIT summary, and a trailing blank.
+    # DEVLOG.md is created here, so its eight-line §2 provenance stamp (D7:
+    # seven frontmatter lines and the blank after them) is in the diff too;
+    # later items append under the stamp and add four lines each.
     assert commit["data"] == {
         "sha": sha,
         "item_id": ITEM,
         "files": 2,
-        "insertions": 5,
+        "insertions": 13,
         "deletions": 0,
     }
 

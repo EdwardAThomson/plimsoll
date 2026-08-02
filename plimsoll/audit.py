@@ -9,7 +9,10 @@ iteration" — the same idiom as ASSUMPTIONS.md at INTERPRET), and COMMIT will
 not complete unless the item id appears there. ``devlog_mentions`` is a
 ``grep``, not a model call: the log is a structural obligation, not a good
 intention. The append happens *after* the item's staged footprint is captured
-(1b-4), so the log never shows up in a scope diff.
+(1b-4), so the log never shows up in a scope diff. The file is written under
+the SCHEMA.md §2 stamp discipline like every other document the harness
+produces, so its own SURVEY reads it back as harness-authored rather than as
+somebody's hand-written log (DIVERGENCES.md D7).
 
 **Every N items (default 5) and at run end, one cheap call.** ``run_audit``
 reads the operator files against the commits since the last audit — bounded
@@ -37,6 +40,8 @@ from pathlib import Path
 from typing import Any
 
 from plimsoll.events import append_event
+from plimsoll.interpret import RefusingHumanOverwrite, render_stamp
+from plimsoll.survey import parse_stamp
 from plimsoll.turn import Backend, Turn
 
 DEVLOG = "DEVLOG.md"
@@ -100,23 +105,63 @@ def _date(now: int) -> str:
     return datetime.fromtimestamp(now, UTC).date().isoformat()
 
 
+def _stamp_time(now: int) -> str:
+    """The §2 stamp's ``generated_at`` — from the run's ``now``, never clocked."""
+    return datetime.fromtimestamp(now, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 # --- the per-item half: DEVLOG append + grep ---------------------------------
 
 
 def append_devlog(
-    root: str | Path, item_id: str, statement: str, summary: str, *, now: int
+    root: str | Path,
+    item_id: str,
+    statement: str,
+    summary: str,
+    *,
+    run_id: str,
+    now: int,
 ) -> None:
     """Append the item's dated entry — the loop writes the log, per iteration.
 
     The body is the COMMIT step's summary: what the model says happened, dated
     and attributed by the harness. The date comes from the run's frozen ``now``
     so closed replays stay byte-identical.
+
+    The file carries the SCHEMA.md §2 provenance stamp, like every other
+    document the harness writes (DIVERGENCES.md D7). Without it the harness
+    produced a file its own reader classified as human-authored and would
+    therefore refuse to touch: ``survey.parse_stamp`` is the whole mechanism,
+    and no stamp means human means read-only. The two halves of the discipline
+    both apply here — the stamp goes on, and an existing file the parser does
+    not accept is somebody's hand-written log and is not ours to append to.
+
+    The one departure from ``findings.write_findings`` and
+    ``blocked.write_blocked`` is that DEVLOG.md accumulates rather than
+    regenerates: the stamp is written once, when the file is created, and
+    later entries append beneath it. So ``regenerable: false`` — the log is
+    model prose about work already committed, and no table can rebuild it —
+    and the ``run_id`` recorded is the run that started the log, not
+    necessarily the run appending today.
     """
     body = summary.strip() or "(no summary)"
     entry = f"## {_date(now)} — {item_id} — {statement}\n\n{body}\n\n"
     path = Path(root) / DEVLOG
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(entry)
+    existing = path.read_text(encoding="utf-8") if path.exists() else ""
+    if existing.strip():
+        if parse_stamp(existing) is None:
+            raise RefusingHumanOverwrite(
+                f"{path} exists without a valid provenance stamp — human-authored,"
+                " read-only"
+            )
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(entry)
+        return
+    # Absent or empty: create it stamped. Written whole rather than appended
+    # so a file of stray whitespace cannot displace the stamp from line 1,
+    # where the parser requires it.
+    stamp = render_stamp(run_id, _stamp_time(now), regenerable=False)
+    path.write_text(stamp + "\n" + entry, encoding="utf-8")
 
 
 def devlog_mentions(root: str | Path, item_id: str) -> bool:

@@ -36,7 +36,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from plimsoll import amend, detached, lifecycle, loop, queue, safety
+from plimsoll import amend, bounds, detached, lifecycle, loop, queue, safety
 from plimsoll import environment as env_probe
 from plimsoll.db import open_db
 from plimsoll.events import events_path
@@ -125,6 +125,47 @@ def _commit_preamble(root: Path, run_id: str) -> None:
 _BACKEND_ID = {"loop": "api", "delegate": "claude-cli"}
 
 
+def _ceiling_from_args(
+    unit: str | None, value: float | None, backend: str
+) -> tuple[str | None, float | None]:
+    """The run ceiling (SPEC.md §5), supplied whole by the operator or not at all.
+
+    Three refusals, all before any state is written, and none of them a
+    default. Half a ceiling is not a ceiling, so a unit without a value (or the
+    reverse) is refused rather than completed with a guess — this run's
+    recorded assumption is that the operator supplies both explicitly, because
+    anything the harness picks is a ceiling nobody chose. A non-positive value
+    is refused because every value divides into every observation. And the unit
+    must be what this backend charges in: ``bounds.check_ceiling_unit`` is the
+    authority and its message names both units, so the operator sees what they
+    asked for and what the run would actually have measured.
+    """
+    if unit is None and value is None:
+        # No ceiling. Not a ceiling of infinity, and not $50 either: §5's
+        # defaults are what D2/D3 record as the wrong unit on this project's
+        # backends, and inventing one here is the "control that silently does
+        # not exist" §5 warns about, wearing the other face.
+        return None, None
+    if unit is None or value is None:
+        raise CliError(
+            "--ceiling-unit and --ceiling-value are supplied together or not at"
+            f" all (got unit={unit!r}, value={value!r}): SPEC.md §5's ceiling"
+            " has no default, so there is nothing to complete the other half"
+            " with"
+        )
+    if value <= 0:
+        raise CliError(
+            f"--ceiling-value must be positive; got {value!r}. Every run is"
+            " already past a ceiling of zero, and an alert at every multiple of"
+            " it is not a signal"
+        )
+    try:
+        bounds.check_ceiling_unit(unit, backend)
+    except bounds.CeilingUnitMismatch as exc:
+        raise CliError(str(exc)) from exc
+    return unit, value
+
+
 def _insert_run_row(
     conn: sqlite3.Connection,
     *,
@@ -134,6 +175,8 @@ def _insert_run_row(
     model: str,
     preset: str,
     now: int,
+    ceiling_unit: str | None = None,
+    ceiling_value: float | None = None,
 ) -> None:
     """The run row at run start, `backend` and `executor` kept distinct.
 
@@ -143,12 +186,16 @@ def _insert_run_row(
     transport and claimed the harness had owned the loop — and because
     `lifecycle._emit_run_started_once` reads the executor off this row, the
     `run.started` event said so too.
+
+    The two ceiling columns default to NULL here rather than to §5's figures,
+    which is the whole of "no default": a run whose operator named neither flag
+    has no ceiling, and `lifecycle.check_run_ceiling` has nothing to check.
     """
     with conn:
         conn.execute(
             "INSERT INTO run (id, prompt, mode, goal, disposition, backend,"
-            " model, preset, executor, started_at) VALUES (?, ?, 'closed', '',"
-            " 'create', ?, ?, ?, ?, ?)",
+            " model, preset, executor, started_at, ceiling_unit, ceiling_value)"
+            " VALUES (?, ?, 'closed', '', 'create', ?, ?, ?, ?, ?, ?, ?)",
             (
                 run_id,
                 prompt,
@@ -157,18 +204,29 @@ def _insert_run_row(
                 preset,
                 executor_kind,
                 now,
+                ceiling_unit,
+                ceiling_value,
             ),
         )
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    root = Path(args.directory).expanduser().resolve()
-    root.mkdir(parents=True, exist_ok=True)
-
     executor_kind = args.executor or detached.select_executor(os.environ)
     model = args.model or (
         DEFAULT_DELEGATE_MODEL if executor_kind == "delegate" else DEFAULT_LOOP_MODEL
     )
+    # Ahead of the directory, the repo and the database: a ceiling this backend
+    # cannot measure is refused with nothing created, so the operator retypes
+    # one flag instead of cleaning up after a run that should never have
+    # started. The backend id follows from the executor kind alone, so the
+    # check needs no database read.
+    ceiling_unit, ceiling_value = _ceiling_from_args(
+        args.ceiling_unit, args.ceiling_value, _BACKEND_ID[executor_kind]
+    )
+
+    root = Path(args.directory).expanduser().resolve()
+    root.mkdir(parents=True, exist_ok=True)
+
     run_id = args.run_id or f"r_{secrets.token_hex(6)}"
     now = int(time.time())
     generated_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -211,15 +269,19 @@ def cmd_run(args: argparse.Namespace) -> int:
             model=model,
             preset=args.preset,
             now=now,
+            ceiling_unit=ceiling_unit,
+            ceiling_value=ceiling_value,
         )
 
         interp = interpret(
             args.prompt,
             inventory,
             backend,
+            conn,
             run_id=run_id,
             root=root,
             generated_at=generated_at,
+            recorded_at=now,
             model=model,
             preset=Preset.from_name(args.preset) if hasattr(Preset, "from_name") else None,
             environment=env_block,
@@ -667,6 +729,22 @@ def build_parser() -> argparse.ArgumentParser:
         " PLAN marks items parallel; this is the operator's ceiling on how many"
         " of them are actually in flight, because each one is a whole session"
         " being billed at the same time.",
+    )
+    run.add_argument(
+        "--ceiling-unit",
+        choices=bounds.CEILING_UNITS,
+        default=None,
+        help="the run ceiling's unit (SPEC.md §5). No default, and it must be"
+        " what the backend actually charges in: 'usd' on the metered API,"
+        " 'hours' or 'iterations' on a CLI subscription. Requires"
+        " --ceiling-value; naming neither leaves the run with no ceiling.",
+    )
+    run.add_argument(
+        "--ceiling-value",
+        type=float,
+        default=None,
+        help="how much of --ceiling-unit makes one multiple. The run alerts at"
+        " each multiple and is never stopped by it (SPEC.md §5).",
     )
     run.add_argument("--preset", default="full", help="autonomy preset (SPEC.md §1)")
     run.add_argument("--run-id", default=None)

@@ -159,8 +159,8 @@ def _run(project: Path, make_executor: Callable[[FauxBackend], Any] | None = Non
         _check(inventory == [], "directory was not empty at survey time")
 
         interp = interpret(
-            PROMPT, inventory, backend,
-            run_id=RUN_ID, root=project, generated_at=GENERATED_AT,
+            PROMPT, inventory, backend, conn,
+            run_id=RUN_ID, root=project, generated_at=GENERATED_AT, recorded_at=NOW,
         )
         _check(interp.decision == "create", "empty directory must decide 'create'")
         _check(interp.mode == "closed", "spec must classify the run closed")
@@ -192,6 +192,9 @@ def _run(project: Path, make_executor: Callable[[FauxBackend], Any] | None = Non
             )
         ]
         _check(states == ["done", "done"], f"item states {states}, not both done")
+        # The log the loop wrote for itself is a harness document like any
+        # other (D7): stamped, and stamped by this run.
+        _assert_stamped(project, "DEVLOG.md")
         for n in (1, 2):
             artifact = project / f"out{n}.txt"
             _check(artifact.exists(), f"out{n}.txt was not built")

@@ -1,0 +1,285 @@
+---
+harness:
+  generated_by: plimsoll/0.1
+  run_id: r_b2c588921361
+  generated_at: 2026-08-01T16:52:58Z
+  regenerable: false
+---
+
+mode: closed
+items:
+  - id: i_471ea6abee34
+    statement: "Record the run baseline: build-harness tracked-file status plus HEAD into parts/baseline/build-harness.state, and the clone's collected test count into parts/baseline/tests-collected.txt."
+    kind: inquiry
+    owner: agent
+    bears_on: "Two acceptance checks are relational (no test deleted; nothing written outside the working directory). Both need a recorded starting state rather than a number guessed now, so the final item can diff against fact instead of an assumption."
+    deps: []
+    parallel: true
+    scope: ["parts/baseline/"]
+    verify:
+      - command: "cd /home/edward/Projects/scratch/fixrun && test -s parts/baseline/build-harness.state && test $(cat parts/baseline/tests-collected.txt) -ge 684"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test -s parts/baseline/build-harness.state && test $(cat parts/baseline/tests-collected.txt) -lt 684"
+      - command: "cd /home/edward/Projects/scratch/fixrun && test $(/home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest --collect-only -q 2>/dev/null | grep -c '::') -ge $(cat parts/baseline/tests-collected.txt)"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(/home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest --collect-only -q 2>/dev/null | grep -c '::') -lt $(cat parts/baseline/tests-collected.txt)"
+      - command: "cd /home/edward/Projects/scratch/fixrun && grep -q . parts/baseline/build-harness.state"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && ! grep -q . parts/baseline/build-harness.state"
+  - id: i_45690c437524
+    statement: "Locate the code seams for D10 (progress rendering of attempt.transport_retries), D7 (DEVLOG.md writer and the stamped-write discipline) and D11 (the read_file tool and safety.sandboxed_argv masking), naming files, functions and the existing tests that touch them, into parts/seams-a/notes.md."
+    kind: inquiry
+    owner: agent
+    bears_on: "D10, D7 and D11 each restore a clause the spec already states; the only unknown is where the seam is in this tree. Getting the file and function named before editing keeps the fix a fix rather than a new subsystem."
+    deps: []
+    parallel: true
+    scope: ["parts/seams-a/"]
+    verify:
+      - command: "cd /home/edward/Projects/scratch/fixrun && for d in D10 D7 D11; do grep -q \"$d\" parts/seams-a/notes.md || exit 1; done && test $(grep -c 'plimsoll/' parts/seams-a/notes.md) -ge 3"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(grep -c 'plimsoll/' parts/seams-a/notes.md) -lt 3"
+      - command: "cd /home/edward/Projects/scratch/fixrun && grep -q 'transport_retries' parts/seams-a/notes.md && grep -q 'sandboxed_argv' parts/seams-a/notes.md"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && ! grep -q 'transport_retries' parts/seams-a/notes.md"
+  - id: i_7a02e02bb5a7
+    statement: "Locate the code seams for D6 (blocked.write_blocked, the exit-2 path and per-item attempt exhaustion), D8 (the assumption table, the ASSUMPTIONS.md renderer, and how findings.py writes and renders FINDINGS.md) and D1 (run row, bounds.is_metered, event emission), naming files, functions and the existing tests, into parts/seams-b/notes.md."
+    kind: inquiry
+    owner: agent
+    bears_on: "D8 must mirror findings.py exactly and D1 must reuse bounds.is_metered rather than reimplement the metered/subscription question; both need the existing pattern read before it can be copied."
+    deps: []
+    parallel: true
+    scope: ["parts/seams-b/"]
+    verify:
+      - command: "cd /home/edward/Projects/scratch/fixrun && for d in D6 D8 D1; do grep -q \"$d\" parts/seams-b/notes.md || exit 1; done && test $(grep -c 'plimsoll/' parts/seams-b/notes.md) -ge 3"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(grep -c 'plimsoll/' parts/seams-b/notes.md) -lt 3"
+      - command: "cd /home/edward/Projects/scratch/fixrun && grep -q 'write_blocked' parts/seams-b/notes.md && grep -q 'findings' parts/seams-b/notes.md && grep -q 'is_metered' parts/seams-b/notes.md"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && ! grep -q 'is_metered' parts/seams-b/notes.md"
+  - id: i_e939cbb24556
+    statement: "Transcribe from DIVERGENCES.md the recorded reasoning for D2, D3, D5 and D9, and record the SPEC.md line numbers of the four superseded clauses (\u00a75 max_step_cost / 4x running median, \u00a75 startup cap-versus-median check, \u00a77 harness-written LATER.md, \u00a712 llm-backends transport seam), into parts/clauses/notes.md."
+    kind: inquiry
+    owner: agent
+    bears_on: "The four amendments must transcribe and cite reasoning already recorded rather than invent one, and each note must sit beside its own clause. Both need the clause located and the ledger's prose in hand first."
+    deps: []
+    parallel: true
+    scope: ["parts/clauses/"]
+    verify:
+      - command: "cd /home/edward/Projects/scratch/fixrun && for d in D2 D3 D5 D9; do grep -q \"$d\" parts/clauses/notes.md || exit 1; done"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && for d in D2 D3 D5 D9; do grep -q \"$d\" parts/clauses/notes.md && exit 1; done"
+      - command: "cd /home/edward/Projects/scratch/fixrun && grep -q 'max_step_cost' parts/clauses/notes.md && grep -q 'LATER.md' parts/clauses/notes.md && grep -q 'llm-backends' parts/clauses/notes.md && grep -qi 'median' parts/clauses/notes.md"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && ! grep -q 'llm-backends' parts/clauses/notes.md"
+      - command: "cd /home/edward/Projects/scratch/fixrun && test $(grep -cE 'SPEC.md:[0-9]+' parts/clauses/notes.md) -ge 4"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(grep -cE 'SPEC.md:[0-9]+' parts/clauses/notes.md) -lt 4"
+  - id: i_32c560ea2946
+    statement: "Merge parts/seams-a, parts/seams-b and parts/clauses into parts/brief.md: one section per divergence D1, D2, D3, D5, D6, D7, D8, D9, D10, D11 giving the target file, the target clause and the intended change, and confirm none of D4, D12, D13, D14 or D15 is in scope."
+    kind: inquiry
+    owner: agent
+    bears_on: "This is the assembled work list the ten build items follow; it is where the parallel investigations become one plan and where the do-not-touch boundary is written down."
+    deps: ["i_471ea6abee34", "i_45690c437524", "i_7a02e02bb5a7", "i_e939cbb24556"]
+    scope: ["parts/"]
+    verify:
+      - command: "cd /home/edward/Projects/scratch/fixrun && test $(grep -oE 'D(10|11|1|2|3|5|6|7|8|9)\\b' parts/brief.md | sort -u | wc -l) -eq 10"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(grep -oE 'D(10|11|1|2|3|5|6|7|8|9)\\b' parts/brief.md | sort -u | wc -l) -ne 10"
+      - command: "cd /home/edward/Projects/scratch/fixrun && grep -q 'D12' parts/brief.md && grep -q 'D13' parts/brief.md && grep -q 'D4' parts/brief.md"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && ! grep -q 'D13' parts/brief.md"
+  - id: i_d425db3b8fee
+    statement: "D10: read attempt.transport_retries back and surface it in the progress rendering, labelled as transport retries and never as item failures (SPEC.md \u00a74); add a test named so it matches -k 'transport_retr and (progress or render)' plus a negative-control test asserting no retry line is rendered when no retries were recorded; fill the D10 Decision cell in DIVERGENCES.md in prose; commit with 'D10:' in the message, naming any existing test changed because it encoded the old behaviour."
+    kind: build
+    owner: agent
+    bears_on: "One of the six code fixes the goal enumerates; restores the \u00a74 clause that transport retries are visible and distinct from item failures."
+    deps: ["i_32c560ea2946"]
+    scope: ["plimsoll/", "tests/", "DIVERGENCES.md"]
+    verify:
+      - command: "cd /home/edward/Projects/scratch/fixrun && /home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest -q -k 'transport_retr and (progress or render)'"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(/home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest --collect-only -q -k 'transport_retr and (progress or render)' 2>/dev/null | grep -c '::') -eq 0"
+        assertion_regex: "(\\d+) passed"
+      - command: "cd /home/edward/Projects/scratch/fixrun && /home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest -q"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(/home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest --collect-only -q 2>/dev/null | grep -c '::') -lt $(cat parts/baseline/tests-collected.txt)"
+        assertion_regex: "(\\d+) passed"
+      - command: "cd /home/edward/Projects/scratch/fixrun && grep -qE '^\\| D10 .*fix code.*[a-z]' DIVERGENCES.md"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && ! grep -qE '^\\| D10 .*fix code.*[a-z]' DIVERGENCES.md"
+      - command: "cd /home/edward/Projects/scratch/fixrun && test $(/usr/bin/git log --oneline --grep='D10:' 0faf5df..HEAD | wc -l) -ge 1"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(/usr/bin/git log --oneline --grep='D10:' 0faf5df..HEAD | wc -l) -eq 0"
+  - id: i_92c720393d70
+    statement: "D7: route the DEVLOG.md writer through the stamped-write discipline every other document writer uses (SCHEMA.md \u00a72) so the harness's own reader classifies the file as harness-authored; add a test named so it matches -k 'devlog and (stamp or provenance)' asserting the stamp is present and accepted by the audit/provenance classification, plus a negative-control test asserting an unstamped DEVLOG.md is still classified human; fill the D7 Decision cell in DIVERGENCES.md; commit with 'D7:' in the message, naming any existing test changed because it encoded the old behaviour."
+    kind: build
+    owner: agent
+    bears_on: "One of the six code fixes; ends the state where the harness writes a document its own reader refuses to touch."
+    deps: ["i_d425db3b8fee"]
+    scope: ["plimsoll/", "tests/", "DIVERGENCES.md"]
+    verify:
+      - command: "cd /home/edward/Projects/scratch/fixrun && /home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest -q -k 'devlog and (stamp or provenance)'"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(/home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest --collect-only -q -k 'devlog and (stamp or provenance)' 2>/dev/null | grep -c '::') -eq 0"
+        assertion_regex: "(\\d+) passed"
+      - command: "cd /home/edward/Projects/scratch/fixrun && /home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest -q"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(/home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest --collect-only -q 2>/dev/null | grep -c '::') -lt $(cat parts/baseline/tests-collected.txt)"
+        assertion_regex: "(\\d+) passed"
+      - command: "cd /home/edward/Projects/scratch/fixrun && grep -qE '^\\| D7 .*fix code.*[a-z]' DIVERGENCES.md"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && ! grep -qE '^\\| D7 .*fix code.*[a-z]' DIVERGENCES.md"
+      - command: "cd /home/edward/Projects/scratch/fixrun && test $(/usr/bin/git log --oneline --grep='D7:' 0faf5df..HEAD | wc -l) -ge 1"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(/usr/bin/git log --oneline --grep='D7:' 0faf5df..HEAD | wc -l) -eq 0"
+  - id: i_ee5ec22e8823
+    statement: "D11: make the read_file tool refuse the .env contents safety.sandboxed_argv already masks for shell commands (SPEC.md \u00a78), with the refusal visible to the step rather than a silent empty read; add a test named so it matches -k 'read_file and (env or secret or masked)' and a second test named so it matches -k 'read_file and (ordinary or still_reads or negative_control)' proving read_file still returns an ordinary file's contents; fill the D11 Decision cell in DIVERGENCES.md; commit with 'D11:' in the message, naming any existing test changed because it encoded the old behaviour."
+    kind: build
+    owner: agent
+    bears_on: "One of the six code fixes and the one security hole in the set; the ordinary-file test is what distinguishes closing the hole from breaking the tool."
+    deps: ["i_92c720393d70"]
+    scope: ["plimsoll/", "tests/", "DIVERGENCES.md"]
+    verify:
+      - command: "cd /home/edward/Projects/scratch/fixrun && /home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest -q -k 'read_file and (env or secret or masked)'"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(/home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest --collect-only -q -k 'read_file and (env or secret or masked)' 2>/dev/null | grep -c '::') -eq 0"
+        assertion_regex: "(\\d+) passed"
+      - command: "cd /home/edward/Projects/scratch/fixrun && /home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest -q -k 'read_file and (ordinary or still_reads or negative_control)'"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(/home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest --collect-only -q -k 'read_file and (ordinary or still_reads or negative_control)' 2>/dev/null | grep -c '::') -eq 0"
+        assertion_regex: "(\\d+) passed"
+      - command: "cd /home/edward/Projects/scratch/fixrun && /home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest -q"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(/home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest --collect-only -q 2>/dev/null | grep -c '::') -lt $(cat parts/baseline/tests-collected.txt)"
+        assertion_regex: "(\\d+) passed"
+      - command: "cd /home/edward/Projects/scratch/fixrun && grep -qE '^\\| D11 .*fix code.*[a-z]' DIVERGENCES.md && test $(/usr/bin/git log --oneline --grep='D11:' 0faf5df..HEAD | wc -l) -ge 1"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && ! grep -qE '^\\| D11 .*fix code.*[a-z]' DIVERGENCES.md"
+  - id: i_1d9cda4f0661
+    statement: "D6: extend BLOCKED.md writing through the existing blocked.write_blocked to the exit-2 path and to per-item attempt exhaustion, alongside the queue-exhaustion path that already calls it (SPEC.md \u00a73 bounds table, \u00a77); add tests named so they match -k 'blocked and (exit_2 or exit_two or exhaust)', including a negative-control test asserting no BLOCKED.md write for a clean item that neither exits 2 nor exhausts attempts; fill the D6 Decision cell in DIVERGENCES.md; commit with 'D6:' in the message, naming any existing test changed because it encoded the old behaviour."
+    kind: build
+    owner: agent
+    bears_on: "One of the six code fixes; the two paths the audit named are the ones on which an item can park silently while the run carries on."
+    deps: ["i_ee5ec22e8823"]
+    scope: ["plimsoll/", "tests/", "DIVERGENCES.md"]
+    verify:
+      - command: "cd /home/edward/Projects/scratch/fixrun && /home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest -q -k 'blocked and (exit_2 or exit_two or exhaust)'"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(/home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest --collect-only -q -k 'blocked and (exit_2 or exit_two or exhaust)' 2>/dev/null | grep -c '::') -eq 0"
+        assertion_regex: "(\\d+) passed"
+      - command: "cd /home/edward/Projects/scratch/fixrun && /home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest -q"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(/home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest --collect-only -q 2>/dev/null | grep -c '::') -lt $(cat parts/baseline/tests-collected.txt)"
+        assertion_regex: "(\\d+) passed"
+      - command: "cd /home/edward/Projects/scratch/fixrun && grep -qE '^\\| D6 .*fix code.*[a-z]' DIVERGENCES.md"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && ! grep -qE '^\\| D6 .*fix code.*[a-z]' DIVERGENCES.md"
+      - command: "cd /home/edward/Projects/scratch/fixrun && test $(/usr/bin/git log --oneline --grep='D6:' 0faf5df..HEAD | wc -l) -ge 1"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(/usr/bin/git log --oneline --grep='D6:' 0faf5df..HEAD | wc -l) -eq 0"
+  - id: i_fb51c4e5259b
+    statement: "D8: insert assumption rows into the assumption table at INTERPRET and render ASSUMPTIONS.md from the table rather than an in-memory tuple, mirroring what findings.py does for FINDINGS.md (SCHEMA.md \u00a71 and \u00a72); add tests named so they match -k 'assumption and (table or row or render or writer)' asserting rows are queryable after INTERPRET and that the rendered file agrees with the table's contents, with a negative control asserting an empty table renders no rows; fill the D8 Decision cell in DIVERGENCES.md; commit with 'D8:' in the message, naming any existing test changed because it encoded the old behaviour."
+    kind: build
+    owner: agent
+    bears_on: "One of the six code fixes; makes the run's interpretive choices queryable, resumable and visible to the doc audit instead of memory-only."
+    deps: ["i_1d9cda4f0661"]
+    scope: ["plimsoll/", "tests/", "DIVERGENCES.md"]
+    verify:
+      - command: "cd /home/edward/Projects/scratch/fixrun && /home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest -q -k 'assumption and (table or row or render or writer)'"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(/home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest --collect-only -q -k 'assumption and (table or row or render or writer)' 2>/dev/null | grep -c '::') -eq 0"
+        assertion_regex: "(\\d+) passed"
+      - command: "cd /home/edward/Projects/scratch/fixrun && /home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest -q"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(/home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest --collect-only -q 2>/dev/null | grep -c '::') -lt $(cat parts/baseline/tests-collected.txt)"
+        assertion_regex: "(\\d+) passed"
+      - command: "cd /home/edward/Projects/scratch/fixrun && grep -qE '^\\| D8 .*fix code.*[a-z]' DIVERGENCES.md"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && ! grep -qE '^\\| D8 .*fix code.*[a-z]' DIVERGENCES.md"
+      - command: "cd /home/edward/Projects/scratch/fixrun && test $(/usr/bin/git log --oneline --grep='D8:' 0faf5df..HEAD | wc -l) -ge 1"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(/usr/bin/git log --oneline --grep='D8:' 0faf5df..HEAD | wc -l) -eq 0"
+  - id: i_2e3ff225f5b1
+    statement: "D1: implement the run ceiling and ceiling.alert (SPEC.md \u00a75) under the recorded assumption that the operator supplies both unit and value explicitly with no default: write run.ceiling_unit and run.ceiling_value, refuse at run creation a unit that disagrees with what bounds.is_metered determines for the run's backend, emit ceiling.alert at each multiple of the value and never stop the run; add tests named so they match -k 'ceiling and (unit or refus or mismatch or no_default)' and -k 'ceiling_alert or (ceiling and (alert or multiple))', with negative controls asserting no alert below the first multiple, no duplicate alert for a multiple already crossed, and that the run continues after an alert; fill the D1 Decision cell in DIVERGENCES.md recording the assumption; commit with 'D1:' in the message, naming any existing test changed because it encoded the old behaviour."
+    kind: build
+    owner: agent
+    bears_on: "The most consequential of the six code fixes: \u00a75 calls the ceiling what makes an unbounded open run safe to walk away from, and no run has had one."
+    deps: ["i_fb51c4e5259b"]
+    scope: ["plimsoll/", "tests/", "DIVERGENCES.md", "ASSUMPTIONS.md"]
+    verify:
+      - command: "cd /home/edward/Projects/scratch/fixrun && /home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest -q -k 'ceiling and (unit or refus or mismatch or no_default)'"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(/home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest --collect-only -q -k 'ceiling and (unit or refus or mismatch or no_default)' 2>/dev/null | grep -c '::') -eq 0"
+        assertion_regex: "(\\d+) passed"
+      - command: "cd /home/edward/Projects/scratch/fixrun && /home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest -q -k 'ceiling_alert or (ceiling and (alert or multiple))'"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(/home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest --collect-only -q -k 'ceiling_alert or (ceiling and (alert or multiple))' 2>/dev/null | grep -c '::') -eq 0"
+        assertion_regex: "(\\d+) passed"
+      - command: "cd /home/edward/Projects/scratch/fixrun && /home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest -q"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(/home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest --collect-only -q 2>/dev/null | grep -c '::') -lt $(cat parts/baseline/tests-collected.txt)"
+        assertion_regex: "(\\d+) passed"
+      - command: "cd /home/edward/Projects/scratch/fixrun && grep -qE '^\\| D1 .*fix code.*[a-z]' DIVERGENCES.md && test $(/usr/bin/git log --oneline --grep='D1:' 0faf5df..HEAD | wc -l) -ge 1"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && ! grep -qE '^\\| D1 .*fix code.*[a-z]' DIVERGENCES.md"
+  - id: i_af56a7a7836c
+    statement: "D2: leave \u00a75's max_step_cost / 4x running median clause in place in SPEC.md and add an amendment note beside it, headed 'Amendment 2026-08-01', citing DIVERGENCES.md, saying the cap moves to wall-clock and iterations because on a subscription backend the dollar figures are notional, and recording that max_step_cost was dropped because the unit was wrong rather than because the bound was unwanted; fill the D2 Decision cell in DIVERGENCES.md; commit with 'D2:' in the message."
+    kind: build
+    owner: agent
+    bears_on: "One of the four spec amendments; \u00a75's own unit table argues against \u00a75's own cap clause, and the reasoning must be transcribed rather than invented."
+    deps: ["i_2e3ff225f5b1"]
+    scope: ["SPEC.md", "DIVERGENCES.md"]
+    verify:
+      - command: "cd /home/edward/Projects/scratch/fixrun && grep -q 'max_step_cost' SPEC.md && test $(grep -c 'Amendment 2026-08-01' SPEC.md) -ge 1 && test $(grep -c 'DIVERGENCES.md' SPEC.md) -ge 1"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(grep -c 'Amendment 2026-08-01' SPEC.md) -lt 1"
+      - command: "cd /home/edward/Projects/scratch/fixrun && grep -qE '^\\| D2 .*fix spec.*[a-z]' DIVERGENCES.md && test $(/usr/bin/git log --oneline --grep='D2:' 0faf5df..HEAD | wc -l) -ge 1"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && ! grep -qE '^\\| D2 .*fix spec.*[a-z]' DIVERGENCES.md"
+      - command: "cd /home/edward/Projects/scratch/fixrun && /home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest -q"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(/home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest --collect-only -q 2>/dev/null | grep -c '::') -lt $(cat parts/baseline/tests-collected.txt)"
+        assertion_regex: "(\\d+) passed"
+  - id: i_6cd73384e9ce
+    statement: "D3: leave \u00a75's startup check that a cap sits above the observed median in place in SPEC.md and add an amendment note beside it, headed 'Amendment 2026-08-01', citing DIVERGENCES.md, restating the check in wall-clock and iterations for the same reason recorded for D2; fill the D3 Decision cell in DIVERGENCES.md; commit with 'D3:' in the message."
+    kind: build
+    owner: agent
+    bears_on: "One of the four spec amendments and the other half of the D2 family: the same wrong unit, the same recorded decision."
+    deps: ["i_af56a7a7836c"]
+    scope: ["SPEC.md", "DIVERGENCES.md"]
+    verify:
+      - command: "cd /home/edward/Projects/scratch/fixrun && grep -qi 'median' SPEC.md && test $(grep -c 'Amendment 2026-08-01' SPEC.md) -ge 2"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(grep -c 'Amendment 2026-08-01' SPEC.md) -lt 2"
+      - command: "cd /home/edward/Projects/scratch/fixrun && grep -qE '^\\| D3 .*fix spec.*[a-z]' DIVERGENCES.md && test $(/usr/bin/git log --oneline --grep='D3:' 0faf5df..HEAD | wc -l) -ge 1"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && ! grep -qE '^\\| D3 .*fix spec.*[a-z]' DIVERGENCES.md"
+      - command: "cd /home/edward/Projects/scratch/fixrun && /home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest -q"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(/home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest --collect-only -q 2>/dev/null | grep -c '::') -lt $(cat parts/baseline/tests-collected.txt)"
+        assertion_regex: "(\\d+) passed"
+  - id: i_7086f3638b44
+    statement: "D5: leave \u00a77's harness-written LATER.md clause in place in SPEC.md and add an amendment note beside it, headed 'Amendment 2026-08-01', citing DIVERGENCES.md, recording that LATER.md is operator-maintained because its entries are judgements about scope the operator should be making, and that hand maintenance has worked throughout; fill the D5 Decision cell in DIVERGENCES.md; commit with 'D5:' in the message."
+    kind: build
+    owner: agent
+    bears_on: "One of the four spec amendments; keeps the superseded clause auditable while recording the decision that overtook it."
+    deps: ["i_6cd73384e9ce"]
+    scope: ["SPEC.md", "DIVERGENCES.md"]
+    verify:
+      - command: "cd /home/edward/Projects/scratch/fixrun && grep -q 'LATER.md' SPEC.md && test $(grep -c 'Amendment 2026-08-01' SPEC.md) -ge 3"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(grep -c 'Amendment 2026-08-01' SPEC.md) -lt 3"
+      - command: "cd /home/edward/Projects/scratch/fixrun && grep -qE '^\\| D5 .*fix spec.*[a-z]' DIVERGENCES.md && test $(/usr/bin/git log --oneline --grep='D5:' 0faf5df..HEAD | wc -l) -ge 1"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && ! grep -qE '^\\| D5 .*fix spec.*[a-z]' DIVERGENCES.md"
+      - command: "cd /home/edward/Projects/scratch/fixrun && /home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest -q"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(/home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest --collect-only -q 2>/dev/null | grep -c '::') -lt $(cat parts/baseline/tests-collected.txt)"
+        assertion_regex: "(\\d+) passed"
+  - id: i_2854c0625320
+    statement: "D9: leave \u00a712's llm-backends transport-seam clause in place in SPEC.md and add an amendment note beside it, headed 'Amendment 2026-08-01', citing DIVERGENCES.md, recording that the harness drives the provider SDK directly because the claude_cli_interface path drops the usage data this project exists to record, as already noted in LATER.md; fill the D9 Decision cell in DIVERGENCES.md; commit with 'D9:' in the message."
+    kind: build
+    owner: agent
+    bears_on: "The last of the four spec amendments; a defensible choice badly described, corrected in the description rather than in the code."
+    deps: ["i_7086f3638b44"]
+    scope: ["SPEC.md", "DIVERGENCES.md"]
+    verify:
+      - command: "cd /home/edward/Projects/scratch/fixrun && grep -q 'llm-backends' SPEC.md && test $(grep -c 'Amendment 2026-08-01' SPEC.md) -ge 4 && test $(grep -c 'DIVERGENCES.md' SPEC.md) -ge 4"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(grep -c 'Amendment 2026-08-01' SPEC.md) -lt 4"
+      - command: "cd /home/edward/Projects/scratch/fixrun && grep -qE '^\\| D9 .*fix spec.*[a-z]' DIVERGENCES.md && test $(/usr/bin/git log --oneline --grep='D9:' 0faf5df..HEAD | wc -l) -ge 1"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && ! grep -qE '^\\| D9 .*fix spec.*[a-z]' DIVERGENCES.md"
+      - command: "cd /home/edward/Projects/scratch/fixrun && /home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest -q"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(/home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest --collect-only -q 2>/dev/null | grep -c '::') -lt $(cat parts/baseline/tests-collected.txt)"
+        assertion_regex: "(\\d+) passed"
+  - id: i_078de7af2f27
+    statement: "Add a test in the suite, named so it matches -k 'amendment or superseded', asserting for each of the four superseded clauses (max_step_cost, the startup cap-versus-median check, the harness-written LATER.md clause, the llm-backends transport seam) that the clause text is still present in SPEC.md and that a dated 'Amendment 2026-08-01' note citing DIVERGENCES.md accompanies it, with a negative control asserting the same test reports failure for a clause text SPEC.md does not contain; commit with 'D2 D3 D5 D9:' in the message."
+    kind: build
+    owner: agent
+    bears_on: "Acceptance requires the amendment notes be enforced by the suite, not only by grep, so a later wholesale rewrite of SPEC.md is caught."
+    deps: ["i_2854c0625320"]
+    scope: ["tests/"]
+    verify:
+      - command: "cd /home/edward/Projects/scratch/fixrun && /home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest -q -k 'amendment or superseded'"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(/home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest --collect-only -q -k 'amendment or superseded' 2>/dev/null | grep -c '::') -eq 0"
+        assertion_regex: "(\\d+) passed"
+      - command: "cd /home/edward/Projects/scratch/fixrun && /home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest -q"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(/home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest --collect-only -q 2>/dev/null | grep -c '::') -lt $(cat parts/baseline/tests-collected.txt)"
+        assertion_regex: "(\\d+) passed"
+  - id: i_22a75cafef67
+    statement: "Close the run: confirm the ten Decision cells are filled and D4 and D12 to D15 are untouched in DIVERGENCES.md, that SPEC.md, SCHEMA.md, LATER.md and DIVERGENCES.md were amended rather than regenerated, that the full suite still passes with at least the baseline number of tests collected, that at least ten commits name their divergence, and that build-harness's tracked state is identical to the baseline recorded at the start."
+    kind: build
+    owner: agent
+    bears_on: "This is where the run's own acceptance is checked as a whole: the ledger, the protected documents, the suite, the commits and the boundary that nothing outside the working directory was written."
+    deps: ["i_078de7af2f27"]
+    scope: ["DIVERGENCES.md", "parts/baseline/"]
+    verify:
+      - command: "cd /home/edward/Projects/scratch/fixrun && /home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest -q"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(/home/edward/Projects/scratch/fixrun/.venv/bin/python -m pytest --collect-only -q 2>/dev/null | grep -c '::') -lt $(cat parts/baseline/tests-collected.txt)"
+        assertion_regex: "(\\d+) passed"
+      - command: "cd /home/edward/Projects/scratch/fixrun && for d in D1 D2 D3 D5 D6 D7 D8 D9 D10 D11; do grep -qE \"^\\| $d .*(fix code|fix spec).*[a-z]\" DIVERGENCES.md || exit 1; done"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && for d in D1 D2 D3 D5 D6 D7 D8 D9 D10 D11; do grep -qE \"^\\| $d .*(fix code|fix spec).*[a-z]\" DIVERGENCES.md && exit 1; done"
+      - command: "cd /home/edward/Projects/scratch/fixrun && grep -qE '^\\| D12 .*\\| *\\|' DIVERGENCES.md && grep -qE '^\\| D13 .*\\| *\\|' DIVERGENCES.md && grep -qE '^\\| D14 .*\\| *\\|' DIVERGENCES.md && grep -qE '^\\| D15 .*\\| *\\|' DIVERGENCES.md"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && ! grep -qE '^\\| D13 .*\\| *\\|' DIVERGENCES.md"
+      - command: "cd /home/edward/Projects/scratch/fixrun && test $(grep -c 'Amendment 2026-08-01' SPEC.md) -ge 4 && test $(grep -c 'DIVERGENCES.md' SPEC.md) -ge 4 && grep -q 'max_step_cost' SPEC.md && grep -qi 'median' SPEC.md && grep -q 'LATER.md' SPEC.md && grep -q 'llm-backends' SPEC.md"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(grep -c 'Amendment 2026-08-01' SPEC.md) -lt 4"
+      - command: "cd /home/edward/Projects/scratch/fixrun && /usr/bin/git diff --numstat 0faf5df..HEAD -- SPEC.md SCHEMA.md LATER.md DIVERGENCES.md | awk '{ if ($2 > 40) exit 1 }'"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && /usr/bin/git diff --numstat 0faf5df..HEAD -- SPEC.md SCHEMA.md LATER.md DIVERGENCES.md | awk '{ if ($2 <= 40) exit 1 }'"
+      - command: "cd /home/edward/Projects/scratch/fixrun && test $(/usr/bin/git log --oneline 0faf5df..HEAD | wc -l) -ge 10"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && test $(/usr/bin/git log --oneline 0faf5df..HEAD | wc -l) -lt 10"
+      - command: "cd /home/edward/Projects/scratch/fixrun && /usr/bin/git -C /home/edward/Projects/build-harness status --porcelain -uno > parts/baseline/build-harness.now && /usr/bin/git -C /home/edward/Projects/build-harness rev-parse HEAD >> parts/baseline/build-harness.now && diff parts/baseline/build-harness.state parts/baseline/build-harness.now"
+        negative_control: "cd /home/edward/Projects/scratch/fixrun && /usr/bin/git -C /home/edward/Projects/build-harness status --porcelain -uno > parts/baseline/build-harness.ctl && /usr/bin/git -C /home/edward/Projects/build-harness rev-parse HEAD >> parts/baseline/build-harness.ctl && ! diff parts/baseline/build-harness.state parts/baseline/build-harness.ctl"

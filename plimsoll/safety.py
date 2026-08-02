@@ -16,6 +16,12 @@ SPEC.md §8–§9 in one module, three legs:
   probes once per process whether the kernel permits this; callers degrade
   to a plain shell when it does not, because a hardened kernel without
   user namespaces must not brick the loop.
+- ``MASKED_FILENAMES`` / ``is_masked_path`` name that same set of secrets
+  for the loop's ``read_file`` tool, which is the other door onto the
+  worktree and reads in-process, where no mount can reach it. The two
+  doors close differently and must: the shell door masks (the command
+  succeeds and sees an empty file, a property nothing can bypass), the
+  tool door refuses (SPEC.md §8, DIVERGENCES.md D11).
 - ``assert_not_main_checkout`` refuses to run where the operator's own
   checkout is: the agent gets a worktree, never the main checkout
   (SPEC.md §8).
@@ -36,6 +42,13 @@ from pathlib import Path
 
 # Removed from every agent-side environment. Extend here, nowhere else.
 ENV_BLOCKLIST = ("SSH_AUTH_SOCK",)
+
+# The worktree-relative secrets both doors close over: ``sandboxed_argv``
+# shadow-mounts each one over ``/dev/null`` for shell commands, and the
+# loop's ``read_file`` tool refuses them outright. One tuple read by both —
+# a second list local to either door is how the two drift apart, which is
+# exactly how the tool door came to be left open (DIVERGENCES.md D11).
+MASKED_FILENAMES = (".env",)
 
 
 def agent_env(base: dict[str, str] | None = None) -> dict[str, str]:
@@ -101,22 +114,44 @@ def sandbox_available() -> bool:
     return proc.returncode == 0
 
 
+def masked_paths(root: str | Path) -> tuple[Path, ...]:
+    """The absolute paths ``MASKED_FILENAMES`` names under ``root``."""
+    resolved = Path(root).resolve()
+    return tuple(resolved / name for name in MASKED_FILENAMES)
+
+
+def is_masked_path(root: str | Path, path: str | Path) -> bool:
+    """Is ``path`` (relative to ``root``, or absolute) a masked secret?
+
+    Checked both as written and after resolution, so a symlink pointing at
+    a masked file is refused along with the file itself. Deliberately takes
+    no view on whether the path exists: a secret that is absent today is
+    still one this door does not open.
+    """
+    resolved_root = Path(root).resolve()
+    masked = set(masked_paths(resolved_root))
+    candidate = Path(path)
+    if not candidate.is_absolute():
+        candidate = resolved_root / candidate
+    return candidate in masked or candidate.resolve() in masked
+
+
 def sandboxed_argv(command: str, root: str | Path) -> list[str]:
     """Wrap a shell ``command`` to run in the sandbox rooted at ``root``.
 
-    Inside a fresh user+mount namespace, ``<root>/.env`` (when present) is
-    bind-mounted from ``/dev/null`` before the command starts: the mount is
-    private to the namespace, dies with the process, and makes the secret
-    unreadable rather than merely unread. The ``&&`` chain is fail-closed —
-    if the mask cannot be applied, the command does not run at all.
+    Inside a fresh user+mount namespace, each of ``MASKED_FILENAMES`` under
+    ``root`` (when present) is bind-mounted from ``/dev/null`` before the
+    command starts: the mount is private to the namespace, dies with the
+    process, and makes the secret unreadable rather than merely unread. The
+    ``&&`` chain is fail-closed — if a mask cannot be applied, the command
+    does not run at all.
     """
     root = Path(root).resolve()
-    env_file = shlex.quote(str(root / ".env"))
-    setup = (
-        f"if [ -e {env_file} ]; then mount --bind /dev/null {env_file}; fi"
-        f" && cd {shlex.quote(str(root))}"
-        f" && exec sh -c {shlex.quote(command)}"
-    )
+    setup = ""
+    for secret in masked_paths(root):
+        quoted = shlex.quote(str(secret))
+        setup += f"if [ -e {quoted} ]; then mount --bind /dev/null {quoted}; fi && "
+    setup += f"cd {shlex.quote(str(root))} && exec sh -c {shlex.quote(command)}"
     return ["unshare", "--user", "--map-root-user", "--mount", "sh", "-c", setup]
 
 

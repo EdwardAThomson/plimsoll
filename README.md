@@ -4,7 +4,7 @@ An autonomous build loop: takes **one prompt**, writes its own spec and
 checklist, and builds it unattended — committing per item, stopping cleanly when
 it genuinely cannot continue.
 
-Phases 1a and 1b are built and merged — 726 tests, verified independently
+Phases 1a and 1b are built and merged — 798 tests, verified independently
 rather than taken from the checklist. It has completed its first real run:
 one prompt in, a working CLI out, unattended, `goal_verified` on 7 of 7 items
 (`notes/first-real-run.md`).

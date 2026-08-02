@@ -169,8 +169,8 @@ def _run(project: Path, claude_bin: str) -> None:
         _check(inventory == [], "directory was not empty at survey time")
 
         interp = interpret(
-            PROMPT, inventory, backend,
-            run_id=RUN_ID, root=project, generated_at=GENERATED_AT,
+            PROMPT, inventory, backend, conn,
+            run_id=RUN_ID, root=project, generated_at=GENERATED_AT, recorded_at=NOW,
         )
         _check(interp.decision == "create", "empty directory must decide 'create'")
         _check(interp.mode == "closed", "spec must classify the run closed")

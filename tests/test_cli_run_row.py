@@ -18,7 +18,7 @@ import sqlite3
 
 import pytest
 
-from plimsoll.cli import _BACKEND_ID, _insert_run_row
+from plimsoll.cli import _BACKEND_ID, CliError, _ceiling_from_args, _insert_run_row
 from plimsoll.db import open_db
 
 RUN_ID = "r_1234567890ab"
@@ -138,3 +138,82 @@ def test_harness_progress_fails_loudly_with_no_state(tmp_path, capsys):
 
     assert main(["progress", str(tmp_path / "never-ran")]) == 1
     assert "FAIL" in capsys.readouterr().err
+
+
+# --- the §5 run ceiling's two columns, and the refusals that guard them -------
+
+
+def _ceiling_row(conn, run_id=RUN_ID):
+    return conn.execute(
+        "SELECT ceiling_unit, ceiling_value FROM run WHERE id = ?", (run_id,)
+    ).fetchone()
+
+
+def test_ceiling_unit_and_value_land_in_the_run_row(conn):
+    """The columns have been in the DDL since v1 and were written by nothing:
+    `lifecycle` read them back, found NULL, and reported no ceiling forever."""
+    _insert(conn, executor_kind="loop", ceiling_unit="usd", ceiling_value=50.0)
+    assert _ceiling_row(conn) == ("usd", 50.0)
+
+
+def test_neither_ceiling_flag_leaves_both_columns_null_no_default(conn):
+    """The negative control on the write: an operator who names no ceiling gets
+    none. SPEC.md §5's $50 is not reinstated here as a default, because a
+    ceiling nobody chose is the control that silently does not exist."""
+    _insert(conn, executor_kind="loop")
+    assert _ceiling_row(conn) == (None, None)
+
+
+def test_ceiling_unit_without_a_value_is_refused():
+    with pytest.raises(CliError) as exc:
+        _ceiling_from_args("usd", None, "api")
+    assert "--ceiling-value" in str(exc.value)
+
+
+def test_ceiling_value_without_a_unit_is_refused():
+    with pytest.raises(CliError) as exc:
+        _ceiling_from_args(None, 50.0, "api")
+    assert "--ceiling-unit" in str(exc.value)
+
+
+def test_neither_ceiling_flag_is_accepted_and_means_no_default():
+    """Half a ceiling is refused; none at all is a legitimate answer."""
+    assert _ceiling_from_args(None, None, "api") == (None, None)
+
+
+def test_a_usd_ceiling_unit_on_a_delegate_run_is_refused_as_a_mismatch():
+    """`_BACKEND_ID['delegate']` is claude-cli, which bounds.is_metered calls a
+    subscription: its dollar figures are notional, so a dollar ceiling over
+    them measures nothing."""
+    with pytest.raises(CliError) as exc:
+        _ceiling_from_args("usd", 50.0, _BACKEND_ID["delegate"])
+    assert "claude-cli" in str(exc.value)
+
+
+def test_hours_ceiling_unit_on_a_delegate_run_is_accepted(conn):
+    """The refusal's negative control, on the same backend: the unit §5's table
+    gives a subscription passes, and reaches the row unchanged."""
+    assert _ceiling_from_args("hours", 6.0, _BACKEND_ID["delegate"]) == ("hours", 6.0)
+    _insert(conn, executor_kind="delegate", ceiling_unit="hours", ceiling_value=6.0)
+    assert _ceiling_row(conn) == ("hours", 6.0)
+
+
+def test_an_hours_ceiling_unit_on_a_loop_run_is_refused_as_a_mismatch():
+    """And the mismatch bites the other way round, so the rule is the backend's
+    unit and not merely a blocklist of 'usd'."""
+    with pytest.raises(CliError) as exc:
+        _ceiling_from_args("hours", 6.0, _BACKEND_ID["loop"])
+    assert "api" in str(exc.value)
+    assert _ceiling_from_args("usd", 50.0, _BACKEND_ID["loop"]) == ("usd", 50.0)
+
+
+def test_a_nonpositive_ceiling_value_is_refused():
+    for value in (0.0, -1.0):
+        with pytest.raises(CliError):
+            _ceiling_from_args("usd", value, "api")
+
+
+def test_the_schema_admits_only_the_three_ceiling_units(conn):
+    """SCHEMA.md §1's CHECK is the backstop under the CLI's own refusal."""
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert(conn, executor_kind="loop", ceiling_unit="euros", ceiling_value=1.0)

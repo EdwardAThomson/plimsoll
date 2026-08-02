@@ -503,6 +503,22 @@ observed median is a configuration error and the harness says so at startup
 rather than discovering it at step 4 of iteration 3, which is what cost fractal
 $16.83 for no output.
 
+**Amendment 2026-08-01 (D2).** Source: `DIVERGENCES.md`, row D2. The clause
+above stands as written; what has changed is the unit of the per-step cap. On a
+subscription backend (`bounds.SUBSCRIPTION_BACKENDS`: `claude-cli`, `codex`,
+`gemini-cli`) the cost a run reports says nothing about what the run is
+spending, so 4× the running median *step cost* compares two notional numbers
+and can never trip. `max_step_cost` was dropped because the unit was wrong, not
+because the bound was unwanted. The step stays bounded in units the backend
+actually moves: 25 tool calls (`bounds.MAX_TOOL_CALLS_PER_STEP`) and 3
+requeries (`bounds.MAX_REQUERIES_PER_STEP`), both already in the table above.
+Either side of the step the bound is wall-clock and iterations: four hours per
+item (`bounds.MAX_ITEM_WALL_CLOCK_S`) and `ceil(1.5 × items)` per run
+(`bounds.iteration_budget`). No per-step wall-clock figure is named here,
+because none has been measured and a bound moved by taste is what the sentence
+above this table rules out. `max_item_cost`'s 3× median is untouched and still
+arms on a metered backend, where dollars are what the backend charges in (§5).
+
 **Retry with requery**, from `[SWE-agent]`: format errors, blocked actions and
 syntax errors trigger a requery, max 3, then autosubmit. It distinguishes *the
 model produced garbage* from *the task failed* — fractal conflated these.
@@ -724,6 +740,32 @@ ship nothing.
 - **Caps default relative to observed cost**, not absolute. The harness knows
   the running median; a cap set below it is a configuration error and should say
   so at startup.
+
+**Amendment 2026-08-01 (D3).** Source: `DIVERGENCES.md`, row D3. The bullet
+above stands as written; what has changed is the unit the check compares in.
+It weighs a configured cap against the run's own observed distribution, and
+both sides of that comparison were dollars. On a subscription backend
+(`bounds.SUBSCRIPTION_BACKENDS`: `claude-cli`, `codex`, `gemini-cli`) the cost
+a run reports says nothing about what the run is spending, so a
+dollars-against-median check can there neither pass nor fail meaningfully: the
+same defect D2 records at §3's bounds table, and the same conclusion, that the
+unit was wrong rather than the bound unwanted. Restated, the check is against
+the observed distribution in whichever unit the backend charges in. Metered,
+that unit is dollars and this half already runs: `bounds.item_cost_cap` is 3×
+the running median item cost, arming only once `bounds.COST_CAP_MIN_SAMPLES`
+samples exist and falling back to an absolute before that. On a subscription
+the units are wall-clock and iterations, the ones §3 bounds in already
+(`bounds.MAX_ITEM_WALL_CLOCK_S` per item, `bounds.iteration_budget` per run).
+No wall-clock or iteration median is named here, for the reason D2 gives:
+none has been measured, and §3 says these bounds move by measurement rather
+than taste. What the harness reports at startup today is the half of the check
+that needs no samples: `bounds.check_ceiling_unit` refuses at run creation a
+ceiling whose unit disagrees with `bounds.is_metered` for the backend, so a
+dollar ceiling on a subscription backend is caught before the run has spent
+anything (D1). This note covers the same sentence where it recurs below, in
+the run ceiling's defaults. Nothing in the code changed for D3: the operator
+asked for a spec amendment.
+
 - **Tiered models per step.** `[Codex CLI]` runs a two-phase memory pipeline —
   `gpt-5.4-mini` at low effort extracts, `gpt-5.3-codex` at medium consolidates.
   Apply the same idea: PREPARE and COMMIT are bookkeeping and do not need the
@@ -940,6 +982,22 @@ nothing appears in two of them:
 | `DEVLOG.md` | what happened, dated | loop, per iteration |
 | `FINDINGS.md` | what the inquiry items established, with evidence | loop, per inquiry item |
 
+**Amendment 2026-08-01 (D5).** Source: `DIVERGENCES.md`, row D5. The
+`LATER.md` row above stands as written except in its last column: the file is
+maintained by the operator, not written by the loop. Only that row changes.
+`ASSUMPTIONS.md` is still written at INTERPRET, `BLOCKED.md` still by the
+harness on exit 2 or attempt exhaustion, `DEVLOG.md` still per iteration, and
+the paragraph below saying what `LATER.md` is for keeps its full force: the
+tripwire is still the tripwire, and only the hand on it changes. Two reasons,
+and the second is why this is an amendment rather than deferred work. Hand
+maintenance has worked throughout, so a writer would be replacing something
+that already does the job. And the entries in it are judgements about scope,
+whether a thing the run wants to build is traceable to a checklist item or is
+creep, which is the kind of judgement the operator should be making; a loop
+ruling on its own scope is ruling on what its own definition of done leaves
+out, which is the drift §1's frozen checklist exists to stop. Nothing in the
+code changed for D5: the operator asked for a spec amendment.
+
 `FINDINGS.md` is empty on a pure build run and is the deliverable on a research
 one. Each entry carries the claim, the evidence, and how the evidence was
 obtained — the last of which is what its receipt verified. A claim without a
@@ -1107,6 +1165,28 @@ a hard line limit and split when it is hit.
 
 **Decision: `~/Projects/llm-backends` is the transport layer. The harness does
 not touch provider handling.**
+
+**Amendment 2026-08-01 (D9).** Source: `DIVERGENCES.md`, row D9. `llm-backends`
+is not this harness's transport seam. The harness drives the provider SDK
+directly: `live_backend.LiveBackend` calls `messages.create` itself and keeps
+its own per-model price table, and on the delegate path `DelegateExecutor`
+parses `claude -p --output-format json` rather than routing through
+`claude_cli_interface`. The reason is the one §16 already records under "Usage
+must be parsed, not inherited": the `claude_cli_interface` path drops the usage
+data this project exists to record, and cost-per-shipped-item is the headline
+metric §12's own gap table names three paragraphs below. So this was a
+defensible choice badly described, and the description is what changes here.
+Exactly two sentences are superseded: the decision above, and "Everything below
+it stays `llm-backends`' problem" beneath the seam block. The gap table, the
+`Turn`/`Response`/`Usage` shape and the ruling that the new code lives in the
+harness rather than upstream all stand as written; the seam was built and is
+right, and only the claim about what lies below `Turn` was wrong. Nor is
+`llm-backends` unused, and nothing here licenses removing it: it still
+constructs the Anthropic client (`_get_anthropic_client`, for its key canon and
+its retry and timeout hardening) and still supplies the API key the live smoke
+reads. It is a provider-plumbing library the harness calls, not the layer
+everything below the seam is delegated to. Nothing in the code changed for D9:
+the operator asked for a spec amendment.
 
 What it already solves, and none of it is worth writing twice:
 
