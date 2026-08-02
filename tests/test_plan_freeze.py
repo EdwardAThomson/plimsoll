@@ -279,7 +279,15 @@ GOOD_ITEMS = {
             "owner": "agent",
             "bears_on": "nothing runs without it",
             "deps": [],
-            "verify": [{"command": "python -c 'import pkg'"}],
+            # A build item's verify needs a negative control since SPEC.md §3's
+            # D13 amendment (2026-08-01), enforced at freeze by
+            # `validate_negative_controls`, so the happy path has to carry one.
+            "verify": [
+                {
+                    "command": "python -c 'import pkg'",
+                    "negative_control": "python -c 'import pkg_absent'",
+                }
+            ],
         },
         {
             "statement": "echo command round-trips",

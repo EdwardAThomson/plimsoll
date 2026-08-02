@@ -444,6 +444,42 @@ Validation before freeze, all fatal:
 > beside `deps:`, written only for the deps that carry one. The `deps:` line
 > keeps the shape shown above.
 
+> **Amendment, 2026-08-02 (second).** Two further freeze-time judgements join
+> the one above. Neither is structural either, and all three are run together
+> by `plan.validate_freeze_judgements`, which raises a single
+> `plan.ChecklistRefused` listing everything wrong with the checklist: PLAN
+> gets one call to produce a checklist, so refusing on the first problem found
+> would cost a whole call per problem.
+>
+> **A verify may not assert on its own item's commit**
+> (`plan.validate_verify_targets`, `plan.VerifyAssertsOwnCommit`). The loop
+> verifies, then stages, then commits, so at verify time the item's commit does
+> not exist and a `<baseline>..HEAD` range cannot contain the work being
+> checked. Frozen, such an item can never pass however correct the work is: run
+> `r_8d33e3b4185c` item `i_c140e5bbe4ac` grepped that range for its own commit
+> message, did its work correctly, failed twice and blocked, which is also the
+> item whose failure the same run's chained checklist propagated to five
+> others. Refused: a git command carrying a `..HEAD` or `...HEAD` range against
+> this worktree. Deliberately allowed: `-C`, `--git-dir` and `--work-tree`,
+> which name another repository (checking that the *parent* repository has
+> gained no harness-authored commits is a real verify this project has used);
+> `git diff HEAD` and `git status`, since at verify time the item's work is
+> present and uncommitted, so the working tree is exactly where to look; ranges
+> ending at `HEAD~1` or `HEAD^`, which name history that already exists; and
+> `git log` with no range.
+>
+> **A `build` item's verify carries a negative control**
+> (`plan.validate_negative_controls`, `plan.MissingNegativeControl`). This is
+> SPEC.md §3's amendment of 2026-08-01 resolving divergence D13, which requires
+> a control on `build` items, leaves it optional on `inquiry` items, and asks
+> for the requirement to be "enforced where the checklist is frozen rather than
+> requested in a prompt". Nothing enforced it until now: `negative_control` has
+> been nullable since the schema was written and PLAN was merely asked for one.
+> Every verify on the item needs one, not one verify per item, since the rule
+> is about each check being able to report failure. `verify_cmd.negative_control`
+> stays nullable in the schema, because inquiry items legitimately omit it and
+> because rows written before this enforcement existed are still true records.
+
 ### `ASSUMPTIONS.md` and `FINDINGS.md`
 
 Renderings of their tables, regenerated whole. Never hand-edited by the loop —
