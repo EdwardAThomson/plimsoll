@@ -161,6 +161,19 @@ def live_verifies(conn: sqlite3.Connection, item_id: str) -> list[sqlite3.Row]:
     ).fetchall()
 
 
+def run_ended_at(conn: sqlite3.Connection, run_id: str) -> int | None:
+    """When this run ended, or ``None`` while it is still going.
+
+    Public because the correction path and the record of it are two different
+    questions and both callers need this one. An amendment is legal after the
+    end; what the amendment may then *do* is not.
+    """
+    row = conn.execute(
+        "SELECT ended_at FROM run WHERE id = ?", (run_id,)
+    ).fetchone()
+    return None if row is None else row[0]
+
+
 def _justifying_finding(
     conn: sqlite3.Connection, run_id: str, finding_id: str, verify_cmd_id: str
 ) -> None:
@@ -353,6 +366,12 @@ def amend_verify(
             # could not tell an evidenced door from the paragraph it replaced.
             "negative_control_exit": control_exit,
             "replacement_exit": replacement_exit,
+            # Also beyond the declared shape, and the whole of what keeps an
+            # after-the-end amendment honest. The ordering in the stream says
+            # it too (this event lands after `run.ended`), but a reader should
+            # not have to reconstruct from timestamps that a correction was
+            # made to a run rather than by it.
+            "after_run_ended": run_ended_at(conn, run_id) is not None,
         },
     )
     return new_id
@@ -378,9 +397,22 @@ def unpark(
     That count is what parked the item, and every one of those failures was
     against a test that no longer gates it. Carried over, the item would park
     again on its first honest failure.
+
+    **Refused once the run has ended**, which is the line between correcting a
+    run's record and rewriting it. Amending a verify after the end adds a row
+    and changes no count: the run still ended with the same items done and this
+    one blocked, and that remains a true statement about a moment that
+    existed. Moving the item to ``ready`` would not. A finished run reporting
+    "9 of 11 complete, 1 ready" describes no moment at all, and the run is not
+    resumable anyway (``cmd_resume`` refuses an ended run), so the transition
+    would buy a false tally and nothing else. The correction is archival there
+    by design: it is the record that was wrong, and the record is what it
+    fixes.
     """
     from plimsoll import queue
 
+    if run_ended_at(conn, run_id) is not None:
+        return False
     state = conn.execute("SELECT state FROM item WHERE id = ?", (item_id,)).fetchone()
     if state is None or state[0] != "blocked":
         return False

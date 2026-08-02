@@ -288,11 +288,41 @@ def test_a_closed_run_accepts_findings_since_amendments_need_them(tmp_path):
     assert len(_findings(tmp_path)) == 1
 
 
-def test_a_finished_run_refuses_findings(tmp_path, capsys):
+def test_a_finished_run_accepts_findings_because_amendments_need_them(tmp_path):
+    """It refused until 2026-08-02, and the refusal made the correction path
+    unreachable on the runs that need it most.
+
+    `amend-verify` is paid for with an established finding of the run whose
+    verify is being replaced. A verify proved wrong after its run ended is
+    proved wrong with evidence gathered after the end, so a refusal here left
+    the reopened door with nothing able to unlock it. The July 33-against-29
+    incident is exactly that shape: a closed run, blocked at the retry limit,
+    the code right and the test wrong, and the proof only available once the
+    run had stopped.
+    """
     _mk_run(tmp_path, ended=True)
-    assert _established(tmp_path) == 1
-    assert "already ended" in capsys.readouterr().err
-    assert _findings(tmp_path) == []
+    assert _established(tmp_path) == 0
+    assert len(_findings(tmp_path)) == 1
+
+
+def test_a_finding_recorded_after_the_run_ended_says_so_in_the_file(tmp_path):
+    """The condition on opening it: the run's history is corrected, not
+    rewritten. A flat list would let the run appear to have known, while it was
+    running, something nobody knew until after it stopped."""
+    _mk_run(tmp_path, ended=True)
+    assert _established(tmp_path) == 0
+    text = (tmp_path / "FINDINGS.md").read_text(encoding="utf-8")
+    assert "- recorded: after the run ended" in text
+
+
+def test_a_finding_of_a_live_run_is_not_marked_as_a_later_correction(tmp_path):
+    """Negative control on the marker. It is derived from `recorded_at`
+    against `run.ended_at`, and a marker that appeared on every finding would
+    say nothing at all."""
+    _mk_run(tmp_path)
+    assert _established(tmp_path) == 0
+    text = (tmp_path / "FINDINGS.md").read_text(encoding="utf-8")
+    assert "after the run ended" not in text
 
 
 def test_without_a_state_database_it_fails_loudly(tmp_path, capsys):
