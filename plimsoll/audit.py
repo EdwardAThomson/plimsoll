@@ -33,6 +33,8 @@ Timestamps are parameters, never clocked here (project convention).
 
 from __future__ import annotations
 
+import fcntl
+import os
 import sqlite3
 import subprocess
 from datetime import UTC, datetime
@@ -113,6 +115,34 @@ def _stamp_time(now: int) -> str:
 # --- the per-item half: DEVLOG append + grep ---------------------------------
 
 
+def _refuse_human_devlog(path: Path) -> RefusingHumanOverwrite:
+    return RefusingHumanOverwrite(
+        f"{path} exists without a valid provenance stamp — human-authored, read-only"
+    )
+
+
+def _read_all(fd: int) -> str:
+    """The whole file from an open descriptor, without reopening it by name.
+
+    Read through the same descriptor the lock is held on, so what is inspected
+    is provably the file that was locked rather than whatever the name points
+    at by the time of a second ``open``.
+    """
+    os.lseek(fd, 0, os.SEEK_SET)
+    chunks = []
+    while chunk := os.read(fd, 65536):
+        chunks.append(chunk)
+    return b"".join(chunks).decode("utf-8")
+
+
+def _write_all(fd: int, text: str) -> None:
+    """``os.write`` is allowed to write short; a half-written entry is a lost
+    entry, and losing entries is the whole point of the lock above."""
+    data = text.encode("utf-8")
+    while data:
+        data = data[os.write(fd, data) :]
+
+
 def append_devlog(
     root: str | Path,
     item_id: str,
@@ -143,25 +173,68 @@ def append_devlog(
     model prose about work already committed, and no table can rebuild it —
     and the ``run_id`` recorded is the run that started the log, not
     necessarily the run appending today.
+
+    **Creating the file is exclusive.** Deciding the file is absent and then
+    writing it whole is a check and an act with a gap between them, and a
+    parallel batch puts three items in that gap: each reads no file, each
+    writes the whole file, and the last one wins. Two items then fail
+    ``devlog_mentions`` and take a ``doc audit`` failure for work they did and
+    recorded correctly. Three threads barriered at this call lost an entry in
+    195 of 200 trials before the lock below existed. Appending to a file that
+    already exists was never at risk, and still is not: ``O_APPEND`` writes to
+    a regular file are atomic, which is why only creation raced.
+
+    The lock is an ``fcntl.flock`` on ``DEVLOG.md`` itself rather than a
+    ``threading`` lock like ``isolation.COMMIT_LOCK``, for two reasons. It
+    holds across the process boundary, and this harness crosses that boundary
+    routinely (``detached.start`` spawns the loop and the watcher, the delegate
+    path spawns a session per item), where a lock in one interpreter's
+    memory means nothing to another interpreter. And it holds *within* a
+    process too, because a flock lives on the open file description: two
+    threads that each ``open`` the file get two descriptions and contend
+    normally. (POSIX record locks, ``fcntl.lockf``, would not: they are held
+    per process and two threads would both believe they held it.) The same
+    mechanism guards the run itself in ``detached.py``. Both properties want a
+    local filesystem, which the SQLite state layer wants anyway.
     """
     body = summary.strip() or "(no summary)"
     entry = f"## {_date(now)} — {item_id} — {statement}\n\n{body}\n\n"
     path = Path(root) / DEVLOG
-    existing = path.read_text(encoding="utf-8") if path.exists() else ""
-    if existing.strip():
+    # Refuse a human's log before opening it for writing at all. The check
+    # that counts is the one under the lock below; this one exists so an
+    # operator's own file is never opened ``O_RDWR`` on the way to being
+    # refused, and so a read-only one raises the refusal rather than
+    # ``PermissionError``.
+    if (existing := path.read_text(encoding="utf-8") if path.exists() else "").strip():
         if parse_stamp(existing) is None:
-            raise RefusingHumanOverwrite(
-                f"{path} exists without a valid provenance stamp — human-authored,"
-                " read-only"
-            )
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(entry)
-        return
-    # Absent or empty: create it stamped. Written whole rather than appended
-    # so a file of stray whitespace cannot displace the stamp from line 1,
-    # where the parser requires it.
-    stamp = render_stamp(run_id, _stamp_time(now), regenerable=False)
-    path.write_text(stamp + "\n" + entry, encoding="utf-8")
+            raise _refuse_human_devlog(path)
+    # ``O_CREAT`` without ``O_EXCL``: absent and present are both ordinary
+    # here, and the file has to exist to be locked. Exclusivity comes from the
+    # flock, which every writer takes before it looks, so the check and the
+    # write are one act.
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        existing = _read_all(fd)
+        if existing.strip():
+            # A file the winner of the creation race made, or one an earlier
+            # run left. Either way it is stamped or it is not ours.
+            if parse_stamp(existing) is None:
+                raise _refuse_human_devlog(path)
+            os.lseek(fd, 0, os.SEEK_END)
+            _write_all(fd, entry)
+            return
+        # Absent or empty: create it stamped. Written whole rather than
+        # appended so a file of stray whitespace cannot displace the stamp
+        # from line 1, where the parser requires it.
+        stamp = render_stamp(run_id, _stamp_time(now), regenerable=False)
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        _write_all(fd, stamp + "\n" + entry)
+    finally:
+        # Closing the descriptor releases the flock; there is no unlock path
+        # that can be skipped by an exception.
+        os.close(fd)
 
 
 def devlog_mentions(root: str | Path, item_id: str) -> bool:
