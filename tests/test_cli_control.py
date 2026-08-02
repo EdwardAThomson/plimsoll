@@ -67,6 +67,26 @@ def _dead_pid(root) -> int:
     return proc.pid
 
 
+@pytest.fixture(autouse=True)
+def spawned_watchers(monkeypatch):
+    """`resume` now starts a watcher; record the call instead of spawning one.
+
+    Autouse and module-wide because a real watcher child here would be a
+    process this file neither kills nor waits for, and one polling a pid that
+    is not its loop could outlive the whole suite. Its actual spawning is
+    tested in `test_watcher_spawn.py`, where every child has a bounded life
+    and a guaranteed kill; what this file asserts is only that `resume` asks
+    for one.
+    """
+    calls: list[tuple] = []
+    monkeypatch.setattr(
+        detached,
+        "start_watcher",
+        lambda root, run_id, **kw: calls.append((root, run_id, kw)) or 4243,
+    )
+    return calls
+
+
 # --- pause / stop -------------------------------------------------------------
 
 
@@ -146,6 +166,19 @@ def test_resume_takes_executor_and_model_from_the_run_row(tmp_path, monkeypatch)
     assert seen["executor"] == "loop"
     assert seen["model"] == "claude-opus-5"
     assert seen["backend"] == "live"
+
+
+def test_resume_watches_the_loop_it_restarts(tmp_path, monkeypatch, spawned_watchers):
+    """A resumed run is as unattended as a detached one, and it is usually
+    resumed *from* a halt (run r_8d33e3b4185c), so it is the last run that
+    should be left with nobody watching it."""
+    _mk_run(tmp_path)
+    monkeypatch.setattr(detached, "start", lambda root, **kw: 4242)
+    assert main(["resume", str(tmp_path)]) == 0
+    assert len(spawned_watchers) == 1
+    root, run_id, kwargs = spawned_watchers[0]
+    assert run_id == RUN_ID
+    assert kwargs["until_pid"] == 4242, "the watcher must stop when this loop does"
 
 
 def test_resume_discards_a_pending_pause_and_says_which(tmp_path, monkeypatch, capsys):

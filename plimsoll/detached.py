@@ -26,6 +26,19 @@ is absolute, per the core-plan #16b supervisor lesson (a unit that resolves
 binaries against a login PATH reports active while finding nothing). The
 process boundary is the one place wall-clock time is legitimately read;
 ``lifecycle.run_loop`` itself stays parameterized on ``now``.
+
+``start_watcher`` spawns the #17 watcher beside that child, by the same
+conventions (absolute interpreter, new session, stdio appended to a log
+under ``.plimsoll/``), so an unattended run is supervised by default rather
+than on the operator remembering. Two rules govern it, both from the
+incident that made it necessary and its opposite. It never prevents the run:
+a spawn failure is reported and returns ``None``, because a supervisor that
+takes the workload down with it is worse than no supervisor. And it never
+outlives the run: the loop's pid goes to ``--until-pid`` (see
+``watcher.main``), since a run can end without ever writing ``run.ended``.
+It is also never given the lock fd (``Popen`` closes what it is not handed),
+because the flock must live exactly as long as the loop, and a watcher
+holding a copy would refuse the next ``start`` after the loop had died.
 """
 
 from __future__ import annotations
@@ -51,6 +64,7 @@ from plimsoll.turn import Backend
 PID_FILENAME = "run.pid"
 LOCK_FILENAME = "run.lock"
 LOG_FILENAME = "run.log"
+WATCHER_LOG_FILENAME = "watcher.log"
 
 
 class AlreadyRunning(lifecycle.LifecycleError):
@@ -71,6 +85,18 @@ def lock_path(root: str | Path) -> Path:
 def log_path(root: str | Path) -> Path:
     """The detached loop's stdout/stderr, appended across restarts."""
     return state_dir(root) / LOG_FILENAME
+
+
+def watcher_log_path(root: str | Path) -> Path:
+    """The watcher child's stdout/stderr: its own file, not the loop's.
+
+    Separate because the two answer different questions and are read at
+    different times: ``run.log`` is what the run did, ``watcher.log`` is
+    whether anything was watching it and what its delivery did. Alerts
+    themselves go to ``.plimsoll/alerts.jsonl`` (``watcher.alerts_path``),
+    which stays parseable precisely by not being this file.
+    """
+    return state_dir(root) / WATCHER_LOG_FILENAME
 
 
 # --- start ------------------------------------------------------------------
@@ -190,6 +216,109 @@ def start(
         # failure this same close releases it.
         os.close(lock_fd)
     pid_path(root).write_text(f"{proc.pid}\n", encoding="utf-8")
+    return proc.pid
+
+
+# --- the watcher beside the loop (core-plan #17) ----------------------------
+
+
+def watcher_argv(
+    root: str | Path,
+    run_id: str,
+    *,
+    notify_cmd: str | None = None,
+    until_pid: int | None = None,
+    interval_s: float | None = None,
+    ttl_s: float | None = None,
+) -> list[str]:
+    """The watcher child's argv, built here beside ``child_argv``.
+
+    One place for both, deliberately: they share the ``sys.executable``
+    absolute-interpreter rule (#16b) and the ``-m plimsoll.<module>`` entry,
+    so a correction to how a child is invoked applies to the watcher without
+    anybody having to remember it exists.
+
+    ``--alert-log`` is left off: ``watcher.main`` already defaults it to the
+    watched root's ``.plimsoll/alerts.jsonl``, and naming it here would be a
+    second copy of that default, free to drift from the first.
+    """
+    argv = [
+        sys.executable,
+        "-m",
+        "plimsoll.watcher",
+        str(Path(root).resolve()),
+        "--run-id",
+        run_id,
+    ]
+    if notify_cmd is not None:
+        argv += ["--notify-cmd", notify_cmd]
+    if until_pid is not None:
+        argv += ["--until-pid", str(until_pid)]
+    if interval_s is not None:
+        argv += ["--interval-s", str(interval_s)]
+    if ttl_s is not None:
+        argv += ["--ttl-s", str(ttl_s)]
+    return argv
+
+
+def start_watcher(
+    root: str | Path,
+    run_id: str,
+    *,
+    notify_cmd: str | None = None,
+    until_pid: int | None = None,
+    interval_s: float | None = None,
+    ttl_s: float | None = None,
+    env: dict[str, str] | None = None,
+) -> int | None:
+    """Spawn the watcher beside a detached loop; return its pid, or ``None``.
+
+    Never raises, and that is the point rather than defensiveness. The run is
+    already started by the time this is called, and a supervisor that can
+    take the workload down with it is worse than no supervisor: any failure
+    here is reported on stderr and the run carries on unwatched, which is
+    strictly what every run before this did.
+
+    Spawned exactly as the loop child is (absolute interpreter, new session
+    so no terminal's SIGHUP reaches it, stdio appended to a log under
+    ``.plimsoll/``), with one difference: no ``pass_fds``. The run lock must
+    live for exactly the loop's lifetime, and a watcher holding an inherited
+    copy of that fd would keep refusing ``start`` after the loop had died.
+    """
+    root = Path(root)
+    try:
+        ensure_state_dir(state_dir(root))
+        log_fd = os.open(
+            watcher_log_path(root), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644
+        )
+        try:
+            proc = subprocess.Popen(
+                watcher_argv(
+                    root,
+                    run_id,
+                    notify_cmd=notify_cmd,
+                    until_pid=until_pid,
+                    interval_s=interval_s,
+                    ttl_s=ttl_s,
+                ),
+                cwd=root,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fd,
+                stderr=log_fd,
+                start_new_session=True,
+                env=safety.agent_env(env),
+            )
+        finally:
+            os.close(log_fd)
+    except Exception as exc:  # noqa: BLE001 - reported, never propagated
+        print(
+            f"harness: watcher not started ({exc}); the run continues, but"
+            " nothing will alert you if it halts. Start one by hand with:"
+            f"\n  {sys.executable} -m plimsoll.watcher {root} --run-id {run_id}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
     return proc.pid
 
 
