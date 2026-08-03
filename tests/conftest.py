@@ -5,9 +5,9 @@ narrows a batch to what there is memory for, which is right for a run and
 fatal for a test. `isolation.parallel_batch` returns `[]` rather than a batch
 of one, so on a box with less than about 2560 MiB available every test whose
 subject is *two items running at once* stops running two items, and stops
-being about anything. Fourteen tests across five files are in that position;
-a full-suite run with the probe forced to 1200 MiB fails eleven of them
-outright and lets three others pass while proving nothing.
+being about anything. A full-suite run with the probe forced to report
+1200 MiB fails fourteen tests across five files for that one reason, and
+leaves a further two passing while proving less than they say.
 
 That is an environmental precondition, and the tests that need it should pin
 it rather than hope for it. `pinned_capacity` is that pin: it fixes the
@@ -53,21 +53,6 @@ def roomy_reading() -> capacity.Capacity:
     )
 
 
-def starved_reading(available_mb: int = 1200) -> capacity.Capacity:
-    """The reading that reproduces the flake: too little for two workers.
-
-    1200 MiB is the figure `ROADMAP.md` item 5 names, and it is below
-    ``WORKER_MEMORY_MB + HEADROOM_MB``, so `affordable_workers` allows one
-    worker and `parallel_batch` returns nothing at all.
-    """
-    return capacity.Capacity(
-        available_mb=available_mb,
-        source="a starved machine, forced by tests/conftest.py",
-        cpus=4.0,
-        cpu_source="a starved machine, forced by tests/conftest.py",
-    )
-
-
 @pytest.fixture
 def pinned_capacity(monkeypatch) -> capacity.Capacity:
     """Pin the memory reading a dispatch will take, and return it.
@@ -79,13 +64,5 @@ def pinned_capacity(monkeypatch) -> capacity.Capacity:
     so the arithmetic under test is still the harness's own.
     """
     reading = roomy_reading()
-    monkeypatch.setattr(capacity, "probe", lambda: reading)
-    return reading
-
-
-@pytest.fixture
-def starved_capacity(monkeypatch) -> capacity.Capacity:
-    """The opposite pin, for the controls: a machine with room for one."""
-    reading = starved_reading()
     monkeypatch.setattr(capacity, "probe", lambda: reading)
     return reading

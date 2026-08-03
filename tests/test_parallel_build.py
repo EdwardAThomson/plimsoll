@@ -293,9 +293,9 @@ def test_pinned_capacity_control_a_starved_machine_narrows_it_to_nothing(
     without failing. Forced here so that reading is a fact of the suite rather
     than a paragraph in a document.
 
-    Patched inline rather than through the `starved_capacity` fixture, because
-    this file's autouse pin patches the same attribute and which of two
-    fixtures won would be invisible at the point it mattered.
+    Patched inline rather than through a second fixture, because this file's
+    autouse pin patches the same attribute and which of two fixtures won would
+    be invisible at the point it mattered.
     """
     from plimsoll import capacity
 
