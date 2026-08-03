@@ -688,9 +688,10 @@ def _roll_back_landing(att: ItemAttempt, root: Path, outcome: str | None) -> Non
 
     The rollback half is LATER.md's "a serial item's rejected diff is left in
     the tree for the next item to commit", which stage 2 closed inside a batch
-    and only there. It is the same defect on both paths and now the same three
-    lines: an item applied its diff into the run root, did not earn a commit,
-    and left it behind. On the serial path the next item's ``git add -A`` takes
+    and only there. It is the same defect on both paths and now the same
+    function: an item applied its diff into the run root, did not earn a
+    commit, and left it behind. On the serial path the next item's
+    ``git add -A`` takes
     it, so one item's rejected or parked work is committed under another
     item's name with that item's receipt attesting to a tree it did not
     produce. Run ``r_d8fd827fa511`` parked three items and left six files
@@ -711,14 +712,13 @@ def _roll_back_landing(att: ItemAttempt, root: Path, outcome: str | None) -> Non
     (SPEC.md §4). It returns from the work phase, where ``att.landed_from`` is
     never set, so it does not reach here.
     """
-    # The exact inverse of the landing, not a reset to HEAD. `reset_worktree`
-    # is `git reset --hard` plus `git clean -fd`, and the run root can hold
-    # files no commit has and this item did not write: an operator's own
-    # BLOCKED.md is the live example, and `audit._append_blocked` puts
-    # doc-audit findings in one. Reverting precisely what this attempt put
-    # here cannot reach them. The reverse patch is computed against the tree
-    # as it stands, so by construction it applies; the fallback exists only
-    # because raising out of a `finally` would swallow the item's outcome.
+    # The exact inverse of the landing, not a reset to HEAD, so that files the
+    # run root legitimately holds and this item did not write are out of
+    # reach. The reverse patch is computed against the tree as it stands, so
+    # by construction it applies; the fallback exists only because raising out
+    # of a `finally` would swallow the item's outcome. `reset_worktree` is
+    # also what runs when there was no isolated landing to invert, which is a
+    # parallel item writing straight into the run root.
     try:
         if att.landed_from is None:
             reset_worktree(root)
