@@ -932,6 +932,65 @@ def landing_line(conn: sqlite3.Connection, run_id: str) -> str | None:
     )
 
 
+def narrowings(conn: sqlite3.Connection, run_id: str) -> list[dict]:
+    """Every batch narrowing this run recorded, oldest first.
+
+    Read off the ``narrowing`` field on the ``loop.heartbeat`` events
+    `isolation._record_narrowing` writes, matched on the field's presence and
+    never on anything else the beat carries, which is the rule ``landing`` is
+    read by. Ordinary beats have no such key and are skipped.
+    """
+    found = []
+    for (data,) in conn.execute(
+        "SELECT data FROM event WHERE run_id = ? AND type = 'loop.heartbeat'"
+        " ORDER BY seq",
+        (run_id,),
+    ):
+        narrowing = json.loads(data).get("narrowing")
+        if isinstance(narrowing, dict):
+            found.append(narrowing)
+    return found
+
+
+_BOUND_NAMES = {
+    "operator": "--max-parallel",
+    "capacity": "the machine's free memory",
+    "both": "--max-parallel and the machine's free memory",
+}
+
+
+def narrowing_line(conn: sqlite3.Connection, run_id: str) -> str | None:
+    """What the two bounds did to this run's batches, or None if nothing did.
+
+    Silent when no batch was ever cut, for `landing_line`'s reason: absence is
+    the signal, and a structural zero printed every run teaches an operator to
+    read past the line that matters.
+
+    The line leads with the narrowings to a single worker, because that is the
+    one an operator misreads. A batch cut from four to two still ran in
+    parallel and reads as one; a batch cut to one ran serially and reads as a
+    run that never had parallel work in it at all.
+    """
+    recorded = narrowings(conn, run_id)
+    if not recorded:
+        return None
+    serial = [n for n in recorded if n.get("workers") == 1]
+    bounds_seen = sorted({str(n.get("bound")) for n in recorded})
+    named = ", ".join(_BOUND_NAMES.get(b, b) for b in bounds_seen)
+    line = f"batch narrowing: {len(recorded)} batch(es) cut by {named}"
+    if serial:
+        worst = serial[-1]
+        line += (
+            f"; {len(serial)} of them to a single worker, so"
+            f" {worst.get('eligible')} items that could have run together ran"
+            " one at a time"
+        )
+    reasons = [n.get("reason") for n in recorded if n.get("reason")]
+    if reasons:
+        line += f" (last reading: {reasons[-1]})"
+    return line
+
+
 def _stale_suffix(state: str, alive: bool | None) -> str:
     """Mark a live-sounding state that no live process stands behind."""
     if alive is False and state in _LIVE_STATES:
@@ -1026,6 +1085,9 @@ def _render_closed(
     landings = landing_line(conn, run_id)
     if landings is not None:
         lines.append(landings)
+    narrowed = narrowing_line(conn, run_id)
+    if narrowed is not None:
+        lines.append(narrowed)
     lines.append("")
 
     lines.extend(_last_commit_lines(git_root))
@@ -1113,6 +1175,9 @@ def _render_open(
     landings = landing_line(conn, run_id)
     if landings is not None:
         lines.append(f"  {landings}")
+    narrowed = narrowing_line(conn, run_id)
+    if narrowed is not None:
+        lines.append(f"  {narrowed}")
     lines.append("")
 
     tallies = [f"{len(established)} established", f"{len(ruled_out)} ruled out"]

@@ -89,6 +89,7 @@ item is allowed to touch.
 
 from __future__ import annotations
 
+import os
 import shutil
 import sqlite3
 import sys
@@ -96,7 +97,8 @@ import threading
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
-from plimsoll import assumptions, audit, blocked, capacity, db, findings
+from plimsoll import assumptions, audit, blocked, capacity, db, events, findings
+from plimsoll.events import append_event
 
 
 def log(message: str) -> None:
@@ -370,8 +372,92 @@ def scope_of(conn: sqlite3.Connection, root: str | Path, item_id: str) -> Path |
     return part_dir(root, item_id)
 
 
+def _events_file(conn: sqlite3.Connection) -> Path | None:
+    """Where this connection's run writes its event stream, or None.
+
+    `parallel_batch` is called by `lifecycle.run_loop` with the connection and
+    the run id and nothing else, and the narrowing has to be recorded from
+    inside it, where the two bounds actually meet. Rather than thread a path
+    down through a caller this module does not own, the file is derived the
+    way `db.reconnect` derives the database: the state dir holds both, so the
+    events file is the database file's neighbour.
+
+    ``None`` for an in-memory database, which has no state dir and therefore
+    no stream to append to. Nothing in a run reaches here that way.
+    """
+    row = conn.execute("PRAGMA database_list").fetchone()
+    filename = row[2] if row else ""
+    return Path(filename).with_name(events.EVENTS_FILENAME) if filename else None
+
+
+def _record_narrowing(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    eligible: int,
+    workers: int,
+    limit: int,
+    reason: str | None,
+) -> None:
+    """Write down that a batch was cut, by which bound, and to what.
+
+    Until this existed the narrowing was a line on stderr and nothing else. A
+    reader of a finished run could see from the run-start capacity pin that a
+    run *could* have been narrowed and never that it *was*, and the two bounds
+    that can cut a batch are not the same fact: ``--max-parallel`` is the
+    operator's ceiling and `capacity.affordable_workers` is the machine's, and
+    an operator who cannot tell them apart cannot act on either. It matters
+    most at ``workers`` of 1, where the batch is dropped and the items run one
+    at a time: a parallel run that quietly went serial is otherwise
+    indistinguishable from a run that had no parallel items, which is exactly
+    the condition PARALLEL-BUILD.md's M1 flake fires under.
+
+    **It rides ``loop.heartbeat``, on a field.** The ``type`` CHECK is
+    generated from ``db.EVENT_TYPES``, so a new type is a migration; SCHEMA.md
+    §3 has taken the field route three times already (``plan.frozen``'s
+    ``growth``, ``run.started``'s ``capacity``, ``item.state_changed``'s
+    ``landing``). The carrier is the right one rather than merely the
+    available one: the loop already beats at every control poll, the item
+    boundary included, and a batch is dispatched at that same boundary, so
+    this is the loop saying what it decided where it was already saying it was
+    alive. The pid is the loop's own, so the beat is a true beat and the
+    liveness readers (`detached.last_heartbeat`, `progress`) take it as one.
+
+    Absent means not narrowed. Nothing is written when the batch got every
+    eligible item, so the silence stays worth reading.
+    """
+    path = _events_file(conn)
+    if path is None:
+        return
+    if reason is None:
+        bound = "operator"
+    elif eligible > limit:
+        bound = "both"
+    else:
+        bound = "capacity"
+    append_event(
+        conn,
+        path,
+        run_id,
+        "loop.heartbeat",
+        data={
+            "pid": os.getpid(),
+            "narrowing": {
+                "eligible": eligible,
+                "workers": workers,
+                "bound": bound,
+                "limit": limit,
+                "reason": reason,
+            },
+        },
+    )
+
+
 def parallel_batch(
-    conn: sqlite3.Connection, run_id: str, *, limit: int = DEFAULT_MAX_PARALLEL
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    limit: int = DEFAULT_MAX_PARALLEL,
 ) -> list[str]:
     """Ready items that may run together, or [] if the next one may not.
 
@@ -394,6 +480,12 @@ def parallel_batch(
     against an inquiry item's work, which has nowhere else to happen. So the
     two kinds take separate batches, one after the other, and the queue's
     ordinal order decides which goes first.
+
+    **Every cut is recorded** (`_record_narrowing`), not only the one that gets
+    logged: the eligible run is counted whole, before either bound is applied,
+    because "how many could have run together" is the number both bounds are
+    read against and it is not recoverable afterwards from the batch that came
+    out. A batch that lost nothing writes nothing.
     """
     if sqlite3.threadsafety < 3:
         # The batch shares one connection across threads. CPython ships
@@ -407,7 +499,7 @@ def parallel_batch(
         " FROM item i WHERE i.run_id = ? AND i.state = 'ready' ORDER BY i.ordinal",
         (run_id,),
     ).fetchall()
-    batch: list[str] = []
+    eligible: list[str] = []
     head_kind: str | None = None
     for item_id, parallel, kind, has_scope in rows:
         if not _eligible(parallel, kind, bool(has_scope)):
@@ -416,21 +508,39 @@ def parallel_batch(
             head_kind = kind
         elif kind != head_kind:
             break
-        batch.append(item_id)
-        if len(batch) >= limit:
-            break
-    if len(batch) <= 1:
-        return []
-    # `limit` counts items; the machine counts megabytes. Nothing in this
-    # harness asked what the machine had until 2026-08-01, so an operator
-    # passing --max-parallel 8 on a small box would get eight `claude -p`
-    # sessions and find out from the OOM killer. Narrowed rather than refused:
-    # capacity.affordable_workers never returns zero, because declining to run
-    # anything is an outage rather than a safeguard.
-    allowed, reason = capacity.affordable_workers(len(batch))
-    if reason is not None:
-        log(f"narrowing the batch to {allowed}: {reason}")
-    return batch[:allowed] if allowed > 1 else []
+        eligible.append(item_id)
+    # The operator's bound, applied to the whole eligible run rather than
+    # stopping the scan at it, so the count the machine's bound is recorded
+    # against is what the planner authored and not what --max-parallel left.
+    wanted = eligible[:limit]
+    reason: str | None = None
+    batch: list[str] = []
+    if len(wanted) > 1:
+        # `limit` counts items; the machine counts megabytes. Nothing in this
+        # harness asked what the machine had until 2026-08-01, so an operator
+        # passing --max-parallel 8 on a small box would get eight `claude -p`
+        # sessions and find out from the OOM killer. Narrowed rather than
+        # refused: capacity.affordable_workers never returns zero, because
+        # declining to run anything is an outage rather than a safeguard.
+        allowed, reason = capacity.affordable_workers(len(wanted))
+        if reason is not None:
+            log(f"narrowing the batch to {allowed}: {reason}")
+        batch = wanted[:allowed] if allowed > 1 else []
+    # One item dispatched alone is one worker, whether it got there by a bound
+    # or by being the only thing ready, so that is what is recorded: the batch
+    # is dropped and the caller runs it serially, which is a narrowing to 1 and
+    # not an absence of parallelism.
+    workers = len(batch) or 1
+    if len(eligible) > 1 and workers < len(eligible):
+        _record_narrowing(
+            conn,
+            run_id,
+            eligible=len(eligible),
+            workers=workers,
+            limit=limit,
+            reason=reason,
+        )
+    return batch
 
 
 # How often a worker waiting at the barrier proves it is alive, in seconds.

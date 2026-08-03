@@ -10,12 +10,17 @@ the run did not do, or is told nothing about something it did.
   `verify.suspect` and pointed an operator at a check that never executed.
   Stage 3 keeps the sentence out of the retry *prompt* by rendering
   `_conflict_block` instead; the event was what remained.
-The second half of the item, batch narrowing, lands in the commit after this
-one and its tests join this file there.
+- **A narrowed batch was stderr and nothing else.** `isolation` logged
+  "narrowing the batch to N" and no record survived the run, so a parallel run
+  that quietly ran at one worker was indistinguishable from a run that had no
+  parallel items in it.
 
-The fix rides an existing field on an existing event type, because the ``type``
-CHECK is generated from ``db.EVENT_TYPES`` and a new one is a migration: it
-reads the ``landing`` field already on the ``verifying`` to ``failed`` edge.
+Both fixes ride existing fields and existing event types, because the ``type``
+CHECK is generated from ``db.EVENT_TYPES`` and a new one is a migration. The
+suspect fix reads the ``landing`` field already on the ``verifying`` to
+``failed`` edge; the narrowing fix puts a ``narrowing`` field on
+``loop.heartbeat``, which is the beat the loop already emits at the boundary
+where a batch is dispatched.
 
 Every test that can start from a real caller does: `lifecycle.run_loop` or
 `loop.run_item`, a real git repository, a real refused ``git apply``, a real
@@ -25,9 +30,10 @@ with no parallel items at all, when an item's own step wrote at the run root
 and the landing patch then added a path that was already there (its F-73).
 
 ``-k "suspect and control"`` selects the one control that proves the heuristic
-still fires when it should. It matters more than the fix: this project has
-already shipped instruments that went quiet, and a signal that never fires
-costs more than one that fires wrongly.
+still fires when it should, and ``-k "narrowing and control"`` the one that
+proves an unnarrowed batch writes nothing. Those two matter more than the
+fixes: this project has already shipped instruments that went quiet, and a
+signal that never fires costs more than one that fires wrongly.
 """
 
 from __future__ import annotations
@@ -39,7 +45,7 @@ from pathlib import Path
 
 import pytest
 
-from plimsoll import lifecycle, loop, queue
+from plimsoll import capacity, isolation, lifecycle, loop, progress, queue
 from plimsoll.db import open_db
 from plimsoll.events import events_path, read_events
 from plimsoll.faux_backend import FauxBackend, tool_call_response
@@ -401,3 +407,124 @@ def test_the_landing_is_correlated_to_its_own_attempt_and_no_other(repo, db):
     # different reason too: the failed attempts and the failed edges are the
     # same three rows only because nothing halted.
     assert len(_errors(conn, item)) == 3
+
+
+# --- batch narrowing: the record that was only ever a line on stderr ---------
+
+
+def _narrowings(path) -> list[dict]:
+    return [
+        event["data"]["narrowing"]
+        for event in _events_of(path, "loop.heartbeat")
+        if "narrowing" in event["data"]
+    ]
+
+
+def _forced_capacity(monkeypatch, available_mb: int | None) -> None:
+    monkeypatch.setattr(
+        capacity, "probe", lambda: capacity.Capacity(available_mb, "test probe")
+    )
+
+
+def test_a_run_narrowed_to_one_worker_says_so_where_a_reader_will_find_it(
+    repo, db, monkeypatch
+):
+    """The condition ROADMAP.md item 5's M1 flake fires under, recorded.
+
+    Two parallel build items, ``--max-parallel 2``, and a machine reporting
+    1200 MiB free: `capacity.affordable_workers` allows one worker, the batch
+    is dropped and both items run serially. The run still finishes, both items
+    still tick, and until this existed the only difference between that run and
+    a run with no parallel items in it was a line on stderr that nobody kept.
+
+    Driven from `lifecycle.run_loop`, so the narrowing is the one the real
+    dispatch took rather than one a test asked for.
+    """
+    conn, path = db
+    _forced_capacity(monkeypatch, 1200)
+    a, b = _ids(2)
+    _mk_item(conn, a, ordinal=0, verify="test -f alpha.py", scope=("alpha.py",), parallel=1)
+    _mk_item(conn, b, ordinal=1, verify="test -f beta.py", scope=("beta.py",), parallel=1)
+    _freeze(conn)
+
+    def writes(name: str):
+        return lambda tree: (tree / name).write_text(f"{name} = 1\n", encoding="utf-8")
+
+    state = _drive(
+        conn, path, repo, _Executor({a: writes("alpha.py"), b: writes("beta.py")}),
+        max_parallel=2,
+    )
+
+    assert state == "goal_verified"
+    recorded = _narrowings(path)
+    assert recorded, "a run that went serial under a capacity bound recorded nothing"
+    first = recorded[0]
+    assert first["workers"] == 1
+    assert first["eligible"] == 2
+    assert first["bound"] == "capacity"
+    assert first["limit"] == 2
+    assert "1200 MiB available" in first["reason"]
+    # And the operator's report says it, rather than leaving it in the stream.
+    line = progress.narrowing_line(conn, RUN_ID)
+    assert line is not None
+    assert "single worker" in line and "the machine's free memory" in line
+
+
+def test_narrowing_names_which_of_the_two_bounds_cut_the_batch(db, monkeypatch):
+    """Three eligible items, three different narrowings, three different names.
+
+    ``--max-parallel`` is the operator's ceiling and `capacity.affordable_workers`
+    is the machine's, they compose by taking the smaller, and a reader who
+    cannot tell which one cut cannot act on either: one is a flag they chose
+    and the other is a box that is too small. The count they are recorded
+    against is the whole eligible run, which is not recoverable from the batch
+    that came out.
+    """
+    conn, path = db
+    for n, iid in enumerate(_ids(3)):
+        _mk_item(conn, iid, ordinal=n, verify="true", scope=(f"{iid}.py",), parallel=1)
+    _freeze(conn)
+
+    _forced_capacity(monkeypatch, 64_000)
+    assert len(isolation.parallel_batch(conn, RUN_ID, limit=2)) == 2
+    _forced_capacity(monkeypatch, 1200)
+    assert isolation.parallel_batch(conn, RUN_ID, limit=4) == []
+    assert len(isolation.parallel_batch(conn, RUN_ID, limit=2)) == 0
+
+    operator, machine, both = _narrowings(path)
+    assert (operator["bound"], operator["workers"], operator["limit"]) == ("operator", 2, 2)
+    assert operator["eligible"] == 3 and operator["reason"] is None
+    assert (machine["bound"], machine["workers"], machine["limit"]) == ("capacity", 1, 4)
+    assert (both["bound"], both["workers"], both["limit"]) == ("both", 1, 2)
+    assert both["eligible"] == 3
+
+
+def test_a_narrowing_that_did_not_happen_records_nothing_control(db, monkeypatch):
+    """THE CONTROL, and the reason the record is worth reading at all.
+
+    A batch that got every eligible item writes no ``narrowing``, so its
+    absence keeps meaning "nothing was cut" rather than "nobody looked". The
+    same for a single ready item, which is not a narrowed batch but the
+    ordinary serial case and would otherwise report a narrowing to one worker
+    on every serial run in the project.
+
+    ``loop.heartbeat`` is asserted on directly rather than through the field,
+    because riding an existing type is only safe if the beats that are not
+    about narrowing stay silent about it.
+    """
+    conn, path = db
+    _forced_capacity(monkeypatch, 64_000)
+    a, b = _ids(2)
+    _mk_item(conn, a, ordinal=0, verify="true", scope=("a.py",), parallel=1)
+    _mk_item(conn, b, ordinal=1, verify="true", scope=("b.py",), parallel=1)
+    _freeze(conn)
+
+    assert len(isolation.parallel_batch(conn, RUN_ID, limit=4)) == 2
+    assert _narrowings(path) == []
+    assert _events_of(path, "loop.heartbeat") == []
+
+    with conn:
+        conn.execute("UPDATE item SET state = 'done' WHERE id = ?", (b,))
+    assert isolation.parallel_batch(conn, RUN_ID, limit=4) == []
+    assert _narrowings(path) == []
+    assert progress.narrowing_line(conn, RUN_ID) is None
