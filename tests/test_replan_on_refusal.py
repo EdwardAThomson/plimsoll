@@ -539,7 +539,7 @@ class TestWhatMustNotHappen:
         finally:
             conn.close()
         assert len(excinfo.value.problems) == 3
-        assert "3 of 3 freeze checks failed" in str(excinfo.value)
+        assert "3 of 4 freeze checks failed" in str(excinfo.value)
         # And the refusal that comes back is the last one, unaltered: the
         # caller reports what the checklist actually failed, not a summary of
         # three attempts that would name none of them.

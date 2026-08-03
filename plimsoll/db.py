@@ -28,7 +28,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 
 STATE_DIR = ".plimsoll"
 # Run roots created before the tool was named carry `.harness/`. They are read
@@ -669,6 +669,64 @@ CREATE TABLE devlog (                    -- DEVLOG.md is a rendering
 CREATE INDEX idx_devlog_item_id ON devlog(item_id);
 """
 
+# Schema v19: a checklist may declare a per-run document assembled from parts.
+#
+# PARALLEL-BUILD.md stage 4. v18 did the harness's own documents; this does the
+# ones a checklist invents. Measured over six runs by `scripts/commutability.py`:
+# 10 of 173 pairs of build items collide in code and 62 of 173 once shared
+# documents are counted, and on the fixrun 36 of the 39 colliding pairs were one
+# file, `DIVERGENCES.md`, which the checklist had told every item to append a row
+# to. Three independent runs show the same shape on three different documents
+# (`COVERAGE.md`, `RULED_OUT.md`, `COMPARISON.md`), so it is a property of the
+# instruction "every item appends to one file" rather than of one checklist.
+#
+# The answer is v18's, generalised from a fixed table to a declared document:
+# each contributing item writes only its own fragment, at
+# `parts/<item_id>/<document>`, and the harness renders the whole document from
+# the fragments at the landing barrier. Two items that never edit the same file
+# cannot collide, so the class disappears rather than being reconciled.
+#
+# A side table keyed by item, never a column on `item` and never a run-level
+# table, for the reason `item_scope` is one (SCHEMA.md §1): the declaration is
+# per item, it is part of the frozen checklist, and it carries the same three
+# freeze triggers so it is immutable with the rest of it. Keying by item also
+# means the contributing set needs no second statement anywhere (declaring is
+# contributing), and the assembly order is `item.ordinal`, which is already the
+# order the checklist and the landing barrier run in.
+#
+# No event-table rebuild: this adds no event type. A document is assembled at
+# the same point in `loop._land_phase` that records the DEVLOG entry, inside the
+# item's own commit, and `commit.made` already carries that.
+_DDL_V19 = """
+CREATE TABLE item_assembly (
+  item_id  TEXT NOT NULL REFERENCES item(id),
+  document TEXT NOT NULL,                -- run-root-relative POSIX path
+  PRIMARY KEY (item_id, document)
+);
+CREATE INDEX idx_item_assembly_item_id ON item_assembly(item_id);
+
+CREATE TRIGGER trg_item_assembly_frozen_no_insert
+BEFORE INSERT ON item_assembly
+WHEN EXISTS (SELECT 1 FROM item WHERE id = NEW.item_id AND frozen = 1)
+BEGIN
+  SELECT RAISE(ABORT, 'checklist frozen: assembly is immutable');
+END;
+
+CREATE TRIGGER trg_item_assembly_frozen_no_update
+BEFORE UPDATE ON item_assembly
+WHEN EXISTS (SELECT 1 FROM item WHERE id = OLD.item_id AND frozen = 1)
+BEGIN
+  SELECT RAISE(ABORT, 'checklist frozen: assembly is immutable');
+END;
+
+CREATE TRIGGER trg_item_assembly_frozen_no_delete
+BEFORE DELETE ON item_assembly
+WHEN EXISTS (SELECT 1 FROM item WHERE id = OLD.item_id AND frozen = 1)
+BEGIN
+  SELECT RAISE(ABORT, 'checklist frozen: assembly is immutable');
+END;
+"""
+
 _MIGRATIONS: dict[int, str] = {
     1: _DDL_V1,
     2: _DDL_V2,
@@ -688,6 +746,7 @@ _MIGRATIONS: dict[int, str] = {
     16: _DDL_V16,
     17: _DDL_V17,
     18: _DDL_V18,
+    19: _DDL_V19,
 }
 
 TABLES = (
