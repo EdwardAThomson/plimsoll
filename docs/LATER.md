@@ -530,6 +530,16 @@ gap is now silent again by deliberate choice rather than by oversight.
 > commit the file rides in. `FINDINGS.md` was already a rendering of its own
 > table and is unaffected either way.
 
+> **2026-08-03: the run root's own documents no longer break an item's landing.**
+> `repo.reconciled_base` concedes a path to the run root's copy on two grounds:
+> the run root already holds byte for byte what the item produced, or the item
+> itself rewrote one of the four harness documents, which are renderings of
+> durable tables. The apply tries the seed first and unchanged, so an item that
+> lands today takes no extra git call. What remains open is the rest of the
+> family: any *other* file a `cd <run root>` verify writes with content the item
+> also produces differently is still a refused apply, correctly, because nothing
+> in the harness can say which version is the item's answer.
+
 ## The delegate commits, and nothing can stop it
 
 `payload.StepPayload._commit_block` (2026-08-02) tells every step that the

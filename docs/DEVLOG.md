@@ -309,3 +309,35 @@ What is open now, in the order I would take it:
   item another full attempt. Undecided, deliberately.
 - **The GitHub repository still does not exist.** Licence and NOTICE are in
   place; nothing is blocking it.
+
+---
+
+## 2026-08-03: the first open run, and what it found in the harness
+
+`r_136b30b1ef70` ran three hours unattended in `~/Projects/llm-brain-alt`,
+9 of 9 items, `goal_verified`, 69 established findings. It was the first live
+exercise of open mode and of frontier growth, both wired the day before, and
+both worked.
+
+It also recorded two findings about plimsoll itself, which is the pattern this
+file exists to record: the defects came from watching a real run, not from
+reading the code.
+
+The work/land split's base is the seed captured when the worktree opens, and
+two of the harness's own facilities move the run root away from it on every
+open run. `plimsoll finding` rewrites `FINDINGS.md` at the run root, and an
+open run's whole currency is findings. Every verify hard-codes
+`cd <run root>`, so an agent rehearsing its own verify writes there too. Both
+were measured (F-58, F-73); one item lost an attempt to it.
+
+The apply now tries the seed first and, only after git has already refused,
+a base that concedes the paths where conceding provably loses nothing. The
+alternatives were built and run rather than argued about: re-seeding at land
+time fails four of the new tests including stage 1's own protection, and
+excluding the harness documents wholesale reverts the render of an item that
+recorded a finding and never touched the file.
+
+The transport-abandon landing got the same apply and its first `except`. It
+had none, so a refusal there left `run_item` entirely and took the run with
+it. Before the split it could not happen; with an agent writing to the run
+root mid-work it can.
