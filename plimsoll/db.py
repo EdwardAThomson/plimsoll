@@ -28,7 +28,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 20
 
 STATE_DIR = ".plimsoll"
 # Run roots created before the tool was named carry `.harness/`. They are read
@@ -727,6 +727,37 @@ BEGIN
 END;
 """
 
+# Schema v20: the run records which shell its verifies parse and execute under.
+#
+# Run r_d8fd827fa511 froze 20 verify commands, 7 of which used bash process
+# substitution (`diff <($PY -m filters.wc < f) <(/usr/bin/wc < f)`, the natural
+# way to write the differential check the task asked for), spanning seven items.
+# `/bin/sh` on that box is dash, which cannot parse it, and both arms of
+# `verify._run_shell` reached `/bin/sh`: the sandbox arm ended `exec sh -c`, the
+# degraded arm was `subprocess.run(shell=True)`. Every receipt carried
+# `sh: 1: Syntax error: "(" unexpected`. Three items parked; their modules were
+# correct and their 33 tests passed under bash, so three good model sessions
+# were discarded over a shell dialect PLAN had never been told about.
+#
+# The column is what makes the fix hold together, because the fix is one binary
+# named in three places: `cli.cmd_run` resolves it once (bash if present, else
+# `/bin/sh`), states it to PLAN in the prompt, and freeze parses every verify
+# and every negative control with `<shell> -n`; `verify.run_verify` then reads
+# this column back and executes under exactly that. Check with one shell and
+# execute with another and the bug is rebuilt with extra steps, so the answer
+# has to be recorded rather than probed twice.
+#
+# Nullable ADD COLUMN, no default. NULL means a row written before this column
+# existed, and `verify.shell_for_run` reads it back as `/bin/sh`, not a guess
+# but the truth about those runs, since `/bin/sh` is what they executed under.
+# An ADD COLUMN is also the migration shape `open_db`'s note says survives a
+# live loop: the loop names its columns explicitly, so old code against the new
+# schema is unaffected. No event-table rebuild, because this adds no event type;
+# the freeze triggers are untouched, because none of them fires on `run`.
+_DDL_V20 = """
+ALTER TABLE run ADD COLUMN verify_shell TEXT;
+"""
+
 _MIGRATIONS: dict[int, str] = {
     1: _DDL_V1,
     2: _DDL_V2,
@@ -747,6 +778,7 @@ _MIGRATIONS: dict[int, str] = {
     17: _DDL_V17,
     18: _DDL_V18,
     19: _DDL_V19,
+    20: _DDL_V20,
 }
 
 TABLES = (
