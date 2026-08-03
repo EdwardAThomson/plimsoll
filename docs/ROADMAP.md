@@ -94,7 +94,24 @@ is about never happens. Reproduced deterministically by forcing the probe to
 report 1200 MiB.
 
 Worth sweeping for other capacity-dependent and timing-dependent tests in the
-same pass. A suite that fails for environmental reasons is a suite people learn
+same pass.
+
+> **Update, 2026-08-03.** Mostly closed, and one residue. Forcing the probe to
+> 1200 MiB turned out to fail fourteen tests across five files, not the three
+> filed, and to leave two more passing while proving less, which is the worse
+> category. `tests/conftest.py`'s `pinned_capacity` states the machine for the
+> files that dispatch batches and deliberately not for the ones that read it.
+> A fifth flake was found while running: `test_devlog_race` called
+> `db.reconnect` from inside its worker threads, which `lifecycle._drive_batch`
+> had already stopped doing for that exact reason with nothing asserting it.
+>
+> **Still open: `test_m1_a_conflicted_landing_is_recorded_counted_and_survivable`
+> fails under heavy load for a reason that is no longer capacity.** The pin is
+> applied to that file, autouse and file-wide, and the test passes alone and in
+> three consecutive runs of its own file. It failed once in three full-suite
+> runs, on the run that took 431s against a normal 270s because another agent's
+> suite was running concurrently. Cause unknown. Not diagnosed, and it should
+> not be called fixed until it is. A suite that fails for environmental reasons is a suite people learn
 to ignore, and it is the only automated evidence this project has.
 
 ## 6. Metering
