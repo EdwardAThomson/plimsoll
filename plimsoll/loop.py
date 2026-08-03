@@ -572,7 +572,23 @@ def run_item(
             # than dropped quietly: the next attempt restarts, and an operator
             # reading `run.log` is owed the reason the resume did not happen.
             if work.isolated and landing is None:
-                repo.transfer(root, root, work.seed, repo.content_tree(work.path))
+                try:
+                    land_work(root, work, item_id)
+                except repo.TransferConflict as exc:
+                    # Before the split this landing could not fail: the work
+                    # was already in the run root. It can now, and an
+                    # exception here escapes `run_item` entirely and takes
+                    # `lifecycle._drive_batch` with it: a transport hiccup
+                    # turning into a dead run. The partial work is worth less
+                    # than the run: drop it, say so, and let the next attempt
+                    # restart rather than resume.
+                    isolation.log(
+                        f"{item_id}: transport exhausted, and this attempt's"
+                        " partial work will not apply to the run root"
+                        f" ({', '.join(exc.paths) or 'no file named by git'});"
+                        " it is dropped rather than landed, so the next attempt"
+                        " restarts rather than resumes (SPEC.md §4)"
+                    )
             elif work.isolated:
                 isolation.log(
                     f"{item_id}: transport exhausted inside a parallel batch;"
@@ -654,6 +670,50 @@ def reset_batch_base(
             reset_worktree(root)
             return True
     return False
+
+
+def land_work(root: Path, work: repo.WorkTree, item_id: str) -> None:
+    """Move the work phase's tree into the run root. Raises `TransferConflict`.
+
+    One `repo.transfer` from the seed, exactly as before, and a second attempt
+    from `repo.reconciled_base` when the first refuses. The order matters and
+    is the whole of the design: the seed is tried first and unchanged, so an
+    apply that works today takes not one extra git call and cannot behave
+    differently; the reconciliation is reached only on a refusal, which is a
+    recorded item failure either way, so the worst it can cost is the failure
+    the item was already going to take.
+
+    What it buys is the two things run ``r_136b30b1ef70`` measured (FINDINGS.md
+    F-58 and F-73): an item may call ``plimsoll finding`` while it works and
+    still land, and an item may rehearse its own verify (which hard-codes
+    ``cd <run root>`` and therefore writes there) and still land. Both were
+    the harness's own facilities fighting its own landing mechanic. What it
+    does not buy, deliberately, is any relaxation of the barrier: a path where
+    the run root and this item's worktree hold genuinely different content is
+    conceded to nobody, the apply refuses it as it does now, and
+    `_land_phase` records it with the file named.
+    """
+    target = repo.content_tree(work.path)
+    try:
+        repo.transfer(root, root, work.seed, target)
+        return
+    except repo.TransferConflict:
+        reconciled = repo.reconciled_base(
+            root, work.seed, target, repo.content_tree(root)
+        )
+        if reconciled is None:
+            raise
+    base, conceded = reconciled
+    # Said out loud. The one place a byte could go missing is a harness
+    # document whose run-root render this item's own copy replaces, and an
+    # operator reading `run.log` is owed the sentence rather than having to
+    # infer it from a file that changed. The record itself is a row and
+    # survives regardless (SCHEMA.md §2).
+    isolation.log(
+        f"{item_id}: the run root moved during this item's work phase;"
+        f" landing on a base that concedes {', '.join(conceded)}"
+    )
+    repo.transfer(root, root, base, target)
 
 
 def _work_phase(
@@ -753,6 +813,12 @@ def _land_phase(
     drives an executor that commits in the run root), and at stage 2 a sibling
     landing first makes it the normal case.
 
+    A base that is *only* the seed also refuses two things the harness itself
+    does on every open run, both measured on ``r_136b30b1ef70``: a
+    ``plimsoll finding`` call during the work phase, and an agent rehearsing
+    its own verify, which hard-codes ``cd <run root>``. `land_work` is the
+    apply, and it is the seed first and a narrowly conceded base second.
+
     ``gated`` says this landing holds a `isolation.LandingOrder`: the item is
     one of a concurrent batch and `run_item` has already moved it to
     ``verifying`` and waited its turn. Two things follow from it and nothing
@@ -767,7 +833,7 @@ def _land_phase(
         queue.start_verifying(conn, path, item_id, reason="EXECUTE finished")
     if work.isolated:
         try:
-            repo.transfer(root, root, work.seed, repo.content_tree(work.path))
+            land_work(root, work, item_id)
         except repo.TransferConflict as exc:
             # The tree moved under this item's work: a sibling landed first and
             # touched the same lines. `git apply` is all-or-nothing, so the run

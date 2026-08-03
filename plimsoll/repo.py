@@ -191,6 +191,133 @@ def content_tree(root: Path) -> str:
         return _git(root, "write-tree", env=env).strip()
 
 
+_NULL_SHA = "0" * 40
+
+
+def _changed_paths(main: Path, from_tree: str, to_tree: str) -> set[str]:
+    """Repo-relative paths where two tree objects differ. ``-z``, so any name."""
+    if from_tree == to_tree:
+        return set()
+    names = _git(
+        main, "diff-tree", "-r", "--no-renames", "--name-only", "-z",
+        from_tree, to_tree,
+    )
+    return {name for name in names.split("\0") if name}
+
+
+def _entries(main: Path, tree: str, paths: set[str]) -> dict[str, tuple[str, str]]:
+    """``{path: (mode, blob)}`` for the ``paths`` this tree actually carries."""
+    if not paths:
+        return {}
+    listing = _git(
+        main, "ls-tree", "-r", "-z", "--full-tree", tree, "--", *sorted(paths)
+    )
+    found: dict[str, tuple[str, str]] = {}
+    for record in listing.split("\0"):
+        if not record:
+            continue
+        meta, _, name = record.partition("\t")
+        mode, _kind, blob = meta.split(" ", 2)
+        found[name] = (mode, blob)
+    return found
+
+
+def reconciled_base(
+    main: Path, seed: str, worktree_tree: str, root_tree: str
+) -> tuple[str, tuple[str, ...]] | None:
+    """A base for the landing patch that concedes the paths it may safely concede.
+
+    The land phase's patch is ``seed -> worktree``, and ``seed`` is the run
+    root as it stood when the worktree opened. `WorkTree` says why that base
+    and not the run root read late, and it is right: a file that appeared in
+    the run root while the work phase ran belongs to somebody else, and a late
+    read would silently revert it. But a base that is *only* the seed makes an
+    item unable to land whenever the run root moved on a path the item also
+    worked on, and two things move it routinely and legitimately, both observed
+    on run ``r_136b30b1ef70``:
+
+    - ``plimsoll finding`` rewrites ``FINDINGS.md`` at the run root, and an
+      open run is findings (SPEC.md §7). An item told to record as it works
+      that also has ``FINDINGS.md`` in its own footprint could not land.
+    - Every verify command hard-codes ``cd <run root>``, so an agent that
+      rehearses its own verify writes the verify's output *there* while its
+      work is *here*. The landing patch then adds a file the run root already
+      has.
+
+    Neither is a conflict in any sense that matters, and this returns a base
+    that says so, or ``None`` when there is nothing safe to concede. A path is
+    conceded, its base entry taken from the run root as it stands rather than
+    from the seed, on exactly two grounds, and each is a case where conceding
+    loses no information at all:
+
+    1. **The run root already holds what the item produced.** ``worktree`` and
+       ``root`` agree on the path and the seed does not. Conceding removes the
+       hunk; the bytes on disk afterwards are identical either way. This is the
+       rehearsed verify, and it is safe against any explanation of how the run
+       root got there, including a sibling that produced the same bytes.
+    2. **The item rewrote one of the harness's own documents.** The four of
+       `isolation.HARNESS_DOCUMENTS` are renderings of tables (SCHEMA.md §2):
+       ``FINDINGS.md`` of ``finding``, ``DEVLOG.md`` of ``devlog`` since v18,
+       and so on. The record is the row and the file is regenerable from it at
+       either end, so basing the patch on the run root's copy, letting the
+       item's version replace whatever render is sitting there, cannot lose a
+       finding, an assumption or a devlog entry. Only for a path the item
+       actually changed: an item that merely recorded a finding and never
+       touched the file has no hunk there today and must not gain one, because
+       *that* would revert the render.
+
+    Everything else keeps the seed, which is the whole point. A path the item
+    did not touch is not conceded and not reverted; a path both this item and
+    something else changed to *different* content is not conceded either, and
+    the apply refuses it exactly as it does now. That is what keeps
+    ``tests/test_retry_resume.py::test_committed_edit_survives_failed_retry_and_debris_does_not``
+    passing (the executor's committed ``kept.txt`` is a path the worktree never
+    mentions, so it is never conceded and never reverted) and what keeps a
+    genuine stage-2 sibling collision a recorded failure with the file named.
+
+    Returns ``(base_tree, conceded_paths)`` or ``None``.
+    """
+    moved_in_root = _changed_paths(main, seed, root_tree)
+    if not moved_in_root:
+        return None
+    changed_by_item = _changed_paths(main, seed, worktree_tree)
+    still_differ = _changed_paths(main, root_tree, worktree_tree)
+    conceded = {
+        path
+        for path in moved_in_root
+        if path not in still_differ
+        or (path in changed_by_item and path in isolation.HARNESS_DOCUMENTS)
+    }
+    if not conceded:
+        return None
+    have = _entries(main, root_tree, conceded)
+    # ``mode SP sha TAB path``, NUL-terminated, is `git update-index
+    # --index-info`'s replace-this-entry form; the all-zero sha is its
+    # remove-this-entry form, which is what a path the run root deleted needs.
+    records = "".join(
+        f"{have[path][0]} {have[path][1]}\t{path}\0"
+        if path in have
+        else f"0 {_NULL_SHA}\t{path}\0"
+        for path in sorted(conceded)
+    )
+    with tempfile.TemporaryDirectory(prefix="pl-base-") as tmp:
+        env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        _git(main, "read-tree", seed, env=env)
+        subprocess.run(
+            [
+                "git", "-C", str(main), "-c", "core.hooksPath=/dev/null",
+                "update-index", "-z", "--index-info",
+            ],
+            input=records,
+            capture_output=True,
+            text=True,
+            check=True,
+            env=safety.agent_env({**os.environ, **env}),
+        )
+        base = _git(main, "write-tree", env=env).strip()
+    return base, tuple(sorted(conceded))
+
+
 def transfer(main: Path, into: Path, from_tree: str, to_tree: str) -> None:
     """Make ``into``'s working tree hold ``to_tree`` wherever ``from_tree`` differs.
 
@@ -282,6 +409,10 @@ class WorkTree:
     left alone rather than reverted. Diffing against the run root as it stands
     at landing time would be simpler and would quietly delete that file, which
     is the failure this whole phase exists to prevent, one direction over.
+
+    That is still the base, and `reconciled_base` is the narrow exception to
+    it: when the seed alone will not apply, the paths where conceding the run
+    root's own copy provably loses nothing are conceded and the rest are not.
 
     ``path == root`` is the degenerate case where git could not give us a
     worktree; see `open_work_tree`.
