@@ -337,9 +337,15 @@ def test_failed_retry_starts_from_the_last_commit(repo, db):
         ]
     )
     assert loop.run_item(conn, path, ITEM, first, repo, now=NOW) == "ready"
-    assert (repo / "junk.txt").exists()
+    # Gone already, and this line used to assert the opposite. The debris was
+    # left in the run root until the *next attempt* reset it, which was fine
+    # for a retry and wrong for a park: an item that never retries left it
+    # there for the next item's `git add -A` (LATER.md, closed by
+    # `loop._roll_back_landing`). The rollback is now at the ending, so the
+    # tree is clean the moment the attempt ends however it ended.
+    assert not (repo / "junk.txt").exists()
 
-    # The retry must reset to the last commit first, or junk.txt fails it.
+    # The retry must still start from the last commit, or junk.txt fails it.
     second = FauxBackend(
         script=[
             text_response("note"),

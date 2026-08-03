@@ -712,13 +712,20 @@ def rollback_spy(monkeypatch):
     change or a sleep would test whatever the box happened to schedule.
     """
     fired = threading.Event()
-    real = loop.reset_worktree
+    real = loop._roll_back_landing
 
-    def spy(root):
-        real(root)
+    def spy(att, root, outcome):
+        real(att, root, outcome)
         fired.set()
 
-    monkeypatch.setattr(loop, "reset_worktree", spy)
+    # Spies on the rollback, not on `reset_worktree`, since the park-path fix
+    # gave the rollback a second half (re-render BLOCKED.md) and a precise
+    # form (the inverse of this item's own landing, so an untracked file the
+    # item did not write survives). `reset_worktree` is still what runs when
+    # there was no isolated landing to invert, which is exactly the control
+    # below. What T7 pins is the *timing*, that the sibling is mid-EXECUTE
+    # when the run root is rolled back, and that is this function either way.
+    monkeypatch.setattr(loop, "_roll_back_landing", spy)
     return fired
 
 

@@ -30,7 +30,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from plimsoll import blocked, bounds, queue, receipts
+from plimsoll import blocked, bounds, isolation, queue, receipts
 from plimsoll.events import append_event
 from plimsoll.interpret import RefusingHumanOverwrite
 from plimsoll.loop_errors import EmptyExtraction
@@ -300,11 +300,44 @@ class ItemAttempt:
     spent: float = 0.0
     transport: int = 0
     results: list[StepResult] = field(default_factory=list)
+    # The run root's content tree the instant before ``_land_phase`` applied
+    # this attempt's diff into it, and ``None`` until it does. Two questions
+    # in one field, because they have one answer: *whether* this attempt
+    # touched the run root, and *what to put back* if it did not go on to earn
+    # a commit. ``run_item``'s `finally` reads both; see `_roll_back_landing`.
+    #
+    # Recorded at the apply rather than inferred from the outcome, because
+    # the outcomes that land and the outcomes that do not are not
+    # distinguishable from the returned state: a transport-exhausted abandon
+    # lands deliberately (§4) and must never be rolled back, and it returns
+    # from the work phase, where this stays ``None``.
+    landed_from: str | None = None
 
     @property
     def usages(self) -> list[Usage]:
         """Every usage this attempt has accumulated, across all steps so far."""
         return [u for r in self.results for u in r.usages]
+
+    @property
+    def spend(self) -> queue.AttemptSpend:
+        """This attempt's accounting, for whichever ending is about to write it.
+
+        ``tick``, ``pause_item`` and ``release_exhausted`` each computed these
+        four values inline and the parking recorders computed none of them,
+        which is how run ``r_d8fd827fa511`` came to record three parked
+        attempts with NULL cost and NULL tokens against roughly thirty-five
+        minutes of opus. An attempt that parks has spent every dollar an
+        attempt that ticks has spent; the only thing it has not done is earn
+        a tick. One property, read by every ending, so the next ending added
+        cannot be the one that forgets.
+        """
+        usages = self.usages
+        return queue.AttemptSpend(
+            cost_usd=_attempt_cost(usages),
+            input_tokens=sum(u.prompt_tokens for u in usages),
+            output_tokens=sum(u.completion_tokens for u in usages),
+            model_served=_served_model(usages),
+        )
 
     def step_done(self, result: StepResult, *, beat: bool = True) -> None:
         """Fold one step into the item's running spend and transport record.
@@ -483,6 +516,7 @@ class ItemAttempt:
                 error=error,
                 transport_retries=self.transport,
                 landing=landing,
+                spend=self.spend,
             ),
             at=at,
         )
@@ -511,7 +545,7 @@ class ItemAttempt:
             queue.start_verifying(self.conn, self.path, self.item_id, reason=reason)
         return self._halt(reason, at=self.beat_now())
 
-    def record_gate_halt(self, reason: str, *, at: int) -> str:
+    def record_gate_halt(self, reason: str) -> str:
         """The gate said the verify is lying: ``verifying`` → ``blocked(sticky)``.
 
         A receipt whose assertion count dropped, or whose negative control
@@ -523,8 +557,92 @@ class ItemAttempt:
         Lives here rather than inline in ``run_item`` for the reason the rest of
         this class does: it is one of the recorded ways an attempt ends, and it
         parks, so it owes BLOCKED.md the same re-render they do.
+
+        Took its instant as a parameter until the park-clock fix, and
+        ``run_item`` passed the run-level frozen ``now``: see
+        ``park_precondition_unmet`` for what that cost. Every ending in this
+        class now reads ``beat_now`` and none of them accepts an instant.
         """
-        return self._halt(reason, at=at)
+        return self._halt(reason, at=self.beat_now())
+
+    def park_precondition_unmet(self, command: str) -> str:
+        """SPEC.md §3 rule 1: exit 2, and the command is genuinely dischargeable.
+
+        Moved out of ``run_item`` for the clock. ``run_item`` called
+        ``queue.record_precondition_unmet(now=now)`` and ``park_recorded(at=now)``
+        with the *run-level* ``now``, bound once in ``lifecycle`` and threaded
+        down, while ``started_at`` came from the live ``beat_now``. In run
+        ``r_d8fd827fa511`` all three parked attempts therefore recorded an
+        ``ended_at`` of 1785769543, which is item 0's ``started_at``, the
+        moment the run began, and ``end_attempt`` derived ``wall_ms`` of
+        -83000, -949000
+        and -1531000. Three attempts that took a quarter of an hour each are
+        on record as having finished before they started.
+
+        The hazard was already named in ``run_item``'s comment above
+        ``item_started`` and fixed there for ``started_at``. This is the same
+        bug's second instance, and the fix is structural rather than local:
+        the park now reads the clock here, where every other ending in this
+        class reads it, so there is no longer a ``now`` for a caller to hand
+        in wrong.
+
+        A closed replay (``clock=None``) still measures zero. There
+        ``beat_now`` *is* the frozen ``now``, both ends of the subtraction move
+        together, and nothing in a replay is actually elapsing.
+        """
+        at = self.beat_now()
+        return self.park_recorded(
+            queue.record_precondition_unmet(
+                self.conn,
+                self.path,
+                self.item_id,
+                self.attempt,
+                now=at,
+                command=command,
+                transport_retries=self.transport,
+                spend=self.spend,
+            ),
+            at=at,
+        )
+
+    def park_unrunnable(self, command: str, diagnostic: str) -> str:
+        """The verify shell could not run the command: park sticky, owe nothing.
+
+        The defence in depth behind the freeze-time check on the verify shell.
+        That check refuses a command the harness knows it cannot run before
+        the checklist freezes; this one catches what reaches the verify anyway
+        (a construct the check does not model, a shell that differs from the
+        one the check consulted, a command that parses and still cannot be
+        run at all. Both exist because the failure they prevent is not "an
+        item parks" but "an item parks pretending an operator can fix it".
+
+        Said out loud on the way past. The park is durable in the item row,
+        the ``blocked.raised`` event and BLOCKED.md, but an operator watching
+        ``run.log`` while a run parks item after item on the same broken
+        construct is owed the sentence at the moment it happens, not on the
+        next read of a document. This is the one park where the reason is a
+        defect in the checklist rather than a fact about the world, which is
+        the thing worth interrupting for.
+        """
+        isolation.log(
+            f"{self.item_id}: verify unrunnable, parking with nothing owed:"
+            f" the shell said {diagnostic!r} for: {command}"
+        )
+        at = self.beat_now()
+        return self.park_recorded(
+            queue.record_unrunnable_verify(
+                self.conn,
+                self.path,
+                self.item_id,
+                self.attempt,
+                now=at,
+                command=command,
+                diagnostic=diagnostic,
+                transport_retries=self.transport,
+                spend=self.spend,
+            ),
+            at=at,
+        )
 
     def _halt(self, reason: str, *, at: int) -> str:
         """The shared tail of the two halts: record, then re-render the report."""
@@ -537,6 +655,7 @@ class ItemAttempt:
                 now=at,
                 reason=reason,
                 transport_retries=self.transport,
+                spend=self.spend,
             ),
             at=at,
         )
@@ -546,18 +665,18 @@ class ItemAttempt:
 
     def pause_item(self) -> str:
         """SPEC.md §7 pause: abandon the attempt with its usage, release the claim."""
-        usages = self.usages
+        spend = self.spend
         queue.release(
             self.conn,
             self.path,
             self.item_id,
             now=self.beat_now(),
             reason="pause requested",
-            cost_usd=_attempt_cost(usages),
-            input_tokens=sum(u.prompt_tokens for u in usages),
-            output_tokens=sum(u.completion_tokens for u in usages),
+            cost_usd=spend.cost_usd,
+            input_tokens=spend.input_tokens,
+            output_tokens=spend.output_tokens,
             transport_retries=self.transport,
-            model_served=_served_model(usages),
+            model_served=spend.model_served,
         )
         return "paused"
 
@@ -567,18 +686,18 @@ class ItemAttempt:
         attempt with the completed steps' usage, release the claim, and leave
         the worktree exactly as the model left it: the transport reason prefix
         tells the retry to skip the reset and resume from the written state."""
-        usages = self.usages
+        spend = self.spend
         queue.release(
             self.conn,
             self.path,
             self.item_id,
             now=self.beat_now(),
             reason=f"{TRANSPORT_EXHAUSTED}: {exc}",
-            cost_usd=_attempt_cost(usages),
-            input_tokens=sum(u.prompt_tokens for u in usages),
-            output_tokens=sum(u.completion_tokens for u in usages),
+            cost_usd=spend.cost_usd,
+            input_tokens=spend.input_tokens,
+            output_tokens=spend.output_tokens,
             transport_retries=self.transport,
-            model_served=_served_model(usages),
+            model_served=spend.model_served,
         )
         return "transport_exhausted"
 
@@ -614,6 +733,7 @@ class ItemAttempt:
                 now=at,
                 reason=str(exc),
                 transport_retries=self.transport,
+                spend=self.spend,
             ),
             at=at,
         )
@@ -621,16 +741,16 @@ class ItemAttempt:
     def tick(self) -> None:
         """The verify passed and the gate said ``ok``: record the success with
         everything this attempt spent getting there."""
-        usages = self.usages
+        spend = self.spend
         _tick(
             self.conn,
             self.path,
             self.item_id,
             self.attempt,
             now=self.beat_now(),
-            cost_usd=_attempt_cost(usages),
-            input_tokens=sum(u.prompt_tokens for u in usages),
-            output_tokens=sum(u.completion_tokens for u in usages),
+            cost_usd=spend.cost_usd,
+            input_tokens=spend.input_tokens,
+            output_tokens=spend.output_tokens,
             transport_retries=self.transport,
-            model_served=_served_model(usages),
+            model_served=spend.model_served,
         )
