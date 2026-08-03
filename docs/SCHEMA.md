@@ -195,6 +195,68 @@ regenerated whole from the table on every insert.
   outside its patterns emits `scope.exceeded` *after* `commit.made`, so the
   commit stands regardless. Scope describes intent; it does not gate work.
 
+> **Amendment, 2026-08-03 (`item_assembly`).** The `item_scope` paragraph
+> above stands as written and is joined by a second side table of exactly its
+> character, `item_assembly` (schema v19), keyed by item, carrying the same
+> three freeze triggers, and never a column on `item` for the same reason.
+>
+> ```sql
+> CREATE TABLE item_assembly (
+>   item_id  TEXT NOT NULL REFERENCES item(id),
+>   document TEXT NOT NULL,                -- run-root-relative POSIX path
+>   PRIMARY KEY (item_id, document)
+> );
+> ```
+>
+> An item declaring a document here contributes **one fragment** to it, at
+> `parts/<item_id>/<document>`, and writes nothing else of it. The harness
+> renders the whole document from every contributor's fragment, in
+> `item.ordinal` order, at each contributor's landing (`plimsoll.assembly`,
+> called from `loop._land_phase` at the point that records the DEVLOG entry).
+> This is `PARALLEL-BUILD.md` stage 4, and it is the sentence three paragraphs
+> above generalised from a fixed table to a declared document: *"Findings need
+> nothing at all — they already go through SQLite, and `FINDINGS.md` is
+> regenerated whole from the table on every insert."*
+>
+> Source: `scripts/commutability.py` over six runs. **10 of 173 pairs of build
+> items collide in code; 62 of 173 once shared documents are counted.** On run
+> `r_b2c588921361`, 36 of the 39 colliding pairs were one file,
+> `DIVERGENCES.md`, which the checklist had told every item to append a row to;
+> `r_5568723a3f33` shows the same shape on `COVERAGE.md` and `RULED_OUT.md`,
+> `r_f6dca96683df` on `COMPARISON.md`. Three independent runs, four documents,
+> one instruction. Rebuilt as a fixture in `tests/test_assembled_docs.py`, ten
+> items on one ledger collide **36 of 45** pairs and the same ten contributing
+> fragments collide **0 of 45**.
+>
+> Three differences from `item_scope`, each forced by what a declaration is.
+> **Declaring is contributing**: the contributing set is this table and there is
+> no second list of contributors anywhere to drift from it, which is why the
+> declaration is on the item rather than on the document. **It is not
+> advisory.** Scope describes intent and does not gate work; this decides who
+> writes a file, so a checklist naming an assembled document in any item's
+> scope is refused whole at freeze (`plan.validate_freeze_judgements`, the
+> fourth judgement) and an item whose staged footprint contains one is a
+> recorded failure at the landing (`assembly.direct_writes`). Both refusals
+> exist because the alternative is the render silently overwriting what the
+> item wrote. **And the rendering is refused rather than forced** where an
+> unstamped copy of the document sits at the run root: §2's fail-safe, D7's
+> incident. The record survives that refusal without qualification, because
+> here the record *is* the fragments, which are the item's own committed files
+> rather than a rendering of a table.
+>
+> Reserved: the four of `isolation.HARNESS_DOCUMENTS` plus `SPEC.md` and
+> `checklist.yaml`. All six are already written whole by the harness from a
+> record of its own, and two whole-file writers on one path is decided by which
+> ran second. The four carry no §2 stamp problem; `SPEC.md` and
+> `checklist.yaml` do carry the stamp, so the read-only refusal above would
+> *not* have stopped a render replacing them.
+>
+> No event-table rebuild, and so no new event type. A document is assembled
+> inside the contributing item's own commit, and `commit.made` already carries
+> that the item committed. The v3 freeze triggers elsewhere are unaffected for
+> v17's reason: every one of them fires on a checklist table and none fires on
+> this one, whose own three are written with it.
+
 ```sql
 CREATE TABLE verify_cmd (
   id               TEXT PRIMARY KEY,
@@ -501,6 +563,32 @@ Validation before freeze, all fatal:
 > beside `deps:`, written only for the deps that carry one. The `deps:` line
 > keeps the shape shown above.
 
+> **Amendment, 2026-08-03 (`assembles`).** The item shape above stands and
+> gains one optional key, `assembles: ["DIVERGENCES.md"]` (schema v19,
+> `item_assembly` in §1), rendered in `checklist.yaml` only when declared, as
+> `parallel` and `dep_reasons` are. It names the documents this item
+> contributes one fragment to; the item then writes only
+> `parts/<its own id>/<document>` and the harness renders the whole document
+> from every contributor's fragment in ordinal order.
+>
+> One thing is added to the item's declared `scope` mechanically at parse time
+> and appears in the rendered file: the directory grant
+> `parts/<item_id>/`, for a contributing item that declared any scope at all.
+> The item id is derived from the run id and the ordinal, so PLAN has never
+> seen it and cannot declare it; without it every contributor's own fragment
+> would read as a footprint outside its declared scope and fire
+> `scope.exceeded` on every landing. It is not added to an item that declared
+> no scope, because absence of scope is a fact `isolation._eligible` reads to
+> decide whether a parallel build item may run at all, and manufacturing one
+> would answer that question by accident.
+>
+> Validation 6 above (`scope`, where present, is a list of non-empty strings
+> with no repeats) applies to `assembles` in the same shape, plus what a
+> writable document is: not absolute, no `..`, not inside `parts/`, and not one
+> of the six the harness already renders whole (§1's amendment). Those are
+> `MalformedChecklistCall` at parse, not freeze judgements: they are facts about
+> a path, not judgements about a plan.
+
 > **Amendment, 2026-08-02 (second).** Two further freeze-time judgements join
 > the one above. Neither is structural either, and all three are run together
 > by `plan.validate_freeze_judgements`, which raises a single
@@ -536,6 +624,32 @@ Validation before freeze, all fatal:
 > is about each check being able to report failure. `verify_cmd.negative_control`
 > stays nullable in the schema, because inquiry items legitimately omit it and
 > because rows written before this enforcement existed are still true records.
+
+> **Amendment, 2026-08-03 (third).** A fourth freeze judgement joins the three,
+> run by `plan.validate_freeze_judgements` with them and listed in the same
+> single `plan.ChecklistRefused` (the message's denominator moves from three to
+> four accordingly).
+>
+> **No item may declare an assembled document in its scope**
+> (`plan._scoped_assembled_documents`). A document declared under `assembles`
+> by any item of the checklist is written whole by the harness at every
+> contributor's landing, so an item that also names it in `scope` has been told
+> two incompatible things and its bytes are overwritten on the way past. This
+> is the fixrun's checklist exactly, which `PARALLEL-BUILD.md` §3.D records as
+> *"Every one of the twelve declares `DIVERGENCES.md`"* and which produced 36
+> of that run's 39 colliding pairs. Matched with `scope.in_scope`, the matcher
+> the post-item scope diff uses, so a directory grant covering the document
+> counts as the literal name does; and applied to non-contributors as well,
+> since whether an item said it would contribute has no bearing on whether
+> writing the file works.
+>
+> At freeze for the reason the first of the three is: refusal costs one PLAN
+> call and no work. What it cannot see is an item that writes the document
+> without declaring it, which is refused at the landing instead
+> (`assembly.direct_writes`, an ordinary recorded failure naming the fragment
+> path). That half is at the landing rather than at the tool seam because
+> SPEC.md §16 gives the delegate its own tool loop, so a `step_tools` refusal
+> would hold on one executor path of two.
 
 ### `ASSUMPTIONS.md` and `FINDINGS.md`
 
