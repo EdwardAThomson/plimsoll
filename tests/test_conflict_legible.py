@@ -452,6 +452,15 @@ def _f73_body(root: Path, at_run_root_until: list[int]):
     ``already exists in working directory``, which is the exact stderr run
     ``r_136b30b1ef70`` recorded.
 
+    The two copies carry *different* bytes, and that is load-bearing rather
+    than incidental. `repo.reconciled_base` concedes a path whose run-root copy
+    is byte for byte what the item produced, because conceding it changes
+    nothing on disk, so the identical-bytes rehearsal now lands instead of
+    refusing (``tests/test_work_phase_seed.py``). What is still a refusal, and
+    is what this file is about, is two genuinely different versions of one
+    path: nothing in the harness can say which is the item's answer, so it
+    refuses and says which file.
+
     The second attempt writes only into its worktree, which is the correction
     F-73 names, so the item recovers and the test also shows what recovery
     looks like.
@@ -464,7 +473,7 @@ def _f73_body(root: Path, at_run_root_until: list[int]):
             at_run_root_until[0] -= 1
             (root / "evidence").mkdir(exist_ok=True)
             (root / "evidence" / "manifest.txt").write_text(
-                "manifest\n", encoding="utf-8"
+                "a rehearsal's own manifest\n", encoding="utf-8"
             )
 
     return body
