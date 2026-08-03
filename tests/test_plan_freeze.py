@@ -282,10 +282,16 @@ GOOD_ITEMS = {
             # A build item's verify needs a negative control since SPEC.md §3's
             # D13 amendment (2026-08-01), enforced at freeze by
             # `validate_negative_controls`, so the happy path has to carry one.
+            # `python3` and not `python`, since the sixth freeze judgement
+            # (`validate_verify_toolchain`) landed: this box has no `python` on
+            # PATH, which is SPEC.md §8's own example of the hazard, so a
+            # fixture saying `python` describes a checklist that freezes and
+            # then parks every item at the preflight. The happy path has to be
+            # a checklist that could actually run.
             "verify": [
                 {
-                    "command": "python -c 'import pkg'",
-                    "negative_control": "python -c 'import pkg_absent'",
+                    "command": "python3 -c 'import pkg'",
+                    "negative_control": "python3 -c 'import pkg_absent'",
                 }
             ],
         },
@@ -297,8 +303,8 @@ GOOD_ITEMS = {
             "deps": [0],
             "verify": [
                 {
-                    "command": "python -m pytest tests/test_echo.py -q",
-                    "negative_control": "python -m pytest tests/test_echo_broken.py -q",
+                    "command": "python3 -m pytest tests/test_echo.py -q",
+                    "negative_control": "python3 -m pytest tests/test_echo_broken.py -q",
                     "assertion_regex": r"(\d+) passed",
                 }
             ],

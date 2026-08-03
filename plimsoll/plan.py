@@ -74,7 +74,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from plimsoll import assembly
+from plimsoll import assembly, toolchain
 from plimsoll import verify as verify_shell
 from plimsoll.db import LIVE_VERIFY_SQL
 from plimsoll.events import append_event, events_path
@@ -411,6 +411,35 @@ class VerifyDoesNotParse(PlanError):
     heredocs are refused for free; and ``toolchain.required_binaries`` is this
     package's standing record of what hand-rolled shell parsing costs, three
     defects so far, and this would have been the fourth.
+    """
+
+
+class VerifyNeedsAbsentBinary(PlanError):
+    """A verify names a program this machine does not have on ``PATH``.
+
+    The judgement itself is old: ``toolchain.missing_binaries`` has probed it
+    since core-plan 1b-6, because a verify that cannot execute makes receipts
+    unearnable and lets an agent declare correctness from static reading
+    (SPEC.md §8; four of six benchmarked images had no ``python``). What is new
+    is *when*. It ran at the item's turn, inside ``loop.run_item``, where the
+    only available verdict is to park the item ``blocked(sticky)`` owing the
+    probe. That is the right verdict for a binary somebody can install, and the
+    wrong shape for a checklist that was never going to work: run
+    ``r_477a648231c4`` parked six items one at a time, each for zero wall time
+    and zero model spend, on a defect present in the frozen text of all eight.
+
+    Asked here it costs one PLAN call, paid before any session burns, and the
+    planner can rewrite the command rather than an operator installing
+    something. It is deliberately the same probe and the same environment as
+    the preflight, so the two cannot return different answers about one
+    string; the preflight stays where it is, because a machine can lose a
+    binary between freeze and an item's turn, and because a resumed run froze
+    its checklist somewhere else.
+
+    **Bare names only.** ``toolchain.missing_path_binaries`` is what this asks,
+    not ``missing_binaries``: a name containing ``/`` is a claim about a file
+    in the tree, and at freeze the tree does not yet contain what the run is
+    about to build.
     """
 
 
@@ -1020,6 +1049,71 @@ def validate_verify_syntax(checklist: Checklist, *, shell: str = verify_shell.PO
         raise VerifyDoesNotParse(_syntax_message(problems, shell))
 
 
+def _verifies_needing_absent_binaries(checklist: Checklist) -> tuple[str, ...]:
+    """One line per verify or control naming a program ``PATH`` cannot find.
+
+    Both halves for the reason ``_unparseable_verifies`` takes both: the
+    control is executed through the same envelope whenever the command exits
+    0, so a control naming an absent program is a control that can never fail
+    for the reason it claims.
+
+    One line per command rather than per name, with every absent name on it,
+    because an absent interpreter appears in every verify an item has and a
+    refusal that repeats it once per name buries the fact PLAN has to act on.
+    """
+    offences: list[str] = []
+    for item in checklist.items:
+        for v in item.verify:
+            candidates = (("verify", v.command), ("negative_control", v.negative_control))
+            for label, command in candidates:
+                if not command or not command.strip():
+                    continue
+                absent = toolchain.missing_path_binaries([command])
+                if not absent:
+                    continue
+                offences.append(
+                    f"  {item.id} (ordinal {item.ordinal}, {item.statement!r})\n"
+                    f"    {label}: {command}\n"
+                    f"    not on PATH: {', '.join(absent)}"
+                )
+    return tuple(offences)
+
+
+def _toolchain_message(problems: tuple[str, ...]) -> str:
+    plural = "command" if len(problems) == 1 else "commands"
+    return (
+        f"{len(problems)} verify {plural} name a program this machine does not"
+        " have on PATH:\n"
+        + "\n".join(problems)
+        + "\nEach name was taken from command position and looked up in the"
+        " same environment the verify will run in (`safety.agent_env`), so"
+        " this is the PATH the command gets and not the operator's. A verify"
+        " that cannot execute cannot earn a receipt, and SPEC.md §8 makes it"
+        " exit 2 and blocked rather than a pass, so the item would park owing"
+        " an installation nobody asked for. Name a program that exists, or an"
+        " absolute path to the one you mean: this repository's own Python is"
+        " not on PATH at all and only `.venv/bin/python` resolves. Names"
+        " containing `/` are not judged here, because a verify may legitimately"
+        " point at a file an earlier item builds."
+    )
+
+
+def validate_verify_toolchain(checklist: Checklist) -> None:
+    """Refuse a verify naming a program the machine does not have.
+
+    The sixth freeze judgement and the second one that is a fact rather than a
+    rule of thumb: ``shutil.which`` on the run's own PATH either finds the
+    program or does not. What makes it a judgement and not a structural check
+    is the step before it, ``toolchain.required_binaries``, which reads command
+    position out of a shell string by hand and has been corrected repeatedly
+    for inventing names that were never requirements. That parse fails open by
+    design, so the worst this can do when it is unsure is stay silent.
+    """
+    problems = _verifies_needing_absent_binaries(checklist)
+    if problems:
+        raise VerifyNeedsAbsentBinary(_toolchain_message(problems))
+
+
 # The freeze-time judgements, in the order `validate_freeze_judgements` runs
 # them. Named rather than counted so the refusal's denominator cannot drift
 # from the number of checks that exist.
@@ -1029,6 +1123,7 @@ FREEZE_JUDGEMENTS = (
     "negative controls",
     "assembled documents",
     "verify shell syntax",
+    "verify toolchain",
 )
 
 
@@ -1057,6 +1152,14 @@ def validate_freeze_judgements(
     of thumb: the shell answers for itself. It costs one PLAN call when it
     fires, paid before any session burns, against the three sessions run
     r_d8fd827fa511 spent and threw away.
+
+    The sixth is the fifth's other half, and the two were split apart by run
+    ``r_477a648231c4``: every one of its 30 commands parsed under bash and the
+    fifth passed them all, correctly, and then the toolchain preflight rejected
+    six of them at the item's turn. Two static gates disagreeing about one
+    string is bad enough; only one of them was documented, and it was the other
+    one that ended the run. They are now the same kind of thing, asked in the
+    same place, with the same cost when they fire.
     """
     sections: list[str] = []
     problems: list[str] = []
@@ -1080,6 +1183,10 @@ def validate_freeze_judgements(
     if unparseable:
         sections.append(_syntax_message(unparseable, shell))
         problems.extend(unparseable)
+    absent = _verifies_needing_absent_binaries(checklist)
+    if absent:
+        sections.append(_toolchain_message(absent))
+        problems.extend(absent)
     if not sections:
         return
     raise ChecklistRefused(
