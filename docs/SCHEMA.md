@@ -55,6 +55,58 @@ every run written before this column existed went through the harness-owned
 loop. Added by migration, so on disk it lands last; it reads here beside
 `backend` and `model` because that is where it belongs logically.
 
+> **Amendment, 2026-08-03 (`run.verify_shell`).** The `run` block above stands
+> as written and gains one nullable column, `verify_shell TEXT` (schema v20).
+> Nothing else about the table changes; no trigger anywhere fires on `run`, and
+> an `ADD COLUMN` is the migration shape `db.open_db` records as survivable
+> under a live loop.
+>
+> ```sql
+> ALTER TABLE run ADD COLUMN verify_shell TEXT;  -- absolute path; NULL = /bin/sh
+> ```
+>
+> Source: run `r_d8fd827fa511`. PLAN wrote its differential checks with bash
+> process substitution, `diff <($PY -m filters.wc < f) <(/usr/bin/wc < f)`,
+> which is the natural way to express the check the task asked for. 7 of that
+> run's 20 frozen `verify_cmd` rows used `<(` or `>(`, 14 of 40 command strings
+> once negative controls are counted, across seven items. `/bin/sh` on that box
+> is dash. Both arms of `verify._run_shell` reached `/bin/sh` (the sandbox arm
+> ended `exec sh -c`, the degraded arm was `subprocess.run(shell=True)`), so
+> every receipt carried `sh: 1: Syntax error: "(" unexpected`. Three items
+> parked. Their modules were correct, matched the real `wc`, `cut` and `uniq`
+> under bash, and their 33 tests passed: three good model sessions were
+> discarded over a shell dialect, and PLAN had never been told which shell it
+> was writing for.
+>
+> The column exists because the fix is **one binary named in several places and
+> probed in exactly one**. `cli.cmd_run` resolves it once at run start (`bash`
+> where the machine has one, `/bin/sh` otherwise, always an absolute path),
+> writes it here, and prints it in the preamble. `plan` reads it back to state
+> it to PLAN in the prompt and to parse every verify command and every negative
+> control with `<shell> -n` at freeze. `verify.run_verify` reads the same row
+> back to execute them, and `amend` reads it to judge a replacement verify.
+> Check with one shell and execute with another and the defect is rebuilt with
+> extra steps, so the answer is recorded and read back rather than re-probed
+> independently in two places.
+>
+> **NULL is a run written before this column existed**, and
+> `verify.shell_for_run` reads it back as `/bin/sh`. That is not a default but a
+> fact: `shell=True` and `exec sh -c` are `/bin/sh` and nothing else, so
+> `/bin/sh` is what every such run did execute under. Re-probing instead would
+> hand a frozen checklist a binary it was never checked against.
+>
+> **On resume the recorded value is used, never re-resolved** (§7). Two cases
+> follow. A checklist frozen under `/bin/sh` and resumed where bash exists keeps
+> running under `/bin/sh`: its commands were parsed by dash and dash still runs
+> them, and silently upgrading would move execution off the binary the freeze
+> check validated, which is this defect pointed the other way. A checklist
+> frozen where bash existed and resumed where it does not is **refused** by
+> `cli._require_recorded_shell`, before any item claims a worker, naming the
+> missing binary. Falling back to `/bin/sh` there would run bash-validated
+> commands through dash, which is `r_d8fd827fa511` exactly; re-planning is not
+> available because the checklist is frozen; so the honest third option is to
+> stop and say which package to install.
+
 ```sql
 CREATE TABLE item (
   id             TEXT PRIMARY KEY,       -- i_<12 hex>
@@ -650,6 +702,46 @@ Validation before freeze, all fatal:
 > path). That half is at the landing rather than at the tool seam because
 > SPEC.md §16 gives the delegate its own tool loop, so a `step_tools` refusal
 > would hold on one executor path of two.
+
+> **Amendment, 2026-08-03 (fourth).** A fifth freeze judgement joins the four,
+> run by `plan.validate_freeze_judgements` with them and listed in the same
+> single `plan.ChecklistRefused` (the denominator moves from four to five).
+>
+> **Every verify command and every negative control must parse under the run's
+> recorded shell** (`plan.validate_verify_syntax`, `plan.VerifyDoesNotParse`).
+> The shell is `run.verify_shell` (§1's amendment of the same date, schema v20),
+> read back rather than re-probed, so the binary that parses at freeze is the
+> binary `verify.run_verify` will hand the command to. A check under one shell
+> and an execution under another proves nothing.
+>
+> Source: run `r_d8fd827fa511`, whose 7 process-substitution verifies could not
+> parse under the dash that ran them and whose three parked items had correct
+> code and passing tests. The refusal names the item and quotes the shell's own
+> complaint, because seven items were affected and a refusal that says only
+> "a verify does not parse" sends PLAN back to work out which.
+>
+> **The check is `<shell> -n`, not a pattern.** `-n` reads the command and
+> executes nothing, so it is exact rather than a rule of thumb: it refuses
+> unbalanced quotes, unterminated heredocs and every other syntax error for
+> free, and it cannot disagree with the shell about what the shell accepts. It
+> is also safe to point at unsanctioned model output, since nothing runs. The
+> standing argument for asking the shell rather than parsing it here is
+> `toolchain.required_binaries`, which this repository has had to correct three
+> times for hand-rolled shell parsing; this would have been the fourth.
+>
+> **Both halves, because both execute.** `run_verify` runs the negative control
+> through the same envelope whenever the command exits 0, and on the source run
+> 14 of 40 command strings were affected rather than 7. An empty command or
+> control is skipped here and left to the checks that own it (validation 3 and
+> the negative-control judgement), so one problem is not reported under three
+> names.
+>
+> At freeze for the reason all four before it are: the refusal costs one PLAN
+> call, paid before any session burns, against the three sessions the source run
+> spent and threw away. The other half of the same fix is upstream of the
+> refusal and cheaper still: PLAN is now *told* the shell in its prompt, with
+> the run id and the error string, so the common case is that this judgement
+> never fires.
 
 ### `ASSUMPTIONS.md` and `FINDINGS.md`
 

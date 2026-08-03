@@ -142,7 +142,9 @@ def is_masked_path(root: str | Path, path: str | Path) -> bool:
     return candidate in masked or candidate.resolve() in masked
 
 
-def sandboxed_argv(command: str, root: str | Path) -> list[str]:
+def sandboxed_argv(
+    command: str, root: str | Path, *, shell: str = "/bin/sh"
+) -> list[str]:
     """Wrap a shell ``command`` to run in the sandbox rooted at ``root``.
 
     Inside a fresh user+mount namespace, each of ``MASKED_FILENAMES`` under
@@ -151,13 +153,25 @@ def sandboxed_argv(command: str, root: str | Path) -> list[str]:
     process, and makes the secret unreadable rather than merely unread. The
     ``&&`` chain is fail-closed — if a mask cannot be applied, the command
     does not run at all.
+
+    Two shells, deliberately, and only the inner one is the caller's. The outer
+    ``sh -c <setup>`` runs the mount chain, which this module wrote and which is
+    plain POSIX; the inner ``exec <shell> -c <command>`` runs the caller's
+    command and is the binary the caller's command was written and syntax
+    checked for (``verify.shell_for_run``). It used to be a hardcoded ``sh``,
+    which is how a run's verifies came to be parsed by dash whatever the box
+    had installed. ``exec`` still replaces the wrapper, so the exit status and
+    the masks are unchanged.
     """
     root = Path(root).resolve()
     setup = ""
     for secret in masked_paths(root):
         quoted = shlex.quote(str(secret))
         setup += f"if [ -e {quoted} ]; then mount --bind /dev/null {quoted}; fi && "
-    setup += f"cd {shlex.quote(str(root))} && exec sh -c {shlex.quote(command)}"
+    setup += (
+        f"cd {shlex.quote(str(root))} &&"
+        f" exec {shlex.quote(shell)} -c {shlex.quote(command)}"
+    )
     return ["unshare", "--user", "--map-root-user", "--mount", "sh", "-c", setup]
 
 

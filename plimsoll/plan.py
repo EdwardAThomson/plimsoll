@@ -75,6 +75,7 @@ from pathlib import Path
 from typing import Any
 
 from plimsoll import assembly
+from plimsoll import verify as verify_shell
 from plimsoll.db import LIVE_VERIFY_SQL
 from plimsoll.events import append_event, events_path
 from plimsoll.interpret import (
@@ -384,6 +385,32 @@ class MissingNegativeControl(PlanError):
     verdict on the alternative: optional everywhere "has had a full trial and
     failed it", since the column has been nullable since the schema was written
     and most ticks in this repository were earned without one.
+    """
+
+
+class VerifyDoesNotParse(PlanError):
+    """A verify command the run's own shell cannot parse.
+
+    Run ``r_d8fd827fa511`` wrote its differential checks the way the task
+    invited, with bash process substitution::
+
+        diff <($PY -m filters.wc < f) <(/usr/bin/wc < f)
+
+    7 of its 20 frozen ``verify_cmd`` rows used ``<(`` or ``>(``, 14 of 40
+    command strings once negative controls are counted, across seven items.
+    ``/bin/sh`` on that box is dash, which cannot parse the construct, and both
+    arms of ``verify._run_shell`` reached ``/bin/sh``. Every receipt carried
+    ``sh: 1: Syntax error: "(" unexpected``. Three items parked; their modules
+    were correct, matched the real binaries under bash, and their 33 tests
+    passed. Three good model sessions were discarded over a shell dialect PLAN
+    had never been told it was writing for.
+
+    Checked by asking the shell (``verify.syntax_error``, i.e. ``<shell> -n``)
+    rather than by looking for ``<(``. Two reasons, and the second is the
+    stronger: the parse is exact, so unbalanced quotes and unterminated
+    heredocs are refused for free; and ``toolchain.required_binaries`` is this
+    package's standing record of what hand-rolled shell parsing costs, three
+    defects so far, and this would have been the fourth.
     """
 
 
@@ -919,6 +946,80 @@ def _assembly_message(problems: tuple[str, ...]) -> str:
     )
 
 
+def _unparseable_verifies(
+    checklist: Checklist, shell: str
+) -> tuple[str, ...]:
+    """One line per verify or control ``shell`` refuses to parse.
+
+    Both halves, because both are executed: ``run_verify`` runs the negative
+    control through the same envelope as the command whenever the command
+    exits 0, and a control that cannot parse is a control that has never been
+    shown to fail for the reason it claims. On run ``r_d8fd827fa511`` the
+    controls were exactly as affected as the commands, 14 of 40 strings.
+
+    Empty commands are skipped rather than refused: a missing command is
+    validation 3's business (``MissingVerifyCommand``) and a missing control is
+    ``validate_negative_controls``'s, and reporting one problem under three
+    names helps nobody.
+    """
+    offences: list[str] = []
+    for item in checklist.items:
+        for v in item.verify:
+            candidates = (("verify", v.command), ("negative_control", v.negative_control))
+            for label, command in candidates:
+                if not command or not command.strip():
+                    continue
+                complaint = verify_shell.syntax_error(command, shell=shell)
+                if complaint is None:
+                    continue
+                offences.append(
+                    f"  {item.id} (ordinal {item.ordinal}, {item.statement!r})\n"
+                    f"    {label}: {command}\n"
+                    f"    {shell} -n says: {complaint}"
+                )
+    return tuple(offences)
+
+
+def _syntax_message(problems: tuple[str, ...], shell: str) -> str:
+    plural = "command" if len(problems) == 1 else "commands"
+    return (
+        f"{len(problems)} verify {plural} do not parse under {shell}, which is"
+        " the shell this run's verifies execute under:\n"
+        + "\n".join(problems)
+        + f"\nEach one was parsed with `{shell} -n`, which reads the command"
+        " and executes nothing, and it is the same binary `verify.run_verify`"
+        " will hand it to. A check under one shell and an execution under"
+        " another would prove nothing. A frozen command that cannot parse can"
+        " never run, so the item fails on the shell rather than on the work."
+        " Run r_d8fd827fa511 froze 7 of 20 verify commands using bash process"
+        " substitution (`diff <(a) <(b)`) where /bin/sh is dash; every receipt"
+        ' carried `sh: 1: Syntax error: "(" unexpected`, and three items whose'
+        " modules were correct and whose 33 tests passed were parked and their"
+        f" sessions discarded. Write the command in the syntax {shell} accepts:"
+        " where you would reach for process substitution, redirect each side to"
+        " a temporary file and compare those."
+    )
+
+
+def validate_verify_syntax(checklist: Checklist, *, shell: str = verify_shell.POSIX_SHELL) -> None:
+    """Refuse a verify or control the run's own shell cannot parse.
+
+    The fifth freeze judgement, and the same animal as the other four: not a
+    structural fact about the graph but a judgement about whether the checklist
+    can do what it claims. It differs from them in being *exact*: the shell
+    itself answers, so there is no rule of thumb to be wrong about.
+
+    ``shell`` must be the run's recorded shell (``verify.shell_for_run``), and
+    ``plan()`` passes it. The default is the floor, ``/bin/sh``, matching what
+    every run frozen before schema v20 executed under; it is deliberately not a
+    fresh ``resolve_shell()``, because a second probe is a second answer and
+    this check is worth exactly as much as its agreement with the executor.
+    """
+    problems = _unparseable_verifies(checklist, shell)
+    if problems:
+        raise VerifyDoesNotParse(_syntax_message(problems, shell))
+
+
 # The freeze-time judgements, in the order `validate_freeze_judgements` runs
 # them. Named rather than counted so the refusal's denominator cannot drift
 # from the number of checks that exist.
@@ -927,10 +1028,13 @@ FREEZE_JUDGEMENTS = (
     "verify targets",
     "negative controls",
     "assembled documents",
+    "verify shell syntax",
 )
 
 
-def validate_freeze_judgements(checklist: Checklist) -> None:
+def validate_freeze_judgements(
+    checklist: Checklist, *, shell: str = verify_shell.POSIX_SHELL
+) -> None:
     """Run every freeze-time judgement and refuse once, listing all of them.
 
     The rules are independent and each can be run alone
@@ -947,6 +1051,12 @@ def validate_freeze_judgements(checklist: Checklist) -> None:
     catch is an item that writes the document without declaring it, which is
     `assembly.direct_writes` at the landing: the belt to this brace, and the
     only one of the two that reaches the delegate path's own tool loop.
+
+    The fifth is the only one that runs a subprocess, one ``<shell> -n`` per
+    command and per control, and the only one that is exact rather than a rule
+    of thumb: the shell answers for itself. It costs one PLAN call when it
+    fires, paid before any session burns, against the three sessions run
+    r_d8fd827fa511 spent and threw away.
     """
     sections: list[str] = []
     problems: list[str] = []
@@ -966,6 +1076,10 @@ def validate_freeze_judgements(checklist: Checklist) -> None:
     if assembled:
         sections.append(_assembly_message(assembled))
         problems.extend(assembled)
+    unparseable = _unparseable_verifies(checklist, shell)
+    if unparseable:
+        sections.append(_syntax_message(unparseable, shell))
+        problems.extend(unparseable)
     if not sections:
         return
     raise ChecklistRefused(
@@ -1360,6 +1474,7 @@ def _render_prompt(
     interpretation: InterpretResult,
     environment: str = "",
     refusal: str = "",
+    shell: str = verify_shell.POSIX_SHELL,
 ) -> str:
     acceptance = "\n".join(
         f"- {e.criterion} — verified by: {e.command}" for e in interpretation.acceptance
@@ -1412,6 +1527,20 @@ def _render_prompt(
         "are imagining. Naming a module or function the implementation has not "
         "been told to create makes the verify a guess about someone else's "
         "design decision.\n"
+        f"- The shell is {shell}. Every verify command and every negative "
+        f"control is executed by {shell} and by nothing else, so write for "
+        "that shell and no other. The harness parses each of them with "
+        f"`{shell} -n` at freeze and refuses the whole checklist if one does "
+        "not parse, which costs a re-plan you can avoid by writing for the "
+        "shell you have been given here. This is not hypothetical: run "
+        "r_d8fd827fa511 wrote its differential checks as `diff <(new) "
+        "<(reference)`, bash process substitution, on a box whose /bin/sh is "
+        "dash. 7 of its 20 verify commands used it, every receipt read `sh: 1: "
+        'Syntax error: "(" unexpected`, and three items whose code was correct '
+        "and whose 33 tests passed were parked and their work discarded. Where "
+        "the shell above is not bash, avoid process substitution, `[[`, "
+        "arrays, `local`, `echo -e` and `${var^^}`; redirect each side to a "
+        "temporary file and compare the files instead.\n"
         "- Do NOT assert on the item's own commit. The harness runs the verify "
         "FIRST and commits only after it passes, so at verify time the item's "
         "work is in the working tree and no commit for it exists: a verify "
@@ -1501,10 +1630,20 @@ def plan(
     exactly one attempt calls this and gets today's behaviour.
     """
     root = Path(root)
+    # Read off the run row, not probed: `cli.cmd_run` resolved it once and
+    # recorded it (schema v20), and `verify.run_verify` will read the same row
+    # back when the frozen commands execute. One recorded answer is what makes
+    # the freeze check below worth anything. Parse under one shell, execute
+    # under another, and run r_d8fd827fa511's defect is rebuilt with extra
+    # steps. It is also what PLAN is told, so the model is writing for the
+    # binary that will judge it.
+    shell = verify_shell.shell_for_run(conn, run_id)
 
     turn = Turn(backend=backend, model=model, tools=[EMIT_CHECKLIST_TOOL])
     refusal = refusal_feedback(prior_refusals[-1]) if prior_refusals else ""
-    turn.add_user(_render_prompt(prompt, interpretation, environment, refusal))
+    turn.add_user(
+        _render_prompt(prompt, interpretation, environment, refusal, shell=shell)
+    )
     response = turn.send()
 
     call = next((c for c in response.tool_calls if c.name == "emit_checklist"), None)
@@ -1520,7 +1659,7 @@ def plan(
     # effect: a checklist refused here writes no file and no rows, so PLAN can
     # simply be run again (r_8d33e3b4185c). One refusal listing everything,
     # not three refusals costing a call each.
-    validate_freeze_judgements(checklist)
+    validate_freeze_judgements(checklist, shell=shell)
 
     checklist_path = root / CHECKLIST_FILENAME
     stamp = render_stamp(run_id, generated_at, regenerable=False)

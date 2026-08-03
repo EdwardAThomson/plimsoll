@@ -38,6 +38,7 @@ from pathlib import Path
 
 from plimsoll import amend, bounds, detached, lifecycle, loop, presets, queue, safety, watcher
 from plimsoll import environment as env_probe
+from plimsoll import verify as verify_shell
 from plimsoll.db import open_db
 from plimsoll.events import events_path
 from plimsoll.executor import DelegateExecutor
@@ -181,6 +182,7 @@ def _insert_run_row(
     now: int,
     ceiling_unit: str | None = None,
     ceiling_value: float | None = None,
+    verify_shell: str | None = None,
 ) -> None:
     """The run row at run start, `backend` and `executor` kept distinct.
 
@@ -194,12 +196,19 @@ def _insert_run_row(
     The two ceiling columns default to NULL here rather than to §5's figures,
     which is the whole of "no default": a run whose operator named neither flag
     has no ceiling, and `lifecycle.check_run_ceiling` has nothing to check.
+
+    `verify_shell` (schema v20) is the one place the run's shell is decided.
+    Every later reader takes it from this row through `verify.shell_for_run`:
+    PLAN, to state it in its prompt and to parse the frozen commands with
+    `<shell> -n`; `verify.run_verify`, to execute them. NULL here reads back as
+    `/bin/sh`, which is what a run with no recorded shell has always used.
     """
     with conn:
         conn.execute(
             "INSERT INTO run (id, prompt, mode, goal, disposition, backend,"
-            " model, preset, executor, started_at, ceiling_unit, ceiling_value)"
-            " VALUES (?, ?, 'closed', '', 'create', ?, ?, ?, ?, ?, ?, ?)",
+            " model, preset, executor, started_at, ceiling_unit, ceiling_value,"
+            " verify_shell)"
+            " VALUES (?, ?, 'closed', '', 'create', ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 run_id,
                 prompt,
@@ -210,6 +219,7 @@ def _insert_run_row(
                 now,
                 ceiling_unit,
                 ceiling_value,
+                verify_shell,
             ),
         )
 
@@ -313,11 +323,22 @@ def cmd_run(args: argparse.Namespace) -> int:
         # real run planned eleven `python -m pytest` verifies on a box with no
         # `python`, and every item was unbuildable the moment it froze (§6).
         env_block = env_probe.render()
+        # Resolved here and nowhere else in the package. It goes onto the run
+        # row below, PLAN reads it back to write for it and to parse the frozen
+        # commands with `<shell> -n`, and `verify.run_verify` reads it back to
+        # execute them. One probe, one record, many readers: a second probe is
+        # a second answer, and run r_d8fd827fa511 is what a checklist written
+        # for one shell and executed by another costs.
+        shell = verify_shell.resolve_shell()
         print(
             f"survey: {len(inventory)} document(s); "
             f"interpreter {env_probe.python_interpreter()}",
             flush=True,
         )
+        # Disclosed rather than assumed. PLAN is told this same string, and an
+        # operator reading the preamble can see which dialect the run's frozen
+        # verifies were written for before a single item runs.
+        print(f"verify shell: {shell}", flush=True)
 
         _insert_run_row(
             conn,
@@ -329,6 +350,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             now=now,
             ceiling_unit=ceiling_unit,
             ceiling_value=ceiling_value,
+            verify_shell=shell,
         )
 
         interp = interpret(
@@ -512,6 +534,44 @@ def cmd_control(args: argparse.Namespace) -> int:
     return 0
 
 
+def _require_recorded_shell(run: sqlite3.Row) -> None:
+    """Refuse a resume whose recorded verify shell is not on this machine.
+
+    A run's checklist is frozen against one shell: PLAN was told which
+    (`plan._render_prompt`), every command and control was parsed by it
+    (`plan.validate_verify_syntax`), and `verify.run_verify` executes under it.
+    A resume on a different machine, or the same machine after someone removed
+    a package, can meet a recorded shell that is not there.
+
+    Refused, not downgraded. Falling back to `/bin/sh` is the defect itself:
+    commands validated under bash executed by dash is exactly run
+    r_d8fd827fa511, where 7 of 20 verifies could not parse and three items with
+    correct code were parked. Nor can the checklist be re-planned, because it is
+    frozen, and there is no third option that keeps the frozen commands
+    meaningful. So the run stops here, before any item claims a worker, with the
+    two things the operator can act on: which binary is missing, and that
+    installing it makes the run resumable exactly as it was.
+
+    NULL passes: a row written before schema v20 recorded nothing, and
+    `verify.shell_for_run` answers `/bin/sh` for it, which every pre-v20 run
+    already used and which POSIX guarantees is there.
+    """
+    shell = run["verify_shell"] if "verify_shell" in run.keys() else None
+    if not shell or os.access(shell, os.X_OK):
+        return
+    raise CliError(
+        f"run {run['id']} froze its checklist against {shell}, which is not"
+        " executable on this machine. Every verify command and negative control"
+        " in that checklist was parsed by that binary at freeze and has to be"
+        " run by it; resuming under a different shell would judge the work with"
+        " a parser it was never written for, which is the failure this column"
+        " exists to prevent (run r_d8fd827fa511: 7 of 20 verifies used bash"
+        " syntax, /bin/sh was dash, and three items whose code was correct were"
+        f" parked). Install {shell} and resume, or start a fresh run here, whose"
+        " PLAN will be told the shell this machine actually has."
+    )
+
+
 def cmd_resume(args: argparse.Namespace) -> int:
     """Restart a detached loop over an existing run's queue.
 
@@ -520,7 +580,10 @@ def cmd_resume(args: argparse.Namespace) -> int:
     re-spawns the child and `run_loop` hands out the next unclaimed item.
     Executor and model come off the run row rather than being re-specified,
     so a resumed run cannot silently change either and make its own numbers
-    incomparable (SCHEMA.md §1).
+    incomparable (SCHEMA.md §1). The verify shell comes off it for the same
+    reason and a stronger one: the frozen commands were parsed by that binary
+    at freeze, so they have to be executed by it. It is not re-resolved here,
+    and the one case that leaves is the one checked below.
     """
     root = Path(args.directory).expanduser().resolve()
     _require_state(root)
@@ -529,6 +592,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
         run = _latest_open_run(conn)
     finally:
         conn.close()
+
+    _require_recorded_shell(run)
 
     if run["ended_at"] is not None:
         raise CliError(

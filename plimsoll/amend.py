@@ -62,6 +62,7 @@ import hashlib
 import sqlite3
 from pathlib import Path
 
+from plimsoll import verify
 from plimsoll.events import append_event
 
 __all__ = [
@@ -206,7 +207,12 @@ def _justifying_finding(
 
 
 def _prove(
-    root: str | Path, *, command: str, negative_control: str, timeout_s: int
+    root: str | Path,
+    *,
+    command: str,
+    negative_control: str,
+    timeout_s: int,
+    shell: str | None = None,
 ) -> tuple[int, int]:
     """Run the control, then the replacement; return ``(control, replacement)``.
 
@@ -225,11 +231,19 @@ def _prove(
     one command in this codebase an agent chooses in order to be judged by it.
     Imported inside the function, as ``unpark`` imports ``queue``: ``loop``
     pulls in most of the package and ``amend`` is reached from the CLI.
+
+    ``shell`` is the run's recorded verify shell (``verify.shell_for_run``, and
+    ``amend_verify`` is what fills it), for the reason the envelope is borrowed
+    at all: the replacement is being judged here in order to be trusted by the
+    loop later, and a judgement under a different interpreter from the
+    execution is not a judgement about the same command. ``None`` falls through
+    to ``_run_shell``'s own default, which is the floor every pre-v20 run used.
     """
     from plimsoll.loop import _run_shell
 
     root = Path(root)
-    control_exit, _ = _run_shell(negative_control, root, timeout_s)
+    envelope = {} if shell is None else {"shell": shell}
+    control_exit, _ = _run_shell(negative_control, root, timeout_s, **envelope)
     if control_exit in NOTHING_RAN:
         raise NothingRan(
             f"the negative control exited {control_exit}: the shell could not run"
@@ -241,7 +255,7 @@ def _prove(
             f"the negative control `{negative_control}` exited 0. It must fail,"
             " or nothing here shows the replacement can (SPEC.md §3 rule 3)"
         )
-    replacement_exit, _ = _run_shell(command, root, timeout_s)
+    replacement_exit, _ = _run_shell(command, root, timeout_s, **envelope)
     if replacement_exit in NOTHING_RAN:
         raise NothingRan(
             f"the replacement exited {replacement_exit}: the shell could not run"
@@ -326,6 +340,7 @@ def amend_verify(
         command=command,
         negative_control=negative_control,
         timeout_s=timeout_s,
+        shell=verify.shell_for_run(conn, run_id),
     )
 
     (seq,) = conn.execute(

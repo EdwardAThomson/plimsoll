@@ -595,7 +595,7 @@ def test_assembled_and_control_freeze_refuses_the_document_in_an_items_scope(
     assert "assembled document" in message
     assert message.count(LEDGER) >= 2
     assert "parts/" in message, "the refusal names the fragment path to write instead"
-    assert "of 4 freeze checks failed" in message
+    assert f"of {len(plan.FREEZE_JUDGEMENTS)} freeze checks failed" in message
 
     # The discriminating half: drop the scope entry and the same checklist
     # freezes.

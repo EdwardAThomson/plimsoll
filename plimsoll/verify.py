@@ -13,11 +13,31 @@ sandbox with ``.env`` masked where the kernel allows it, ``safety.agent_env()``
 either way, and a hang converted to exit 124 rather than an exception.
 ``amend.py`` borrows it deliberately, so that an amendment's negative control
 is judged in the same envelope as the verify it is replacing.
+
+**Which shell that envelope is** used to be nobody's decision and therefore
+everybody's assumption. Both arms of ``_run_shell`` reached ``/bin/sh`` (the
+sandbox arm ends ``exec sh -c <command>``, the degraded arm was
+``subprocess.run(shell=True)``), and on this machine ``/bin/sh`` is dash. PLAN
+was never told that, wrote the differential check the task asked for as
+``diff <($PY -m filters.wc < f) <(/usr/bin/wc < f)``, and 7 of run
+``r_d8fd827fa511``'s 20 frozen verify commands used bash process substitution
+across seven items. Dash cannot parse it; every receipt carried
+``sh: 1: Syntax error: "(" unexpected``. The three parked items' modules were
+correct and their test suites passed under bash, so the harness discarded three
+good model sessions over a shell dialect.
+
+So the shell is now **resolved once** (``resolve_shell``), **recorded** on the
+run row (``run.verify_shell``, schema v20), **stated to PLAN** in its prompt,
+**checked at freeze** with ``<shell> -n`` (``plan.validate_verify_syntax``), and
+**read back** here rather than probed again (``shell_for_run``). The reading
+back is the load-bearing half: a freeze that parses under one binary while the
+verify executes under another is the same bug with extra steps.
 """
 
 from __future__ import annotations
 
 import hashlib
+import shutil
 import sqlite3
 import subprocess
 import time
@@ -26,6 +46,98 @@ from pathlib import Path
 from plimsoll import receipts, safety
 from plimsoll.db import LIVE_VERIFY_SQL
 from plimsoll.events import append_event
+
+# What ``sh`` has always meant here, and what every run frozen before schema
+# v20 executed under: both arms of ``_run_shell`` reached it and neither said
+# so. It is also the floor, since POSIX sh exists on every box this could run on,
+# so it is the default for every entry point that has not been handed the
+# run's recorded answer.
+POSIX_SHELL = "/bin/sh"
+
+# ``-n`` reads the command and does not execute it, so this only has to cover
+# the parse. Ten seconds is the same order as ``safety.sandbox_available``'s
+# probe and costs nothing on the path that answers in milliseconds.
+SYNTAX_CHECK_TIMEOUT_S = 10
+
+# A shell that could not be started at all. 127 is the shell's own convention
+# for "command not found", which is exactly what a recorded shell missing from
+# this machine is; ``amend.NOTHING_RAN`` already reads it that way.
+SHELL_NOT_FOUND = 127
+
+
+def resolve_shell() -> str:
+    """Choose the shell this run's verifies are written for and run under.
+
+    Called **once**, at run start, by ``cli.cmd_run``, which records the answer
+    on the run row. Nothing else calls it: every other reader takes the
+    recorded value through ``shell_for_run``, because two independent probes
+    are two answers that can differ, and the whole defect here was a command
+    validated against one shell and executed by another.
+
+    bash when there is one, ``/bin/sh`` otherwise. Preferring bash is a choice
+    about what PLAN can express rather than about correctness: process
+    substitution, ``[[`` and arrays are what a model reaches for unprompted,
+    and a box with bash installed has no reason to refuse them. An **absolute
+    path**, so that a PATH difference between the process that froze the
+    checklist and the process that runs the loop cannot swap the binary
+    underneath a frozen command.
+    """
+    return shutil.which("bash") or POSIX_SHELL
+
+
+def shell_for_run(conn: sqlite3.Connection, run_id: str) -> str:
+    """The shell recorded for this run (schema v20), never a fresh probe.
+
+    NULL, or a run row that predates the column, reads back as ``POSIX_SHELL``.
+    That is the truthful answer for those rows rather than a guess: every run
+    frozen before v20 executed its verifies under ``/bin/sh``, because that is
+    what ``shell=True`` and the sandbox's ``exec sh -c`` both were. Re-probing
+    instead would hand a frozen checklist a binary it was never checked
+    against, which is this defect pointed the other way.
+    """
+    row = conn.execute(
+        "SELECT verify_shell FROM run WHERE id = ?", (run_id,)
+    ).fetchone()
+    if row is None or not row[0]:
+        return POSIX_SHELL
+    return str(row[0])
+
+
+def syntax_error(command: str, *, shell: str = POSIX_SHELL) -> str | None:
+    """``shell``'s own complaint about ``command``, or None if it parses.
+
+    ``-n`` is the shell reading its input and refusing to run it, so this is an
+    **exact** parse by the very binary that will later execute the command, not
+    a regex hunting for the constructs we happen to have been bitten by. It
+    therefore catches unbalanced quotes, an unterminated heredoc and every
+    other syntax error for free. It also executes nothing: no command
+    substitution runs, no file is written, so it is safe to point at a frozen
+    checklist's commands before any of them has been sanctioned.
+
+    ``toolchain.required_binaries`` is the standing argument for this: three
+    separate defects have come out of parsing shell by hand in this package,
+    and the fourth was avoidable by asking the shell.
+
+    Fail-open on a shell that cannot be started, matching ``toolchain``'s rule:
+    a check we could not perform is not evidence against the command. The
+    missing shell is a real problem, and it is reported where it can be acted
+    on (``cli.cmd_resume``) rather than as a verdict on a command that may be
+    perfectly good.
+    """
+    try:
+        proc = subprocess.run(
+            [shell, "-n", "-c", command],
+            capture_output=True,
+            text=True,
+            timeout=SYNTAX_CHECK_TIMEOUT_S,
+            env=safety.agent_env(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode == 0:
+        return None
+    complaint = (proc.stderr or proc.stdout or "").strip()
+    return complaint or f"{shell} -n exited {proc.returncode}"
 
 
 def _text(chunk: str | bytes | None) -> str:
@@ -37,7 +149,9 @@ def _text(chunk: str | bytes | None) -> str:
     return chunk
 
 
-def _run_shell(command: str, root: Path, timeout_s: int) -> tuple[int, str]:
+def _run_shell(
+    command: str, root: Path, timeout_s: int, *, shell: str = POSIX_SHELL
+) -> tuple[int, str]:
     """One shell command → (exit_code, combined output); a hang is exit 124.
 
     The ``timeout(1)`` convention, never an exception: a hung verify on an
@@ -49,16 +163,29 @@ def _run_shell(command: str, root: Path, timeout_s: int) -> tuple[int, str]:
     degrades to a plain shell — a hardened kernel must not brick the loop.
     Either way the environment is ``agent_env()``, so ``SSH_AUTH_SOCK``
     never reaches an agent-side command.
+
+    ``shell`` is named on **both** arms and is the same binary the freeze check
+    parsed the command with. The degraded arm was ``shell=True``, which is
+    ``/bin/sh`` and nothing else; naming the interpreter explicitly is what
+    stops the two arms from being able to disagree, and what lets the run use
+    bash where the box has one. Callers inside a run take it from
+    ``shell_for_run``; the default is the floor every pre-v20 run used.
+
+    A shell that will not start (a checklist frozen where bash existed, resumed
+    where it does not) is exit 127 with the OS's message, never an exception:
+    the docstring rule above is about hangs and it is about this too. It should
+    not be reachable, since ``cli.cmd_resume`` refuses that resume outright, but
+    a loop that crashes with an item stranded in ``verifying`` is a worse way to
+    find out.
     """
-    argv: str | list[str]
-    if safety.sandbox_available():
-        argv, use_shell = safety.sandboxed_argv(command, root), False
-    else:
-        argv, use_shell = command, True
+    argv = (
+        safety.sandboxed_argv(command, root, shell=shell)
+        if safety.sandbox_available()
+        else [shell, "-c", command]
+    )
     try:
         proc = subprocess.run(
             argv,
-            shell=use_shell,
             cwd=root,
             capture_output=True,
             text=True,
@@ -68,6 +195,8 @@ def _run_shell(command: str, root: Path, timeout_s: int) -> tuple[int, str]:
         return proc.returncode, _text(proc.stdout) + _text(proc.stderr)
     except subprocess.TimeoutExpired as exc:
         return 124, _text(exc.stdout) + _text(exc.stderr)
+    except OSError as exc:
+        return SHELL_NOT_FOUND, f"cannot run {shell}: {exc}"
 
 
 def run_verify(
@@ -90,7 +219,13 @@ def run_verify(
     exit 0, the one case where its result gates a tick; its own hang is
     exit 124, which counts as "proved it can fail".
     Returns (command, exit_code) for the last command run.
+
+    The shell is read off the run row once, here, and handed to every
+    execution below: the command was parsed by that binary at freeze
+    (``plan.validate_verify_syntax``), so it has to be executed by that binary
+    or the check proved nothing.
     """
+    shell = shell_for_run(conn, run_id)
     rows = conn.execute(
         "SELECT id, command, timeout_s, negative_control, assertion_regex"
         " FROM verify_cmd WHERE item_id = ?"
@@ -100,13 +235,13 @@ def run_verify(
     command, exit_code = "", 0
     for vid, command, timeout_s, control, assertion_regex in rows:
         started = time.monotonic()
-        exit_code, output = _run_shell(command, root, timeout_s)
+        exit_code, output = _run_shell(command, root, timeout_s, shell=shell)
         duration_ms = int((time.monotonic() - started) * 1000)
         tree_sha = receipts.worktree_sha(root, item_scope)
         assertion_count = receipts.parse_assertion_count(output, assertion_regex)
         control_exit = None
         if exit_code == 0 and control is not None:
-            control_exit, _ = _run_shell(control, root, timeout_s)
+            control_exit, _ = _run_shell(control, root, timeout_s, shell=shell)
         receipts.write_receipt(
             conn,
             path,

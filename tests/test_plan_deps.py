@@ -188,7 +188,13 @@ class TestTheRunThatCostNineHours:
                     created_at=NOW,
                 )
             message = str(excinfo.value)
-            assert "2 of 4 freeze checks failed" in message
+            # The denominator is read off `FREEZE_JUDGEMENTS` rather than
+            # retyped: it is the count of checks that exist, and a fifth
+            # (verify shell syntax) has already made a literal wrong once.
+            assert (
+                f"2 of {len(plan.FREEZE_JUDGEMENTS)} freeze checks failed"
+                in message
+            )
             assert f"depends on {_iid(0)}" in message
             assert "no negative control" in message
             assert not (tmp_path / "checklist.yaml").exists()
@@ -893,7 +899,9 @@ class TestOneRefusalNotThree:
         with pytest.raises(plan.ChecklistRefused) as excinfo:
             plan.validate_freeze_judgements(self._all_three())
         message = str(excinfo.value)
-        assert "3 of 4 freeze checks failed" in message
+        assert (
+            f"3 of {len(plan.FREEZE_JUDGEMENTS)} freeze checks failed" in message
+        )
         assert "dependency edge unjustified" in message
         assert "will not exist" in message
         assert "no negative control" in message
