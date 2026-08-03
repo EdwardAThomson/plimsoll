@@ -663,9 +663,11 @@ def cmd_resume(args: argparse.Namespace) -> int:
         backend="live" if executor_kind == "loop" else "faux",
         model=model,
         executor=executor_kind,
+        max_parallel=args.max_parallel,
     )
     print(
-        f"resumed {run['id']}  executor={executor_kind}  model={model}\n"
+        f"resumed {run['id']}  executor={executor_kind}  model={model}"
+        f"  max-parallel={args.max_parallel}\n"
         f"detached, pid {pid}. Follow with: plimsoll progress {root}"
     )
     # A resumed run is as unattended as a detached one, and it is the run
@@ -1042,6 +1044,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="a shell command the watcher feeds each alert to as one JSON"
         " line on stdin. Alerts are appended to"
         f" .plimsoll/{watcher.ALERTS_FILENAME} either way",
+    )
+    res.add_argument(
+        "--max-parallel",
+        type=int,
+        default=1,
+        help="how many independent items may run at once, as on `run`. Not"
+        " inherited: the run row does not record what the original was, so a"
+        " resumed run is serial unless you say otherwise. A run started with"
+        " --max-parallel 4 and resumed without this flag silently becomes"
+        " serial, which is what this flag exists to stop being a surprise",
     )
     res.set_defaults(func=cmd_resume)
 
