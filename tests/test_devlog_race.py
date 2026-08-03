@@ -149,22 +149,37 @@ def _run_barriered(conn, root: Path, writer) -> list[BaseException]:
     at the same instant. Returns whatever the threads raised; always joins.
 
     Each thread gets its own connection (``db.reconnect``), because transaction
-    state is per connection and a parallel batch already works that way.
+    state is per connection and a parallel batch already works that way. Those
+    connections are opened **here**, before any thread starts, and that is not
+    tidying. `db.reconnect` finds the database file by reading
+    ``PRAGMA database_list`` off the connection it is handed, and N threads
+    running that against one ``sqlite3.Connection`` at once read back each
+    other's statement. It surfaces as ``'NoneType' object is not subscriptable``
+    inside `reconnect`, or as ``cannot reconnect to an in-memory database``
+    raised against a database plainly on disk, thrown from a thread that has
+    not reached the subject of this file yet.
+
+    `lifecycle._drive_batch` hoisted its own reconnects out of its workers for
+    exactly this reason and says so in a comment; this helper kept doing the
+    old thing and took a full-suite failure for it on 2026-08-03. Four threads
+    reconnecting simultaneously off one connection fail on the first attempt,
+    every time. Here they only overlapped when thread start-up happened to line
+    them up, which is what made it a once-in-hundreds flake instead of a broken
+    test. `tests/test_parallel_build.py` holds the control on the harness side.
     """
     barrier = threading.Barrier(len(IDS), timeout=BARRIER_TIMEOUT)
     errors: list[BaseException] = []
     lock = threading.Lock()
+    # Serialised by construction: nothing else is running when this line does.
+    own_connections = {item_id: reconnect(conn) for item_id in IDS}
 
     def work(item_id: str) -> None:
-        own = reconnect(conn)
         try:
             barrier.wait()
-            writer(own, root, item_id)
+            writer(own_connections[item_id], root, item_id)
         except BaseException as exc:  # noqa: BLE001 - reported, not swallowed
             with lock:
                 errors.append(exc)
-        finally:
-            own.close()
 
     threads = [threading.Thread(target=work, args=(i,), daemon=True) for i in IDS]
     for thread in threads:
@@ -175,6 +190,8 @@ def _run_barriered(conn, root: Path, writer) -> list[BaseException]:
             assert not thread.is_alive(), "a DEVLOG writer thread never returned"
     finally:
         barrier.abort()  # nothing can stay parked on it after we stop waiting
+        for own in own_connections.values():
+            own.close()
     return errors
 
 

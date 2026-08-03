@@ -44,6 +44,17 @@ Every test here creates worktrees and threads. The ``repo`` fixture reaps every
 linked worktree before it lets go, on failure as well as on success, and every
 barrier and event carries a timeout, because a suite that leaks worktrees or
 hangs is its own incident.
+
+**Every test here needs the machine to have room for the batch, so it is
+pinned rather than hoped for.** ``capacity.affordable_workers`` re-probes at
+each dispatch and `isolation.parallel_batch` returns nothing at all when the
+answer is one worker, so under about 2560 MiB available T1's barrier times
+out, T2's intervals stop overlapping, T7's sibling is never mid-work, and M1
+never produces the collision it is named after. That is not the tests being
+delicate: it is the tests silently changing subject on a loaded box, and it
+cost two agents an afternoon on 2026-08-03. ``_pinned_machine`` below fixes
+the reading; ``-k "pinned and control"`` is what proves the pin is doing the
+work.
 """
 
 from __future__ import annotations
@@ -97,6 +108,19 @@ def _registered_worktrees(root: Path) -> list[str]:
         if line.startswith("worktree ")
     ]
     return [p for p in paths if Path(p).resolve() != Path(root).resolve()]
+
+
+@pytest.fixture(autouse=True)
+def _pinned_machine(pinned_capacity):
+    """The machine every test in this file needs, stated instead of assumed.
+
+    See the module docstring. Autouse and file-wide because the serial
+    controls want it too: ``max_parallel=1`` never reaches
+    `capacity.affordable_workers`, so pinning there changes nothing and
+    leaves one rule for the file rather than a list of exceptions to
+    remember. Nothing here reads the real machine, so nothing here loses
+    anything by not being able to.
+    """
 
 
 @pytest.fixture
@@ -225,6 +249,67 @@ def _drive(conn, path, repo, executor, *, max_parallel, clock=None):
         executor=executor,
         clock=clock,
     )
+
+
+# --- the pin's own control ---------------------------------------------------
+#
+# Select with `-k "pinned and control"`.
+
+
+def test_pinned_capacity_control_a_two_item_batch_is_really_dispatched(db):
+    """The condition every test below depends on, asserted rather than assumed.
+
+    T1 proves two items were inside EXECUTE at once by making the dispatcher
+    fail a barrier if they were not, and every other test here depends on the
+    same batch forming without saying so. What none of them can say is *why*
+    it formed, and on 2026-08-03 the answer stopped being "the dispatcher" and
+    became "the box happened to have 4 GB free". This asserts the batch that
+    `_pinned_machine` buys: two ready parallel build items, and
+    `isolation.parallel_batch` handing back both of them.
+
+    Its point is what it catches. If the pin is removed, renamed, or quietly
+    stops reaching `capacity.probe`, this fails on the machine the suite
+    actually runs on instead of eleven other tests failing somewhere else for
+    a reason none of them names.
+    """
+    conn, _ = db
+    a, b = _ids(2)
+    _mk_build_item(conn, a, ordinal=0, verify="true", scope=("alpha.py",))
+    _mk_build_item(conn, b, ordinal=1, verify="true", scope=("beta.py",))
+    _freeze(conn)
+
+    assert isolation.parallel_batch(conn, RUN_ID, limit=2) == [a, b]
+
+
+def test_pinned_capacity_control_a_starved_machine_narrows_it_to_nothing(
+    db, monkeypatch
+):
+    """And the other half: the pin is load-bearing, not decorative.
+
+    The same two eligible items on a machine reporting 1200 MiB. `ROADMAP.md`
+    item 5's diagnosis is that `capacity.affordable_workers` allows one worker
+    there and `isolation.parallel_batch` returns nothing rather than a batch of
+    one, so the two items run serially and every test above changes subject
+    without failing. Forced here so that reading is a fact of the suite rather
+    than a paragraph in a document.
+
+    Patched inline rather than through a second fixture, because this file's
+    autouse pin patches the same attribute and which of two fixtures won would
+    be invisible at the point it mattered.
+    """
+    from plimsoll import capacity
+
+    conn, _ = db
+    a, b = _ids(2)
+    _mk_build_item(conn, a, ordinal=0, verify="true", scope=("alpha.py",))
+    _mk_build_item(conn, b, ordinal=1, verify="true", scope=("beta.py",))
+    _freeze(conn)
+    starved = capacity.Capacity(1200, "a machine under load", 4.0, "forced")
+    monkeypatch.setattr(capacity, "probe", lambda: starved)
+
+    allowed, reason = capacity.affordable_workers(2)
+    assert allowed == 1 and reason is not None and "1200 MiB available" in reason
+    assert isolation.parallel_batch(conn, RUN_ID, limit=2) == []
 
 
 # --- T1: two build items are inside EXECUTE at the same time -----------------
@@ -980,7 +1065,9 @@ def test_m1_control_a_run_with_no_collision_reports_none(repo, db):
 # --- the barrier itself ------------------------------------------------------
 
 
-def test_the_landing_barrier_holds_ordinal_order_not_completion_order(repo, db):
+def test_the_landing_barrier_holds_ordinal_order_not_completion_order(
+    repo, db, tmp_path
+):
     """The item that finishes first does not land first, and says it is waiting.
 
     §5's own words are *"in ordinal order, one item at a time"*. Item 2 here
@@ -989,6 +1076,16 @@ def test_the_landing_barrier_holds_ordinal_order_not_completion_order(repo, db):
     waits is the reason on its ``verifying`` transition, naming who it is
     behind, because a worker that has stopped and said nothing is the shape of
     every hang this project has had to diagnose from outside the process.
+
+    Item 1 holds EXECUTE until item 2's *waiting* transition is on the stream,
+    not for a fixed interval after item 2 finished its work. Those are not the
+    same wait: ``second_done`` is set when item 2's work ends, and item 2 then
+    has a whole land phase to enter before it queues, so a sleep long enough
+    on an idle box is a coin toss on a loaded one, and losing the toss means
+    item 1 releases first, item 2 never waits, and this fails on an assertion
+    about a *reason* rather than about scheduling. Polled off the ``event``
+    table through its own connection, because `read_events` refuses a stream
+    whose last line is mid-append and workers are appending throughout.
     """
     conn, path = db
     a, b = _ids(2)
@@ -997,10 +1094,26 @@ def test_the_landing_barrier_holds_ordinal_order_not_completion_order(repo, db):
     _freeze(conn)
     second_done = threading.Event()
 
+    def second_is_queued_behind_us() -> bool:
+        reader = open_db(tmp_path / "state")
+        try:
+            return bool(
+                reader.execute(
+                    "SELECT 1 FROM event WHERE run_id = ? AND item_id = ?"
+                    " AND type = 'item.state_changed'"
+                    " AND data LIKE '%waiting at the landing barrier%'",
+                    (RUN_ID, b),
+                ).fetchone()
+            )
+        finally:
+            reader.close()
+
     def first(tree: Path) -> None:
         (tree / "alpha.py").write_text("a\n", encoding="utf-8")
         assert second_done.wait(PATIENCE_S), "the second item never finished its work"
-        time.sleep(0.2)  # and is now queued at the barrier, behind us
+        deadline = time.monotonic() + PATIENCE_S
+        while not second_is_queued_behind_us() and time.monotonic() < deadline:
+            time.sleep(0.02)
 
     def second(tree: Path) -> None:
         (tree / "beta.py").write_text("b\n", encoding="utf-8")
@@ -1023,6 +1136,56 @@ def test_the_landing_barrier_holds_ordinal_order_not_completion_order(repo, db):
     ]
     assert waiting and "waiting at the landing barrier behind 1 item(s)" in waiting[0]
     assert a in waiting[0]
+
+
+def test_parallel_build_control_no_worker_opens_its_own_connection(repo, db, monkeypatch):
+    """`_drive_batch` opens every worker's connection before any worker runs.
+
+    `db.reconnect` finds the database by reading ``PRAGMA database_list`` off
+    the connection handed to it, and two threads doing that against one
+    ``sqlite3.Connection`` at once read back each other's statement:
+    ``'NoneType' object is not subscriptable``, or ``cannot reconnect to an
+    in-memory database`` raised at a database on disk. `lifecycle._drive_batch`
+    already hoists the reconnects onto the driver's thread and its comment says
+    why, and nothing asserted it, so the guarantee lived in a comment while
+    `tests/test_devlog_race.py` was still reconnecting inside its threads and
+    failing about once in every few hundred suite runs because of it.
+
+    Asserted as "which thread called", not as "how many": a future
+    `_drive_batch` that opened connections lazily per worker would keep the
+    count and lose the property.
+    """
+    conn, path = db
+    a, b = _ids(2)
+    _mk_build_item(conn, a, ordinal=0, verify="test -f alpha.py", scope=("alpha.py",))
+    _mk_build_item(conn, b, ordinal=1, verify="test -f beta.py", scope=("beta.py",))
+    _freeze(conn)
+    driver = threading.get_ident()
+    callers: list[int] = []
+    real = lifecycle.db.reconnect
+
+    def watched(shared):
+        callers.append(threading.get_ident())
+        return real(shared)
+
+    monkeypatch.setattr(lifecycle.db, "reconnect", watched)
+
+    def body(name):
+        def write(tree: Path) -> None:
+            (tree / f"{name}.py").write_text(f"{name} = 1\n", encoding="utf-8")
+
+        return write
+
+    state = _drive(
+        conn, path, repo, _Executor({a: body("alpha"), b: body("beta")}), max_parallel=2
+    )
+
+    assert state == "goal_verified"
+    assert len(callers) == 2, "the batch did not open one connection per worker"
+    assert set(callers) == {driver}, (
+        "a worker opened its own connection, so two threads can read"
+        " PRAGMA database_list off the shared connection at once"
+    )
 
 
 def test_control_an_item_that_never_lands_does_not_strand_the_batch(repo, db):

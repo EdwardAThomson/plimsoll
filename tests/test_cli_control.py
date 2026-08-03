@@ -10,12 +10,17 @@ not a capability, and this is the third entry-point gap in a module whose
 internals were fully tested.
 
 The last test here is the one that matters: it starts a real detached loop,
-pauses it, and resumes it, and asserts the run survives the round trip.
+pauses it, and resumes it, and asserts the run survives the round trip. It
+waits for those children through `_reap`, which is where the only two facts
+about a child that this file ever had access to now get used; see that
+function for what was being thrown away and what it cost.
 """
 
 from __future__ import annotations
 
+import os
 import subprocess
+import sys
 import time
 
 import pytest
@@ -26,6 +31,72 @@ from plimsoll.db import open_db
 
 RUN_ID = "r_1234567890ab"
 NOW = 1_753_747_200
+
+# A hang guard, not a claim about how fast a machine is. The detached child
+# in this file does a few hundred milliseconds of work (0.15s measured
+# directly; 200 consecutive replays of the round trip never waited more than
+# 0.4s for one), and `_reap` waits on the *process* rather than sampling a pid
+# file, so a loaded box costs seconds here and never a failure. What this
+# number has to be is long enough that reaching it means wedged.
+CHILD_PATIENCE_S = 60.0
+
+
+def _reap(root, pid: int, what: str) -> None:
+    """Wait for a detached child as a process, and hold it to exiting cleanly.
+
+    Two facts about the child were available here and both were discarded.
+
+    **Its exit status.** The child is a direct child of this process, so it
+    can be waited for rather than inferred dead from ``kill(pid, 0)``. A loop
+    that died on an import error, on an ``OSError`` out of a spawn on a box
+    with no memory, or on any unhandled exception leaves ``run.pid`` pointing
+    at a corpse in exactly the way a clean pause does. So a crashed child
+    surfaced two or three assertions later as "a paused run must stay open" or
+    "the loop consumes the verb", neither of which mentions a child, and that
+    is how one sighting of this file failing on 2026-08-03 came to be recorded
+    as an undiagnosed flake: the failure named the wrong thing and the
+    evidence had already been dropped.
+
+    **`run.log`.** The child writes its traceback there, `detached.attach`
+    reads it without disturbing anything, and no failure in this file ever
+    quoted it. It is attached to every assertion below.
+
+    So this asserts strictly more than the poll it replaces: that the child
+    exited, that it exited 0, and that the pid file the operator's `resume`
+    consults agrees it is gone.
+    """
+    deadline = time.monotonic() + CHILD_PATIENCE_S
+    status: int | None = None
+    reaped_elsewhere = False
+    while time.monotonic() < deadline:
+        try:
+            waited, raw = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            # Python's own subprocess bookkeeping collected it first, which
+            # only happens once it has exited. The status is gone with it, so
+            # say so rather than pass silently on an assertion not made.
+            reaped_elsewhere = True
+            break
+        if waited == pid:
+            status = raw
+            break
+        time.sleep(0.02)
+
+    log = detached.attach(root)
+    assert status is not None or reaped_elsewhere, (
+        f"the {what} child (pid {pid}) had not exited {CHILD_PATIENCE_S:g}s"
+        f" after it was started; run.log:\n{log}"
+    )
+    if status is not None:
+        code = os.waitstatus_to_exitcode(status)
+        assert code == 0, (
+            f"the {what} child (pid {pid}) exited {code} instead of running to"
+            f" the end; run.log:\n{log}"
+        )
+    assert not detached.loop_alive(root), (
+        f"the {what} child exited but {detached.pid_path(root)} still reads as"
+        f" a live loop, so `resume` will refuse; run.log:\n{log}"
+    )
 
 
 def _mk_run(root, *, executor="delegate", model="opus", ended=False):
@@ -221,12 +292,6 @@ def test_a_real_loop_pauses_and_resumes(tmp_path, monkeypatch):
     subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
     _mk_run(root)
 
-    def wait_for_exit():
-        deadline = time.time() + 30
-        while detached.loop_alive(root) and time.time() < deadline:
-            time.sleep(0.2)
-        assert not detached.loop_alive(root), "child did not exit within 30s"
-
     def ended_at():
         conn = open_db(root)
         try:
@@ -245,7 +310,7 @@ def test_a_real_loop_pauses_and_resumes(tmp_path, monkeypatch):
         root, run_id=RUN_ID, backend="faux", model="faux-1", executor="delegate"
     )
     assert pid > 0
-    wait_for_exit()
+    _reap(root, pid, "paused")
 
     # The distinguishing property of pause: the run is still open. A stop
     # would have set ended_at here, and nothing could resume it.
@@ -255,7 +320,14 @@ def test_a_real_loop_pauses_and_resumes(tmp_path, monkeypatch):
     # The lock must have been released by the exited child, or resume cannot
     # reacquire it and `AlreadyRunning` would surface as a spurious refusal.
     assert main(["resume", str(root)]) == 0
-    wait_for_exit()
+    # `resume` spawns through `detached.start`, which records the child it
+    # spawned; that record is the only handle on the second child there is.
+    resumed = detached.recorded_pid(root)
+    assert resumed is not None and resumed != pid, (
+        "resume recorded no new loop, so the child waited for below is the"
+        " paused one and the wait would pass without a second run happening"
+    )
+    _reap(root, resumed, "resumed")
     assert ended_at() is not None, "the resumed loop ran to the end"
 
     # Both runs wrote to the same stream, and it is still gap-free: the
@@ -266,6 +338,46 @@ def test_a_real_loop_pauses_and_resumes(tmp_path, monkeypatch):
     seqs = [e["seq"] for e in events if e["run_id"] == RUN_ID]
     assert seqs == sorted(seqs)
     assert len(seqs) == len(set(seqs)), "a second loop would duplicate seq"
+
+
+def test_pinned_child_control_a_dead_detached_child_is_reported_as_one(tmp_path):
+    """The control on `_reap`: a child that dies is named, with its log.
+
+    Select with ``-k "pinned and control"``, beside the capacity controls in
+    `tests/test_parallel_build.py`; the two are the same kind of guard on the
+    same suite-health fix.
+
+    Without this, `_reap` is a helper nobody has ever seen fail, and the whole
+    of its claim is what it says *when* it fails. So a child is made to die on
+    purpose, by handing `detached.start` a stub argv (which it takes for
+    exactly this reason), and the two things the round-trip test above used to
+    discard are asserted to be in the message: the exit status, and the
+    child's own output out of ``run.log``.
+
+    The failure it exists to catch is the one that made this file's single
+    2026-08-03 sighting undiagnosable: a child that crashed and was read as a
+    child that had finished.
+    """
+    root = tmp_path / "run"
+    root.mkdir()
+    subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
+    _mk_run(root)
+
+    pid = detached.start(
+        root,
+        argv=[
+            sys.executable,
+            "-c",
+            "import sys; print('the child says why', file=sys.stderr); sys.exit(3)",
+        ],
+    )
+
+    with pytest.raises(AssertionError) as caught:
+        _reap(root, pid, "deliberately broken")
+
+    message = str(caught.value)
+    assert "exited 3" in message, message
+    assert "the child says why" in message, "run.log never reached the failure"
 
 
 # --- unblock: an operator action that had no operator ------------------------

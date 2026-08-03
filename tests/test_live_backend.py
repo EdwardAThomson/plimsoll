@@ -8,6 +8,7 @@ keeping the contract executable in CI without a key.
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,7 +18,29 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_smoke_script_exits_2_without_key():
+    """The exit-2 contract, run under the interpreter running this suite.
+
+    `smoke_live.sh` prefers ``<repo>/.venv/bin/python`` and falls back to
+    whatever ``python3`` is on PATH. A git worktree has no ``.venv`` beside
+    its ``scripts/``, so the fallback fires there and lands on the system
+    interpreter, which has no ``llm_backends``: the script dies on the import
+    with exit 1 and this test reads a missing dependency as a broken exit-code
+    contract. It has failed that way in every worktree run this project has
+    done.
+
+    Putting this interpreter's directory at the front of PATH makes the
+    fallback resolve to the same python the preferred path picks in a full
+    checkout, so the script under test is the same script either way. It
+    changes nothing where ``.venv`` exists, because that branch wins first,
+    and it weakens nothing: the two assertions below are untouched, and a
+    script that stopped exiting 2 without a key still fails here.
+    """
     env = {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_API_KEY", "CLAUDE_API_KEY")}
+    # Not ``.resolve()``: a venv's ``bin/python`` is a symlink to the system
+    # interpreter, and following it lands on ``/usr/bin``, the very
+    # interpreter this is routing around. What makes a python a venv's python
+    # is the unresolved path it was invoked by, next to ``pyvenv.cfg``.
+    env["PATH"] = os.pathsep.join([str(Path(sys.executable).parent), env.get("PATH", "")])
     result = subprocess.run(
         ["bash", str(REPO_ROOT / "scripts" / "smoke_live.sh")],
         capture_output=True,

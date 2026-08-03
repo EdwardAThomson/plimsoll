@@ -109,6 +109,21 @@ class TestParsing:
 
 
 class TestRoundTrip:
+    """What PLAN declared, read back by the harness that acts on it.
+
+    ``test_the_harness_agrees_the_items_can_batch`` asks
+    `isolation.parallel_batch` whether two items PLAN marked parallel really
+    batch, and that call re-probes the machine: under about 2560 MiB available
+    `capacity.affordable_workers` allows one worker and `parallel_batch`
+    returns ``[]``, so the wire between PLAN and `isolation` reads as broken
+    when what is actually short is memory. Pinned so the answer is about the
+    column.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _pinned_machine(self, pinned_capacity):
+        """`tests/conftest.py`; see the class docstring for why it is here."""
+
     def test_the_declaration_reaches_the_item_row(self, conn):
         checklist = _parse(
             [
