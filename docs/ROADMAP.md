@@ -1,0 +1,135 @@
+# Roadmap
+
+Ordered by what protects or proves what already exists, not by size. Items are
+grouped where they are really one piece of work. Each says what kind of work it
+is, because some of these need a decision before anyone can build them.
+
+`LATER.md` holds the gaps and their evidence; `DIVERGENCES.md` holds where the
+spec and the implementation disagreed; `PARALLEL-BUILD.md` holds the staging for
+concurrent build items. This file holds only the order.
+
+Written 2026-08-03, when the suite stood at 1,134 tests and stages 0 to 3 of
+parallel builds were merged.
+
+---
+
+## 1. Prove concurrency on a live run
+
+**Kind:** a run, plus an agent to supervise it. Not a build.
+
+Everything about parallelism currently rests on the test suite. This project's
+own record is that a live run finds, in its first twelve minutes, things 1,000
+passing tests did not: `r_bf597934b31e` turned up three defects that way, and
+`r_136b30b1ef70` turned up two more in the harness driving it.
+
+Stage 2 has never run live. Neither has stage 3's conflict rendering, nor
+whatever stage 4 lands. One run at `--max-parallel 4` exercises all of them.
+
+Cheapest item here, and it gates the rest: if concurrency misbehaves in the
+field, everything below reorders.
+
+## 2. Commit integrity
+
+**Kind:** build, with one design question inside it.
+
+Two defects, one subject: who owns a commit, and what ends up in it. Both can
+attribute one item's work to another without saying so.
+
+- **A parked item's rejected diff stays in the run root.** The next item's
+  `git add -A` takes it, so one item's refused work is committed under another
+  item's name, with that item's receipt attesting to a tree it did not produce.
+  Stage 2 fixed this inside a batch, by rolling the run root back to HEAD before
+  releasing the barrier. The same rollback belongs on the serial path, where
+  today it happens only at the next attempt of the same item, and not at all if
+  the item parks.
+- **The delegate commits on its own**, on every item of `r_bf597934b31e`,
+  unprompted, under `--permission-mode bypassPermissions`. The step prompt now
+  asks it not to. A prompt is not a guarantee, and `isolation.COMMIT_LOCK` is a
+  `threading.RLock`, which excludes a separate process from nothing. See
+  `LATER.md`, "The delegate commits, and nothing can stop it", for what would
+  close it and why the obvious check is unsafe under concurrency.
+
+## 3. A run ends for a reason that is true
+
+**Kind:** design, then build.
+
+Three things that are one thing. The project's whole argument is that a tick is
+earned or it does not exist. At the item level that holds. At the run level it
+does not.
+
+- **`goal_verified` is recorded when an open run ends because growth was
+  capped**, while nothing ran the acceptance criteria. The `end_reason` CHECK
+  admits two values and the honest reason currently rides in the `run.ended`
+  payload instead.
+- **`interpret.acceptance` reaches `SPEC.md` and no executor.** Executing those
+  criteria at the growth boundary, and letting them decide, is what would make
+  the ending honest rather than asserted.
+- **`interpret.completed` is registered in `SCHEMA.md` §3 and emitted by
+  nothing.** The same shape one level down.
+
+## 4. Instruments that mislead
+
+**Kind:** build; the second may need a schema decision.
+
+- **`verify.suspect` can blame a verify that never ran.** Two apply conflicts on
+  the same file produce identical error text, and the heuristic fires on
+  identical text, so an operator is pointed at a check that never executed.
+  Stage 3 keeps it out of the prompt; the event remains. Closing it needs the
+  `landing` field correlated per attempt, and the event table has no attempt id.
+- **Batch narrowing is stderr only.** `isolation` logs "narrowing the batch to
+  N" and no event records it, so a reader can infer a run *could* have been
+  narrowed from the run-start capacity pin, but not that it *was*, or when.
+
+This project has shipped five instruments that lied and fixed each one
+afterwards. These are the two known remaining.
+
+## 5. Suite health
+
+**Kind:** build.
+
+`test_parallel_build.py::test_m1_a_conflicted_landing_is_recorded_counted_and_survivable`
+fails on a loaded machine: `capacity.affordable_workers` narrows the batch to
+one worker under 2560 MiB, the two items run serially, and the conflict the test
+is about never happens. Reproduced deterministically by forcing the probe to
+report 1200 MiB.
+
+Worth sweeping for other capacity-dependent and timing-dependent tests in the
+same pass. A suite that fails for environmental reasons is a suite people learn
+to ignore, and it is the only automated evidence this project has.
+
+## 6. Metering
+
+**Kind:** build, plus one measurement that needs a live run.
+
+- **A growth turn's cost is recorded nowhere**, so `bounds.ceiling_observed`
+  cannot see it. Not new: INTERPRET's and PLAN's usage go nowhere either.
+  Needs a column.
+- **`WORKER_MEMORY_MB` is still a guess.** It now says so in the data
+  (`worker_memory_measured: false` rides in every run's pinned capacity), which
+  is honest but not closed. Closing it means sampling a delegate step's whole
+  process-tree peak RSS across enough real steps to be a distribution, which
+  needs a live run under observation, so it pairs with item 1.
+
+## 7. D12, the memory store
+
+**Kind:** a phase of work. Design first, and its own quiet tree.
+
+`SPEC.md` §6 specifies a durable and volatile split, a probe command carried by
+every volatile entry, and a re-probe at the first step of every run. Three of the
+four mechanisms do not exist. It is the largest known gap and the only item here
+that is a feature rather than a repair.
+
+Last deliberately, and it moves to the top the moment plimsoll is run repeatedly
+against the same project, which is what a phase 2 of `llm-brain-alt` would be. A
+cached negative capability is the expensive kind: it does not stop a run, it
+quietly redirects it into workarounds, and every workaround looks like diligence
+in the log.
+
+---
+
+## Dispatching
+
+Items 2, 3, 4 and 5 are file-disjoint enough to run as concurrent agents. Item 1
+is a run and should go first or alongside, because its findings may reorder
+everything under it. Item 7 wants a quiet tree and a design pass before any
+code.
