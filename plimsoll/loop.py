@@ -305,10 +305,28 @@ def _verify_artifacts(
       verify's dropping as an escape — and closing that needs a footprint
       the harness cannot currently take without a per-item view of the tree.
 
-    Called after the gate, never before. ``receipts.check_gate`` compares the
-    tree against the SHA the receipt recorded, and that SHA covers untracked
-    files (`receipts.worktree_sha`), so removing anything first would expire
-    the item's own honestly earned receipt.
+    **Called before every tree SHA the receipt gate reasons about**, which is
+    where the original "after the gate, never before" rule ended up once run
+    ``r_b03a05f4933d`` showed what the old placement cost. That rule was
+    written against a single call and it was right about that call:
+    ``receipts.check_gate`` compares the tree to the SHA the receipt recorded,
+    that SHA covers untracked files (`receipts.worktree_sha`), so a discard
+    inserted between the receipt and the gate expires a receipt the item
+    honestly earned.
+
+    What it missed is that two verify commands take two SHAs, and bytecode
+    from the first moves the tree under it before the second has even run. All
+    six items of that run exited 0 on every command and were refused ``stale``.
+    Neither placement of a single call can fix that; what fixes it is calling
+    this *before* each measurement (`verify.run_verify` takes it as ``tidy``)
+    and once more before the gate. Then every SHA in play is the same tree —
+    the one without the harness's droppings — and this can no longer expire
+    anything, because nothing it removes was ever inside a SHA that was
+    recorded.
+
+    Idempotent by construction and safe to call repeatedly: it names the files
+    that are on disk now and are not in ``before``, so a second call over a
+    tree it has already swept finds nothing and does nothing.
     """
     if item_scope is not None:
         return ()
@@ -1007,6 +1025,17 @@ def _land_phase(
     # touches the tree in between. See `_verify_artifacts` for what is then
     # done with that fact.
     before_verify = repo.footprint(root)
+    # Every discard this landing makes, in the order it made them, so the one
+    # sentence an operator reads still names every file however many verify
+    # commands the item owns. `_verify_artifacts` names only what is on disk
+    # now and absent from `before_verify`, so a path cannot be counted twice.
+    discarded: list[str] = []
+
+    def tidy() -> None:
+        discarded.extend(
+            _verify_artifacts(conn, root, item_id, before_verify, item_scope)
+        )
+
     # The live clock, for the reason every attempt timestamp now reads it: the
     # receipt's ``ran_at`` is what `progress` shows an operator as "verify last
     # ran at", and under the frozen run-level ``now`` every receipt in a run
@@ -1014,7 +1043,7 @@ def _land_phase(
     # already tie-break on rowid, so a real clock can only sharpen them.
     command, exit_code = run_verify(
         conn, path, att.run_id, item_id, att.attempt, root, now=att.beat_now(),
-        item_scope=item_scope,
+        item_scope=item_scope, tidy=tidy,
     )
 
     if exit_code == 2:
@@ -1050,6 +1079,13 @@ def _land_phase(
             ),
         )
 
+    # Before the gate's own measurement, for the same reason it runs before
+    # each receipt's: the two have to be looking at one tree. The last verify
+    # command's droppings were already swept inside `run_verify`, so on the
+    # ordinary path this finds nothing; it is here so that the gate's SHA is
+    # taken under the same rule as every SHA it is compared against, rather
+    # than relying on the last thing `run_verify` happened to do.
+    tidy()
     verdict = receipts.check_gate(
         conn, item_id, tree_sha=receipts.worktree_sha(root, item_scope)
     )
@@ -1062,10 +1098,11 @@ def _land_phase(
         # commit can legitimately re-earn the tick — a failure, not a halt.
         return att.record_failure(f"tick refused ({verdict.status}): {verdict.detail}")
 
-    # Before the footprint is captured, so the harness's own droppings are in
-    # neither the commit nor the scope diff. After the gate, so the receipt
-    # that earned this tick is not expired by our own tidying.
-    discarded = _verify_artifacts(conn, root, item_id, before_verify, item_scope)
+    # Said once, here, for every discard this landing made. The sweeping itself
+    # has already happened — before each receipt's SHA and before the gate's,
+    # which is what stopped the harness's own bytecode from expiring the
+    # item's receipt — and it happened before the footprint below is captured,
+    # so the droppings are in neither the commit nor the scope diff.
     if discarded:
         # Said out loud rather than done quietly. This is the harness deleting
         # files from the tree it is building, and an operator reading

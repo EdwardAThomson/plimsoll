@@ -41,6 +41,7 @@ import shutil
 import sqlite3
 import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from plimsoll import receipts, safety
@@ -209,6 +210,7 @@ def run_verify(
     *,
     now: int,
     item_scope: Path | None = None,
+    tidy: Callable[[], object] | None = None,
 ) -> tuple[str, int]:
     """Run the item's verify commands in order; stop at the first non-zero.
 
@@ -224,6 +226,34 @@ def run_verify(
     execution below: the command was parsed by that binary at freeze
     (``plan.validate_verify_syntax``), so it has to be executed by that binary
     or the check proved nothing.
+
+    ``tidy`` is called immediately before every ``worktree_sha`` taken here,
+    and again after a negative control has run. It is the caller's discard of
+    the harness's own droppings (`loop._verify_artifacts`), and it is a
+    parameter rather than a call because the rule for what counts as a dropping
+    is the item's declared scope, which this module deliberately knows nothing
+    about.
+
+    **Why the discard is here and not only at the gate.** Run
+    ``r_b03a05f4933d`` failed six of six items with every verify exiting 0 and
+    the tick refused ``stale``. The commands were ``python -m filters.wc ...``
+    then ``python -m unittest tests.test_wc``: the first wrote
+    ``filters/__pycache__/*.pyc`` and bound its receipt to a tree containing
+    them, the second wrote ``tests/__pycache__/*.pyc`` and moved the tree
+    again, and by gate time the first receipt named a tree that no longer
+    existed. Nothing was wrong with either verify. A verify that imports the
+    module it is checking writes bytecode, and there is no ``.gitignore`` on a
+    project's first day, so this refuses most Python work.
+
+    The receipts and the gate have to reason about the *same* tree, and the
+    only tree they can both name is the one with the harness's own droppings
+    already out of it. Discarding once, after the gate, cannot do that: by then
+    two receipts have recorded two different trees and one of them has already
+    lost. Discarding once, before the gate, is worse — it moves the tree out
+    from under a receipt that was honestly earned, which is why
+    `loop._verify_artifacts` says "after the gate, never before". So the
+    discard runs before each measurement instead, and the sha every receipt
+    records is the sha the gate will recompute.
     """
     shell = shell_for_run(conn, run_id)
     rows = conn.execute(
@@ -237,11 +267,24 @@ def run_verify(
         started = time.monotonic()
         exit_code, output = _run_shell(command, root, timeout_s, shell=shell)
         duration_ms = int((time.monotonic() - started) * 1000)
+        # Before the measurement, never after it: what this removes was never
+        # in a tree any receipt names, so it cannot expire one.
+        if tidy is not None:
+            tidy()
         tree_sha = receipts.worktree_sha(root, item_scope)
         assertion_count = receipts.parse_assertion_count(output, assertion_regex)
         control_exit = None
         if exit_code == 0 and control is not None:
             control_exit, _ = _run_shell(control, root, timeout_s, shell=shell)
+            # The control is the harness running a command too, and it litters
+            # the same way. Swept here so the tree the *next* command's receipt
+            # measures is the one this receipt already recorded. What a control
+            # leaves that the discard does not cover — an edit to a file inside
+            # the item's own declared scope — is still a tree that moved under
+            # a passing verify, and the gate still refuses it, which is correct:
+            # a control that leaves the deliverable altered is not a control.
+            if tidy is not None:
+                tidy()
         receipts.write_receipt(
             conn,
             path,
