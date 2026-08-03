@@ -517,6 +517,117 @@ class TestResume:
         assert "_require_recorded_shell" in inspect.getsource(cli.cmd_resume)
 
 
+# --- the front door -------------------------------------------------------------
+
+
+class TestTheFrontDoor:
+    """`plimsoll run`, driven for real minus the network and the loop.
+
+    Everything above is a unit. This project's characteristic failure is a
+    mechanism that is correct, covered and reached by nothing (LATER.md,
+    "unreachable machinery"), and a shell resolved by a function `cmd_run` does
+    not call would be exactly that shape. So the three things the run start owes
+    are asserted from argv: the row is written, the operator is told, and PLAN
+    is told the same string.
+    """
+
+    PROMPT = "Build one text artifact, out1.txt, stating it was built."
+    FRONT_DOOR_RUN = "r_shellfront1"
+
+    def _spec_call(self) -> dict:
+        return {
+            "goal": "One text artifact exists: out1.txt.",
+            "mode": "closed",
+            "mode_reason": "the end state is one enumerable file",
+            "acceptance": [
+                {"criterion": "the artifact exists", "command": "test -f out1.txt"}
+            ],
+            "scope": ["one text file at the project root"],
+            "out_of_scope": ["anything beyond that file"],
+            "environment": [
+                {"fact": "posix shell available", "probe": "sh -c 'exit 0'"}
+            ],
+            "assumptions": [],
+        }
+
+    def _checklist_call(self) -> dict:
+        return {
+            "items": [
+                {
+                    "statement": "write out1.txt",
+                    "kind": "build",
+                    "owner": "agent",
+                    "bears_on": "the whole goal",
+                    "deps": [],
+                    "verify": [
+                        {
+                            "command": "test -f out1.txt",
+                            "negative_control": "test ! -f out1.txt",
+                        }
+                    ],
+                }
+            ]
+        }
+
+    def _drive(self, tmp_path, monkeypatch, capsys):
+        from plimsoll.faux_backend import FauxBackend, tool_call_response
+
+        monkeypatch.setattr(cli, "run_loop", lambda *a, **k: "goal_verified")
+        backend = FauxBackend(
+            script=[
+                tool_call_response([("emit_spec", self._spec_call())]),
+                tool_call_response([("emit_checklist", self._checklist_call())]),
+            ]
+        )
+        monkeypatch.setattr(
+            "plimsoll.live_backend.LiveBackend", lambda **kw: backend
+        )
+        root = tmp_path / "project"
+        root.mkdir(parents=True, exist_ok=True)
+        code = cli.main(
+            [
+                "run",
+                str(root),
+                "--prompt",
+                self.PROMPT,
+                "--executor",
+                "loop",
+                "--run-id",
+                self.FRONT_DOOR_RUN,
+            ]
+        )
+        return code, root, backend, capsys.readouterr().out
+
+    def test_the_run_records_discloses_and_states_one_shell(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """One value, three destinations, and they must be the same value.
+
+        Asserted together rather than as three tests on purpose: the failure
+        this guards against is not "the row is empty" but "the row says one
+        thing and PLAN was told another", and that is only visible when the
+        three are compared to each other.
+        """
+        code, root, backend, out = self._drive(tmp_path, monkeypatch, capsys)
+        assert code == 0
+
+        expected = verify_mod.resolve_shell()
+        conn = open_db(root)
+        try:
+            (recorded,) = conn.execute(
+                "SELECT verify_shell FROM run WHERE id = ?", (self.FRONT_DOOR_RUN,)
+            ).fetchone()
+        finally:
+            conn.close()
+        assert recorded == expected
+
+        assert f"verify shell: {expected}" in out
+
+        plan_prompt = backend.calls[1]["messages"][0]["content"]
+        assert f"The shell is {expected}." in plan_prompt
+        assert f"`{expected} -n`" in plan_prompt
+
+
 # --- PLAN is told ---------------------------------------------------------------
 
 
