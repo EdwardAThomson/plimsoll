@@ -100,7 +100,7 @@ class TestEligibility:
     file-wide pin would leave those tests checking a constant. Here the
     question is eligibility, and `isolation.parallel_batch` answers it through
     `capacity.affordable_workers`, which on a box under about 2560 MiB returns
-    ``[]`` whatever the rows say — so without the pin the two tests that expect
+    ``[]`` whatever the rows say, so without the pin the two tests that expect
     a batch fail for a reason that has nothing to do with eligibility.
     """
 

@@ -37,7 +37,7 @@ def test_smoke_script_exits_2_without_key():
     """
     env = {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_API_KEY", "CLAUDE_API_KEY")}
     # Not ``.resolve()``: a venv's ``bin/python`` is a symlink to the system
-    # interpreter, and following it lands on ``/usr/bin`` — the very
+    # interpreter, and following it lands on ``/usr/bin``, the very
     # interpreter this is routing around. What makes a python a venv's python
     # is the unresolved path it was invoked by, next to ``pyvenv.cfg``.
     env["PATH"] = os.pathsep.join([str(Path(sys.executable).parent), env.get("PATH", "")])

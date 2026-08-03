@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import time
 
 import pytest
@@ -354,11 +355,9 @@ def test_pinned_child_control_a_dead_detached_child_is_reported_as_one(tmp_path)
     child's own output out of ``run.log``.
 
     The failure it exists to catch is the one that made this file's single
-    2026-08-03 sighting undiagnosable — a child that crashed and was read as a
+    2026-08-03 sighting undiagnosable: a child that crashed and was read as a
     child that had finished.
     """
-    import sys
-
     root = tmp_path / "run"
     root.mkdir()
     subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
