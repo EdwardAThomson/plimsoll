@@ -31,6 +31,7 @@ failure counter clears; core-plan #12 layers the receipt gate around it.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import sqlite3
 from dataclasses import dataclass
@@ -720,6 +721,62 @@ def record_success(
 
 
 
+def _refused_applies(conn: sqlite3.Connection, item_id: str) -> set[int]:
+    """The ``seq`` of every attempt of this item whose *apply* was refused.
+
+    An attempt whose landing would not apply never reached its verify, so its
+    error text is not evidence about any verify and must not be counted by
+    ``verify_looks_suspect``. Two apply conflicts on the same file produce
+    identical text, and under the default retry limit of 2 that was enough to
+    fire the heuristic and point an operator at a check that never ran.
+
+    The correlation the event table looks unable to make. There is no
+    ``attempt_id`` column, and none is needed: ``attempt.ended`` carries the
+    attempt's own ``seq`` in its data (`end_attempt`), and `record_failure`
+    emits that event and then the ``verifying`` to ``failed`` edge carrying
+    ``landing`` before anything else can write for this item, because the
+    item is held in ``verifying`` by one worker and the state machine's
+    compare-and-swap admits no second writer. So walking one item's events in
+    ``seq`` order and attributing each ``failed`` edge to the last
+    ``attempt.ended`` before it is an exact per-attempt join, not an ordinal
+    guess. Ordinal pairing would have been wrong anyway: `record_halt` writes
+    an attempt with ``outcome='failed'`` and takes the edge to ``blocked``, so
+    the two sequences are not the same length in general.
+
+    Only ``phase == 'apply'``, for the reason `attempt._prior_attempt` gives:
+    a verify that failed *after* a clean apply did run, and SCHEMA.md's
+    amendment is explicit that nothing in the tree tells that failure apart
+    from an ordinary defect. That half stays evidence.
+
+    An attempt with no recorded edge (a database whose event stream was
+    truncated by a crash between the two writes) is simply absent from the
+    result, so it keeps counting. Unknown correlation leaves the instrument
+    loud, which is the direction this project has already been bitten in from
+    the other side.
+    """
+    refused: set[int] = set()
+    ended: int | None = None
+    for type_, data in conn.execute(
+        "SELECT type, data FROM event WHERE item_id = ?"
+        " AND type IN ('attempt.ended', 'item.state_changed') ORDER BY seq",
+        (item_id,),
+    ):
+        recorded = json.loads(data)
+        if type_ == "attempt.ended":
+            ended = recorded.get("seq") if recorded.get("outcome") == "failed" else None
+            continue
+        # Every state change closes the window, not only the one we want: an
+        # attempt that ended failed and moved anywhere else (`record_halt`
+        # parks sticky) belongs to no failed edge at all.
+        attempt_seq, ended = ended, None
+        if recorded.get("to") != "failed" or attempt_seq is None:
+            continue
+        landing = recorded.get("landing")
+        if isinstance(landing, dict) and landing.get("phase") == "apply":
+            refused.add(attempt_seq)
+    return refused
+
+
 def verify_looks_suspect(conn: sqlite3.Connection, item_id: str) -> str | None:
     """Is the *verify* the likelier culprit, rather than the work?
 
@@ -734,15 +791,24 @@ def verify_looks_suspect(conn: sqlite3.Connection, item_id: str) -> str | None:
     too late to change anything; ``loop._prior_attempt`` now asks the same
     question at the top of a retry, and both must read the same sentence or
     the event and the prompt drift apart.
+
+    **An attempt whose apply was refused is not evidence**, and is dropped
+    before the comparison (`_refused_applies`). The sentence names the verify,
+    so every failure it is built from must be one a verify actually reached.
+    Dropping rather than disqualifying: two conflicts and two identical verify
+    failures is still a suspect verify, and an item that conflicted once and
+    then failed the same verify twice now fires where the raw text would have
+    read as three differing errors.
     """
+    refused = _refused_applies(conn, item_id)
     errors = [
-        row[0]
-        for row in conn.execute(
-            "SELECT error FROM attempt WHERE item_id = ? AND outcome = 'failed'"
+        error
+        for seq, error in conn.execute(
+            "SELECT seq, error FROM attempt WHERE item_id = ? AND outcome = 'failed'"
             " ORDER BY seq",
             (item_id,),
         )
-        if row[0]
+        if error and seq not in refused
     ]
     if len(errors) < 2 or len(set(errors)) != 1:
         return None
