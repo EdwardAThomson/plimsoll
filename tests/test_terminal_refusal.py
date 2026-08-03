@@ -211,12 +211,16 @@ class TestTheRefusalReachesTheStream:
         `read_events` raises `CorruptStream` on a seq gap — including a gap at
         the head — so simply reading it is half the assertion.
 
-        `plan.refused` is seq 0 and the whole stream, which is the measure of
-        how quiet this failure was: `run.started` is emitted by `lifecycle`,
-        which a refused run never reaches, and `interpret.completed` is
-        registered in SCHEMA.md §3 but written by no code in this repository,
-        so INTERPRET leaves no event either. Before this the file did not
-        exist at all.
+        `plan.refused` is the last event and `run.started` is absent, which is
+        the measure of how quiet this failure was: `run.started` is emitted by
+        `lifecycle`, which a refused run never reaches. When this was written
+        `plan.refused` was seq 0 and the whole stream, because
+        `interpret.completed` was registered in SCHEMA.md §3 and written by no
+        code, so INTERPRET left no event either and the file did not exist at
+        all until PLAN gave up. INTERPRET now emits it (schema v21), carrying
+        the acceptance criteria the ending reads back, so a refused run's
+        stream is the interpretation that succeeded followed by the freeze that
+        did not. Nothing about the refusal changed.
         """
         root = tmp_path / "project"
         cli_run(root, _script(*([REFUSED_ITEMS] * 3)))
@@ -224,7 +228,7 @@ class TestTheRefusalReachesTheStream:
         events = read_events(events_path(root))
         types = [e["type"] for e in events]
         assert [e["seq"] for e in events] == list(range(len(events)))
-        assert types == ["plan.refused"]
+        assert types == ["interpret.completed", "plan.refused"]
 
     def test_the_refusal_event_replaces_no_freeze_claim(self, tmp_path, cli_run):
         """The reason a type was needed rather than reusing `plan.frozen`.

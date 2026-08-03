@@ -37,15 +37,16 @@ def env(tmp_path):
     conn.close()
 
 
-def test_registry_holds_28_types():
+def test_registry_holds_29_types():
     # SCHEMA.md §3's table has 22 rows (pricing.unknown_model added by 1b-15,
-    # run.exhausted by v12, verify.amended by v13, plan.refused by v17); three
+    # run.exhausted by v12, verify.amended by v13, plan.refused by v17,
+    # acceptance.ran by v21); three
     # rows carry a type
     # pair (25 strings), plus
     # loop.heartbeat added by core-plan #16b and scope.exceeded by
     # core-plan-1b 1b-4, both after SCHEMA.md was written.
-    assert len(EVENT_TYPES) == 28
-    assert len(set(EVENT_TYPES)) == 28
+    assert len(EVENT_TYPES) == 29
+    assert len(set(EVENT_TYPES)) == 29
 
 
 def test_all_registry_types_accepted(env):

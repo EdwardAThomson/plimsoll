@@ -27,6 +27,7 @@ command is the one channel both executors can reach.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import secrets
 import sqlite3
@@ -256,6 +257,43 @@ def _watch(
     return watcher_pid
 
 
+def _report_unverified(conn, run_id: str) -> None:
+    """Say which acceptance criteria left the run unverified, at the terminal.
+
+    The run row and the stream both carry this, and neither is in front of the
+    operator when the command returns. A status word alone is the shape this
+    project keeps repairing: an instrument that reports a failure without
+    reporting what failed sends the reader to guess. Read back from the
+    `run.ended` event rather than recomputed, so what is printed is what was
+    recorded.
+    """
+    row = conn.execute(
+        "SELECT data FROM event WHERE run_id = ? AND type = 'run.ended'"
+        " ORDER BY seq DESC LIMIT 1",
+        (run_id,),
+    ).fetchone()
+    acceptance = (json.loads(row[0]).get("acceptance") or {}) if row else {}
+    if not acceptance.get("criteria"):
+        print(
+            "  no acceptance criteria were recorded for this run, so nothing"
+            " verified the goal."
+        )
+        return
+    print(
+        f"  {acceptance['passed']} of {acceptance['criteria']} acceptance"
+        " criteria passed."
+    )
+    for entry in acceptance.get("failed", ()):
+        print(f"  failed (exit {entry['exit_code']}): {entry['criterion']}")
+        print(f"    {entry['command']}")
+    for entry in acceptance.get("unrunnable", ()):
+        # Never called failed: it did not run, and saying otherwise points the
+        # operator at their own work for a defect in ours.
+        print(f"  could not run: {entry['criterion']}")
+        print(f"    {entry['command']}")
+        print(f"    {entry['complaint']}")
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     executor_kind = args.executor or detached.select_executor(os.environ)
     model = args.model or (
@@ -465,6 +503,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             planner=backend,
         )
         print(f"\nrun ended: {status}")
+        if status == "goal_unverified":
+            _report_unverified(conn, run_id)
         return 0 if status == "goal_verified" else 1
     finally:
         # Only if it is still *ours*. On the detach path `detached.start` has

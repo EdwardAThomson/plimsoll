@@ -80,6 +80,13 @@ def state(tmp_path):
 
 
 def _open_run(state, mode: str = "open", preset: str = "full"):
+    # These runs are built without INTERPRET, so they record no acceptance
+    # criteria and there is nothing at the ending that could verify the goal.
+    # Since schema v21 an open run in that state ends `goal_unverified`
+    # (`lifecycle.goal_verdict`): SPEC.md §1 says an open run is done when the
+    # goal verifies or you stop it, and running out of frontier is neither.
+    # The closed control below still ends `goal_verified`, because a closed run
+    # is done when every item ticks and every item ticked.
     conn = open_db(state)
     with conn:
         conn.execute(
@@ -275,7 +282,7 @@ class TestGrowthFromTheLoop:
             conn, path, RUN_ID, backend, repo, now=NOW, control_root=state
         )
 
-        assert status == "goal_verified"
+        assert status == "goal_unverified"
         assert_frontier_grew(conn, path)
         rows = _items(conn)
         assert [iid for iid, _, _ in rows] == [SEED, GROWN]
@@ -316,7 +323,7 @@ class TestGrowthFromTheLoop:
             conn, path, RUN_ID, backend, repo, now=NOW, control_root=state
         )
 
-        assert status == "goal_verified"
+        assert status == "goal_unverified"
         with pytest.raises(AssertionError, match="the frontier did not grow"):
             assert_frontier_grew(conn, path)
         assert _run_ended(path)["growth"] == {
@@ -378,7 +385,7 @@ class TestGrowthFromTheLoop:
             control_root=state,
         )
         ended = _run_ended(path)
-        assert ended["end_reason"] == "goal_verified"
+        assert ended["end_reason"] == "goal_unverified"
         assert "the established findings answer the goal" in ended["growth"]["declined"]
 
 
@@ -443,7 +450,7 @@ class TestBounds:
         status = lifecycle.run_loop(
             conn, path, RUN_ID, backend, repo, now=NOW, control_root=state
         )
-        assert status == "goal_verified"
+        assert status == "goal_unverified"
         assert len(_items(conn)) == 2
         assert "already grown 1 time(s)" in _run_ended(path)["growth"]["declined"]
 
@@ -477,7 +484,7 @@ class TestBounds:
             now=NOW,
             control_root=state,
         )
-        assert status == "goal_verified"
+        assert status == "goal_unverified"
         assert len(_items(conn)) == 1
         assert "withholds auto_grow" in _run_ended(path)["growth"]["declined"]
 
@@ -499,7 +506,7 @@ class TestBounds:
             now=NOW,
             control_root=state,
         )
-        assert status == "goal_verified"
+        assert status == "goal_unverified"
         assert "nothing to grow from" in _run_ended(path)["growth"]["declined"]
 
     def test_the_dead_end_ledger_refuses_a_re_proposal_from_the_loop(
@@ -536,7 +543,7 @@ class TestBounds:
             now=NOW,
             control_root=state,
         )
-        assert status == "goal_verified"
+        assert status == "goal_unverified"
         assert len(_items(conn)) == 1, "a ruled-out statement entered the frontier"
         declined = _run_ended(path)["growth"]["declined"]
         assert "RuledOutStatement" in declined and DEAD_END in declined
@@ -569,7 +576,7 @@ class TestBounds:
             now=NOW,
             control_root=state,
         )
-        assert status == "goal_verified"
+        assert status == "goal_unverified"
         assert len(_items(conn)) == 1
         assert "already holds" in _run_ended(path)["growth"]["declined"]
 
@@ -599,7 +606,7 @@ class TestBounds:
             now=NOW,
             control_root=state,
         )
-        assert status == "goal_verified"
+        assert status == "goal_unverified"
         assert "no emit_growth call" in _run_ended(path)["growth"]["declined"]
 
 
@@ -706,7 +713,7 @@ class TestWhatGrowthIsGiven:
             now=NOW,
             control_root=state,
         )
-        assert status == "goal_verified"
+        assert status == "goal_unverified"
         assert len(_items(conn)) == 1
         assert "MissingBearsOn" in _run_ended(path)["growth"]["declined"]
 
@@ -767,7 +774,7 @@ class TestWhatGrowthIsGiven:
         prompt = backend.calls[4]["messages"][0]["content"]
         assert "STALL SIGNAL" in prompt and "probe again" in prompt
         # ...and the run grew anyway: the detector reports, it does not stop.
-        assert status == "goal_verified"
+        assert status == "goal_unverified"
         assert len(_items(conn)) == 2
 
 

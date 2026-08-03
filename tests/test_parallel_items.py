@@ -57,6 +57,11 @@ def repo(tmp_path):
 
 @pytest.fixture
 def db(tmp_path):
+    # An open run built without INTERPRET, so it records no acceptance criteria
+    # and nothing at its ending can verify the goal. Since schema v21 that ends
+    # `goal_unverified` rather than `goal_verified` (`lifecycle.goal_verdict`):
+    # an open run is done when the goal verifies or you stop it, and neither
+    # happened here. Nothing about the dispatch below changed.
     conn = open_db(tmp_path / "state")
     with conn:
         conn.execute(
@@ -272,7 +277,7 @@ class TestDispatch:
             executor=_ScriptedExecutor(),
         )
 
-        assert state == "goal_verified"
+        assert state == "goal_unverified"
         states = dict(
             conn.execute("SELECT id, state FROM item WHERE run_id = ?", (RUN_ID,))
         )
@@ -319,7 +324,7 @@ class TestDispatch:
             conn, path, RUN_ID, FauxBackend(script=_audit_ok()), repo, now=NOW,
             control_root=repo, executor=_ScriptedExecutor(seen),
         )
-        assert state == "goal_verified"
+        assert state == "goal_unverified"
         assert real is isolation.parallel_batch
         # One item in flight at any moment: the scripted executor records the
         # concurrency it observed.

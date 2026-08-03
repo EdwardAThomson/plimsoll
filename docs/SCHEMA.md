@@ -46,6 +46,43 @@ CREATE TABLE run (
 ends any other way is a harness bug, and the CHECK constraint is there so it
 surfaces as one rather than as a plausible-looking row.
 
+> **Amendment, 2026-08-03 (`goal_unverified`, schema v21).** The paragraph
+> above stands, with one more value in the list: `end_reason` is now
+> `goal_verified`, `goal_unverified` or `operator_stopped`, generated from
+> `db.END_REASONS` so the tuple and the CHECK cannot drift. It is still a
+> closed list and a run that ends any other way is still a harness bug.
+>
+> The third value is not a third kind of ending. A run that reaches the end of
+> its queue is over either way; this is the verdict on the goal, which is what
+> the column has always held. It exists because the run used to assert one it
+> had not earned: `goal_verified` was written by arriving at an empty queue,
+> so an open run that ended because its frontier stopped growing recorded a
+> verified goal while nothing had executed a single acceptance criterion. The
+> honest reason rode in the `run.ended` payload, one field further from every
+> reader of the row. ROADMAP.md item 3.
+>
+> What earns it now: `interpret.run_acceptance` executes the run's acceptance
+> criteria at the point the run would otherwise end, and `lifecycle.goal_verdict`
+> reads the result. Every criterion executed and exited 0 is `goal_verified`.
+> Any criterion that failed, or that could not be executed at all, is
+> `goal_unverified`: one value, because the row answers one question, and
+> which of the two happened is on the payload and in `acceptance.ran`.
+>
+> A run with no criteria recorded (every run frozen before v21, and any queue
+> built without INTERPRET) keeps the old ending on a **closed** run, which §1's
+> own table justifies: a closed run is done "when every item ticks". An **open**
+> run in that state ends `goal_unverified`, because §1 says an open run is done
+> "when the goal verifies, or you stop it", and running out of frontier is
+> neither.
+>
+> The migration rebuilds the `run` table, since SQLite cannot alter a CHECK. It
+> is the first rebuild here of a table a freeze trigger *reads*:
+> `trg_item_frozen_no_insert_closed` fires on `item` and consults `run.mode`,
+> so the rebuild runs under `PRAGMA legacy_alter_table = ON` (the rename must
+> not rewrite trigger bodies) and `PRAGMA foreign_keys = OFF` (five tables
+> carry a key into `run`, so the DROP is otherwise an implicit delete of every
+> parent row). Both are restored at the end of the same script.
+
 `executor` says which side owned the tool loop: `loop` is the harness's own step
 machine, `delegate` hands the interior to `claude -p` (§16). **A run's numbers
 are not comparable across executors** — step counts, transport retries and
@@ -852,6 +889,46 @@ from "I stopped receiving" is the failure P6 names.
 | `loop.heartbeat` | pid | loop liveness, at startup and every control poll — including the per-step hook inside a long item. A stale beat means **dead, not quiet** |
 | `watcher.heartbeat` | pid | watcher liveness; its absence is an alert |
 | `verify.suspect` | reason, error | every attempt failed identically — the *verify* may be the culprit, not the work |
+| `acceptance.ran` | criterion, command, exit_code, ran, shell, ran_at, output_tail, output_truncated | one of the run's acceptance criteria executed at its ending, pass or fail |
+
+> **Amendment, 2026-08-03 (the run's ending is earned).** Three rows change
+> together, and the rows above are left as they stood.
+>
+> `acceptance.ran` is new (schema v21) and is the row directly above. One event
+> per criterion, emitted by `interpret.run_acceptance` at the point the run
+> would otherwise end, carrying no `item_id`: the goal is nobody's item. `ran`
+> is false exactly when the command never executed, and `exit_code` is then
+> null and `output_tail` holds the shell's own parse complaint. The two are
+> kept apart because "this criterion failed" and "this criterion could not be
+> attempted" are different diagnoses, and reporting the second as the first
+> sends an operator to look at their own work for a defect in ours. It carries
+> no duration, as `verify.ran` carries none: an item's timings live on its
+> receipt, and a wall-clock reading in a payload makes two identical runs
+> produce two different streams.
+>
+> `interpret.completed` is **emitted**, for the first time. It was registered
+> here from the beginning and written by no code, which is the same shape as
+> the criteria themselves: designed, documented, reachable by nothing. Its
+> three declared fields are unchanged and it gains two: `acceptance`, the list
+> of `{criterion, command}` INTERPRET produced, and `gaps`, how many criteria
+> were diverted for having no runnable command. `acceptance` is the
+> load-bearing one. It is the store the ending reads back
+> (`interpret.recorded_acceptance`), which is why the criteria are on an event
+> and not in a column: they are written once, never updated, and needed at
+> exactly one later moment. Reparsing `SPEC.md` instead would have failed on an
+> `adopt` run, which writes no `SPEC.md` at all, and on a human-authored one,
+> which need not use the harness's rendering. `shell` is the run's recorded
+> verify shell, the binary the criteria were parsed with and will be executed
+> by.
+>
+> `run.ended` gains `acceptance` on every ending reached through the queue:
+> `{criteria, passed, verified, shell, failed, unrunnable}`. `verified` is null
+> when no criteria were recorded, which is how a reader tells "checked and
+> failed" from "nothing to check". `failed` and `unrunnable` name the criteria
+> in full; passing criteria are counted and not listed, since the stream
+> already has one `acceptance.ran` for each. The key is absent from an ending
+> that is not a verdict on the goal: an operator's `stop` executes no criteria
+> and claims nothing about them.
 
 > **Amendment, 2026-08-02 (open-run growth).** `plan.frozen` also carries
 > `growth` on an open run: `{round, added, statements, ledger_size}`, written by

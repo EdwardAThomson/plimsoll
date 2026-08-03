@@ -255,10 +255,21 @@ class TestPauseResume:
         assert len(_events_of(path, "run.started")) == 1
         ended = _events_of(path, "run.ended")
         assert len(ended) == 1
+        # `acceptance` rides on every ending reached through the queue (schema
+        # v21). This run was built without INTERPRET, so it recorded no
+        # criteria and the key says exactly that rather than being absent.
         assert ended[0]["data"] == {
             "end_reason": "goal_verified",
             "items_done": 1,
             "items_total": 1,
+            "acceptance": {
+                "criteria": 0,
+                "passed": 0,
+                "verified": None,
+                "shell": "/bin/sh",
+                "failed": [],
+                "unrunnable": [],
+            },
         }
 
 

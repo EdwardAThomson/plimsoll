@@ -21,13 +21,19 @@ harness half is entirely the startup reclamation ``run_loop`` performs
 returns the claim to ``ready``; the per-item loop resets the worktree to the
 last item commit before the retry).
 
-``run.end_reason`` admits exactly ``goal_verified`` and ``operator_stopped``
-(SCHEMA.md §1: "a run that ends any other way is a harness bug"). So pause,
-kill, an exhausted iteration budget, and an all-blocked queue do NOT end the
-run — ``run_loop`` returns with the run row still open, and the operator's
-later ``stop`` (or completion after their intervention) is what closes it. A
-``stop`` honored with no item in flight ends the run immediately; that is also
-how a budget or blocked halt is resolved.
+``run.end_reason`` admits ``goal_verified``, ``goal_unverified`` and
+``operator_stopped`` (``db.END_REASONS``; SCHEMA.md §1: "a run that ends any
+other way is a harness bug"). So pause, kill, an exhausted iteration budget,
+and an all-blocked queue do NOT end the run — ``run_loop`` returns with the run
+row still open, and the operator's later ``stop`` (or completion after their
+intervention) is what closes it. A ``stop`` honored with no item in flight ends
+the run immediately; that is also how a budget or blocked halt is resolved.
+
+The third value is schema v21 and is not a third *kind* of ending: a run that
+reaches the end of its queue is over either way. It is the verdict, which is
+what this column has always been for, and it exists because the run used to
+assert one it had not earned. ``goal_verdict`` decides it from what the
+acceptance criteria did.
 
 Timestamps are parameters, never clocked here (project convention).
 """
@@ -50,6 +56,7 @@ from plimsoll import (
     bounds,
     capacity,
     db,
+    interpret,
     isolation,
     loop,
     plan,
@@ -336,17 +343,23 @@ def end_run(
 ) -> None:
     """Close the run row and emit ``run.ended`` — the only path to an end.
 
-    ``end_reason`` is constrained by the schema CHECK to the two legal
-    reasons; anything else is a harness bug and the INSERT-side constraint is
-    allowed to say so.
+    ``end_reason`` is constrained by the schema CHECK to the three legal
+    reasons (``db.END_REASONS``); anything else is a harness bug and the
+    INSERT-side constraint is allowed to say so.
 
-    ``detail`` is merged into the event's ``data``. It exists for the one end
-    whose reason the two legal values cannot express: an open run reaching
-    ``goal_verified`` because its frontier stopped growing is a different
-    event from a closed run ticking its last box, and the `growth` key is
-    where the operator reads which of the two they got, and why the frontier
-    stopped. The CHECK stays a closed list of two (widening it is a
-    migration), so the honesty goes in the payload.
+    ``detail`` is merged into the event's ``data``. It carries the `growth`
+    key on an open run, saying which bound stopped the frontier, and the
+    `acceptance` key on every run that reached its ending through the queue,
+    saying what the goal's own criteria did.
+
+    The verdict itself is on the row and not in the payload. It used to be the
+    other way about: the CHECK admitted two values, so an open run whose
+    frontier stopped growing recorded ``goal_verified`` with the honest reason
+    riding in this dict, and every reader of ``run.end_reason`` was told the
+    goal had been verified by a run that had executed no criterion at all.
+    Schema v21 widened the CHECK to three (``db.END_REASONS``) so the row can
+    say which it was. The payload keeps what a verdict cannot hold: which
+    criterion failed, and which could not be attempted.
     """
     ended_at = _run_row(conn, run_id)[0]
     if ended_at is not None:
@@ -361,6 +374,44 @@ def end_run(
     if detail:
         data.update(detail)
     append_event(conn, path, run_id, "run.ended", data=data)
+
+
+def goal_verdict(mode: str, verdict: interpret.AcceptanceVerdict) -> str:
+    """The ``end_reason`` a run has earned, given what its criteria said.
+
+    A tick is earned or it does not exist. That rule held at the item level,
+    where a receipt gates every one of them, and did not hold at the run
+    level, where ``goal_verified`` was written by arriving at an empty queue.
+    This is the same rule applied to the run: the goal is verified when its
+    acceptance criteria say so, and not otherwise.
+
+    Two shapes of "otherwise", and they are deliberately one value:
+
+    - A criterion executed and failed. The goal is not met.
+    - A criterion could not be executed at all. Nothing was proved.
+
+    Both are ``goal_unverified``, because the row answers one question (was
+    the goal verified) and the answer to it is no in both cases. Which of the
+    two happened, and to which criterion, is on the ``run.ended`` payload and
+    in one ``acceptance.ran`` event per criterion, where a diagnosis belongs.
+
+    A run with no criteria recorded is the only place ``mode`` matters, and it
+    is SPEC.md §1's own distinction: a closed run "is done when every item
+    ticks", so a closed run that ticked every item has met the definition it
+    was frozen under and ends ``goal_verified``. An open run is done "when the
+    goal verifies, or you stop it", and neither of those has happened: it ran
+    out of frontier, which is not a verification of anything, so it ends
+    ``goal_unverified``. That case is exactly the defect ROADMAP.md item 3
+    names, and it is closed here even for the runs too old to carry criteria.
+
+    In practice no run started after schema v21 lands in the no-criteria case:
+    INTERPRET refuses an interpretation whose acceptance cannot fail, so every
+    real run records at least one criterion. It is reachable by runs frozen
+    before v21 and by any caller that builds a queue without INTERPRET.
+    """
+    if verdict.known:
+        return "goal_verified" if verdict.verified else "goal_unverified"
+    return "goal_verified" if mode == "closed" else "goal_unverified"
 
 
 def _emit_run_started_once(
@@ -536,10 +587,11 @@ def run_loop(
     ``loop.run_item`` polls the same control between steps so a pause does not
     wait for the item.
 
-    Returns one of ``'goal_verified'`` / ``'stopped'`` / ``'paused'`` /
-    ``'blocked'`` / ``'budget_exhausted'`` / ``'transport_exhausted'`` /
-    ``'dry'``. Only the first two end the run row; the rest leave it open for
-    a resume or an operator decision. Transport exhaustion (§4, 1b-8) exits like a pause —
+    Returns one of ``'goal_verified'`` / ``'goal_unverified'`` / ``'stopped'``
+    / ``'paused'`` / ``'blocked'`` / ``'budget_exhausted'`` /
+    ``'transport_exhausted'`` / ``'dry'``. Only the first three end the run
+    row; the rest leave it open for a resume or an operator decision.
+    Transport exhaustion (§4, 1b-8) exits like a pause —
     the backend outlived every backoff, so a tight re-claim here would spin
     against a dead backend; resuming when the weather clears is the
     supervisor's call (§7). What the abandoned attempt left is its written
@@ -570,6 +622,15 @@ def run_loop(
     ledger (a ruled-out statement is refused), and the planner's own answer,
     which is the intended terminator. Whichever of them stops the growth, the
     reason is on the ``run.ended`` event.
+
+    Either mode, once there is nothing left to do: the run's acceptance
+    criteria are executed (``interpret.run_acceptance``) and their result
+    chooses the ``end_reason`` (``goal_verdict``). A failing criterion is not
+    an item failure. No item is at fault, there is nothing for the retry
+    ladder to retry, and nothing is parked: what has gone wrong is the run's
+    claim about itself, so the run is what carries it. It ends either way,
+    saying which, and ``cli`` returns non-zero on anything that is not
+    ``goal_verified``.
 
     Autonomy (SPEC.md §1, 1b-12): ``run.preset`` is resolved here — the
     schema carries no CHECK, so ``presets.UnknownPreset`` at start IS the
@@ -705,6 +766,25 @@ def run_loop(
                             "declined": decision.declined,
                         }
                     }
+                # The goal's own criteria, executed, at the one point in the
+                # run where the answer decides anything. Both modes reach it:
+                # a closed run has ticked every box its checklist froze, and
+                # an open run has stopped growing, and neither of those is a
+                # verification of the goal until something checks the goal.
+                #
+                # After growth on an open run, never before: a frontier that
+                # is still growing has more work coming, and a criterion that
+                # fails now may pass three items later. Once growth has
+                # declined there is nothing further coming, so this is both
+                # the first and the last honest moment to ask.
+                #
+                # Cheap, and shell rather than model: `run_acceptance` runs at
+                # most one `<shell> -n` and one command per criterion, in the
+                # same envelope as an item's verify. It calls no backend.
+                verdict = interpret.run_acceptance(
+                    conn, path, run_id, root, now=tick()
+                )
+                end_reason = goal_verdict(mode, verdict)
                 # Run-end audit (SPEC.md §3, 1b-13) before the row closes.
                 audit.run_audit(
                     conn, path, run_id, root, backend=backend, model=model, now=now
@@ -713,11 +793,11 @@ def run_loop(
                     conn,
                     path,
                     run_id,
-                    end_reason="goal_verified",
+                    end_reason=end_reason,
                     now=tick(),
-                    detail=growth_detail,
+                    detail={**(growth_detail or {}), "acceptance": verdict.summary()},
                 )
-                return "goal_verified"
+                return end_reason
             # Nothing ready and not everything done: blocked items hold the
             # queue. The run stays open, because a parked item can be
             # unparked and the work resumed; what must not stay quiet is that
