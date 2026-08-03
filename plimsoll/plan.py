@@ -74,6 +74,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from plimsoll import assembly
 from plimsoll.db import LIVE_VERIFY_SQL
 from plimsoll.events import append_event, events_path
 from plimsoll.interpret import (
@@ -151,7 +152,25 @@ EMIT_CHECKLIST_TOOL: dict[str, Any] = {
         "for, because the second one's diff will not apply and it will redo "
         "its work; being wrong about it is not dangerous, only slow. So "
         "prefer parallel for build items whose scopes are disjoint, and "
-        "serialise the ones that share a file, saying so in the dep reason."
+        "serialise the ones that share a file, saying so in the dep reason.\n\n"
+        "SHARED DOCUMENTS. If several items are each meant to add their own "
+        "entry to ONE document (a ledger, a coverage table, a comparison "
+        "matrix, a list of findings), do NOT put that document in their "
+        "scopes. Every one of them would edit the same lines of the same "
+        "file, which is the single largest source of conflict measured on "
+        "this project's own runs: on one run 36 of 39 colliding pairs of "
+        "items were one shared ledger, and three further runs show the same "
+        "shape on three other documents. Instead give every contributing "
+        "item assembles: ['THAT_DOCUMENT.md']. Each item then writes only "
+        "parts/<its own id>/THAT_DOCUMENT.md, containing its own entry and "
+        "nothing else, and the harness renders the whole document from every "
+        "contributor's fragment in checklist order. An item that contributes "
+        "nothing leaves no gap; a retry rewrites one fragment rather than "
+        "adding a second entry. The harness puts nothing between fragments, "
+        "so if the document needs a title or a table header, the "
+        "lowest-ordinal contributor's fragment carries it. Do not also list "
+        "the document in any item's scope: the checklist is refused at freeze "
+        "if you do, because the render would overwrite what that item wrote."
     ),
     "input_schema": {
         "type": "object",
@@ -225,7 +244,23 @@ EMIT_CHECKLIST_TOOL: dict[str, Any] = {
                             "description": (
                                 "Optional glob patterns naming the files this "
                                 "item may touch (a trailing '/' grants a "
-                                "directory). Omit to leave the item unscoped."
+                                "directory). Omit to leave the item unscoped. "
+                                "Never name a document listed in any item's "
+                                "'assembles'."
+                            ),
+                        },
+                        "assembles": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "Documents this item contributes ONE fragment "
+                                "to, run-root-relative. The item writes only "
+                                "parts/<its own id>/<document>; the harness "
+                                "renders the whole document from every "
+                                "contributing item's fragment, in checklist "
+                                "order. Use this for any document several "
+                                "items each add an entry to, instead of "
+                                "putting it in their scopes."
                             ),
                         },
                         "verify": {
@@ -415,6 +450,13 @@ class ChecklistItem:
     # would run serially anyway, and a checklist that reads as parallel while
     # running serially is worse than one that never claimed to be.
     parallel: bool = False
+    # Documents this item contributes one fragment to (schema v19,
+    # PARALLEL-BUILD.md stage 4). The item writes only
+    # `parts/<its id>/<document>`; the harness renders the whole document from
+    # every contributor's fragment at the landing, in ordinal order. Declaring
+    # is contributing: there is no second list of contributors to drift from
+    # this one. See `plimsoll.assembly`.
+    assembles: tuple[str, ...] = ()
     # Why an edge is an edge (schema v16): ``(depends_on, reason)`` pairs, one
     # per dep that carries a stated reason, the rest absent. ``deps`` stays a
     # flat tuple of ids because every reader of the graph (the promoter, the
@@ -817,15 +859,94 @@ def _control_message(problems: tuple[str, ...]) -> str:
     )
 
 
+def _assembled_documents(checklist: Checklist) -> tuple[str, ...]:
+    """Every document any item of this checklist declares assembled."""
+    seen: list[str] = []
+    for item in checklist.items:
+        for document in item.assembles:
+            if document not in seen:
+                seen.append(document)
+    return tuple(seen)
+
+
+def _scoped_assembled_documents(checklist: Checklist) -> tuple[str, ...]:
+    """Items claiming to write a document the checklist says is assembled.
+
+    The fixrun's checklist in one line: *"Every one of the twelve declares
+    ``DIVERGENCES.md``"* (PARALLEL-BUILD.md §3.D), and that instruction is what
+    produced 36 of that run's 39 colliding pairs. Under stage 4 the same
+    checklist would declare the document assembled *and* keep telling every
+    item it may write it, which is a checklist saying two incompatible things:
+    the harness renders the whole file at the landing, so an item's own copy of
+    it is overwritten on the way past.
+
+    Matched with `scope.in_scope`, the matcher the post-item scope diff uses,
+    so a directory grant (``docs/``) covering an assembled document counts
+    exactly as the literal name does. Applies to the contributor and the
+    non-contributor alike: whether an item said it would contribute has no
+    bearing on whether writing the assembled file works, and it does not.
+    """
+    assembled = _assembled_documents(checklist)
+    if not assembled:
+        return ()
+    problems: list[str] = []
+    for item in checklist.items:
+        for document in assembled:
+            if in_scope(document, item.scope):
+                problems.append(
+                    f"{item.id} (#{item.ordinal}) declares {document} in its"
+                    f" scope, and the checklist declares {document} assembled"
+                    f" from parts; write {assembly.fragment_relpath(item.id, document)}"
+                    " instead"
+                )
+    return tuple(problems)
+
+
+def _assembly_message(problems: tuple[str, ...]) -> str:
+    plural = "item declares" if len(problems) == 1 else "items declare"
+    return (
+        f"{len(problems)} {plural} an assembled document in scope:\n"
+        + "\n".join(problems)
+        + "\nPARALLEL-BUILD.md stage 4: a document assembled from parts is"
+        " written by the harness, whole, from one fragment per contributing"
+        " item, at each contributor's landing. An item that also writes the"
+        " document itself has its bytes overwritten by that render without a"
+        " word, and if two items write it neither can land after the other."
+        " Declare the document on the items that contribute to it"
+        " (`assembles`), scope each of them to its own work, and let the"
+        " harness assemble. If the document is genuinely one item's to own,"
+        " drop the `assembles` declaration instead and keep it in scope."
+    )
+
+
+# The freeze-time judgements, in the order `validate_freeze_judgements` runs
+# them. Named rather than counted so the refusal's denominator cannot drift
+# from the number of checks that exist.
+FREEZE_JUDGEMENTS = (
+    "dependency justification",
+    "verify targets",
+    "negative controls",
+    "assembled documents",
+)
+
+
 def validate_freeze_judgements(checklist: Checklist) -> None:
     """Run every freeze-time judgement and refuse once, listing all of them.
 
-    The three rules are independent and each can be run alone
+    The rules are independent and each can be run alone
     (``validate_dependency_justification``, ``validate_verify_targets``,
     ``validate_negative_controls``); this is what ``plan()`` calls, because
     stopping at the first would cost a whole PLAN call per problem. None of
     them is structural: SCHEMA.md §2's five are facts about the graph, these
     are judgements about whether the checklist can do what it claims.
+
+    The fourth (PARALLEL-BUILD.md stage 4) is here for the reason the first is:
+    a checklist that tells many items to write one shared document is refused
+    before any work happens, and refusing at freeze costs one PLAN call where
+    refusing at the landing costs an item's whole model session. What it cannot
+    catch is an item that writes the document without declaring it, which is
+    `assembly.direct_writes` at the landing: the belt to this brace, and the
+    only one of the two that reaches the delegate path's own tool loop.
     """
     sections: list[str] = []
     problems: list[str] = []
@@ -841,12 +962,16 @@ def validate_freeze_judgements(checklist: Checklist) -> None:
     if controls:
         sections.append(_control_message(controls))
         problems.extend(controls)
+    assembled = _scoped_assembled_documents(checklist)
+    if assembled:
+        sections.append(_assembly_message(assembled))
+        problems.extend(assembled)
     if not sections:
         return
     raise ChecklistRefused(
         "the checklist was refused at freeze, before any work, and PLAN can"
-        f" be run again. {len(sections)} of 3 freeze checks failed:\n\n"
-        + "\n\n".join(sections),
+        f" be run again. {len(sections)} of {len(FREEZE_JUDGEMENTS)} freeze"
+        " checks failed:\n\n" + "\n\n".join(sections),
         tuple(problems),
     )
 
@@ -938,6 +1063,41 @@ def _parse_scope(raw: dict[str, Any], where: str) -> tuple[str, ...]:
     return tuple(patterns)
 
 
+def _parse_assembles(raw: dict[str, Any], where: str) -> tuple[str, ...]:
+    """Validate one raw item's optional ``assembles`` list, for plan and growth.
+
+    `assembly.normalise_document` owns what a usable document name is; an
+    unusable one is turned into the same ``MalformedChecklistCall`` every other
+    shape problem raises here, so PLAN gets it back in the one refusal rather
+    than as a path escape at the first landing.
+    """
+    raw_list = raw.get("assembles") or []
+    _require(isinstance(raw_list, list), f"{where}: assembles must be a list")
+    documents: list[str] = []
+    for index, entry in enumerate(raw_list):
+        try:
+            documents.append(
+                assembly.normalise_document(entry, where=f"{where}.assembles[{index}]")
+            )
+        except assembly.UnusableDocument as exc:
+            _require(False, str(exc))
+    _require(
+        len(documents) == len(set(documents)),
+        f"{where}: assembles repeats a document",
+    )
+    return tuple(documents)
+
+
+def _with_fragment_scope(
+    scope: tuple[str, ...], assembles: tuple[str, ...], iid: str
+) -> tuple[str, ...]:
+    """Grant a contributor its own fragment directory. See `assembly`."""
+    if not assembles or not scope:
+        return scope
+    pattern = assembly.fragment_scope_pattern(iid)
+    return scope if pattern in scope else (*scope, pattern)
+
+
 def _build_checklist(args: dict[str, Any], mode: str, run_id: str) -> Checklist:
     """Validate ``emit_checklist`` arguments and assign mechanical ids/ordinals.
 
@@ -977,6 +1137,10 @@ def _build_checklist(args: dict[str, Any], mode: str, run_id: str) -> Checklist:
             " against, and what makes its overreach reportable. Add scope, drop"
             " parallel, or make it an inquiry item.",
         )
+        assembles = _parse_assembles(raw, where)
+        item_scope = _with_fragment_scope(
+            item_scope, assembles, item_id(run_id, position)
+        )
 
         dep_ids: list[str] = []
         dep_reasons: list[tuple[str, str]] = []
@@ -1014,6 +1178,7 @@ def _build_checklist(args: dict[str, Any], mode: str, run_id: str) -> Checklist:
                 scope=item_scope,
                 parallel=parallel,
                 dep_reasons=tuple(dep_reasons),
+                assembles=assembles,
             )
         )
 
@@ -1057,6 +1222,13 @@ def render_checklist_yaml(checklist: Checklist) -> str:
         if item.scope:
             scope = "[" + ", ".join(_q(s) for s in item.scope) + "]"
             lines.append(f"    scope: {scope}")
+        if item.assembles:
+            # Rendered only when declared, like `parallel` and `dep_reasons`
+            # above. The fragment path is not rendered beside it: it is
+            # mechanical from the id on the line above, and the item's scope
+            # already names the directory.
+            assembles = "[" + ", ".join(_q(d) for d in item.assembles) + "]"
+            lines.append(f"    assembles: {assembles}")
         lines.append("    verify:")
         for v in item.verify:
             lines.append(f"      - command: {_q(v.command)}")
@@ -1123,6 +1295,11 @@ def load_checklist(
                 conn.execute(
                     "INSERT INTO item_scope (item_id, pattern) VALUES (?, ?)",
                     (item.id, pattern),
+                )
+            for document in item.assembles:
+                conn.execute(
+                    "INSERT INTO item_assembly (item_id, document) VALUES (?, ?)",
+                    (item.id, document),
                 )
             for v_index, v in enumerate(item.verify):
                 conn.execute(
@@ -1541,6 +1718,11 @@ def _existing_checklist(conn: sqlite3.Connection, run_id: str, mode: str) -> Che
                 # declaration from checklist.yaml while the row kept it.
                 parallel=bool(parallel),
                 dep_reasons=dep_reasons,
+                # Read back for the same reason, and for one more: the merged
+                # checklist is what `validate_freeze_judgements` would see, so
+                # a new item scoped to an existing item's assembled document
+                # has to be visible as the conflict it is.
+                assembles=assembly.documents_for(conn, iid),
             )
         )
     return Checklist(mode=mode, items=tuple(items))
@@ -1649,6 +1831,10 @@ def grow_frontier(
             f"{where}: parallel is for inquiry items only, unless the build item"
             " declares a scope",
         )
+        grown_assembles = _parse_assembles(raw, where)
+        grown_scope = _with_fragment_scope(
+            grown_scope, grown_assembles, item_id(run_id, base + position)
+        )
 
         dep_ids: list[str] = []
         dep_reasons: list[tuple[str, str]] = []
@@ -1686,6 +1872,7 @@ def grow_frontier(
                 scope=grown_scope,
                 parallel=parallel,
                 dep_reasons=tuple(dep_reasons),
+                assembles=grown_assembles,
             )
         )
 
@@ -1739,6 +1926,11 @@ def grow_frontier(
                 conn.execute(
                     "INSERT INTO item_scope (item_id, pattern) VALUES (?, ?)",
                     (item.id, pattern),
+                )
+            for document in item.assembles:
+                conn.execute(
+                    "INSERT INTO item_assembly (item_id, document) VALUES (?, ?)",
+                    (item.id, document),
                 )
             for v_index, v in enumerate(item.verify):
                 conn.execute(
