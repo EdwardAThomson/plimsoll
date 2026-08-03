@@ -594,3 +594,22 @@ all if the item parks instead of retrying.
 
 Cheap to fix and worth doing before the next long serial run: the operation
 already exists and the only question is where it is called.
+
+## `verify.suspect` can fire on two landing conflicts and blame a verify that never ran
+
+Found 2026-08-03 while building stage 3 of parallel builds, and not fixed.
+
+`queue.verify_looks_suspect` returns "every attempt failed identically; the
+verify may be asserting something the item was never asked to satisfy" whenever
+two recorded failures carry identical error text. Two apply conflicts on the
+same file produce identical text, and no verify ran in either. Under the default
+retry limit of 2 that sentence is emitted as a `verify.suspect` event at the
+park, so an operator is pointed at a check that never executed.
+
+Stage 3 keeps it out of the *prompt* by construction: a conflicted retry renders
+`_conflict_block`, which does not carry the suspect sentence. What is left is the
+event and the operator reading it.
+
+Closing it needs the same `landing` field `attempt._last_landing` reads,
+correlated per attempt, and the event table has no attempt id, so it is not a
+one-liner.

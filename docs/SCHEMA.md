@@ -615,8 +615,15 @@ from "I stopped receiving" is the failure P6 names.
 > both called conflict, because a post-apply verify failure may equally be an
 > ordinary defect and nothing in the tree distinguishes them. `files` are the
 > paths `git apply` named, and is empty for the `verify` phase. The key is
-> absent on a serial run's failures, so its presence is what a reader matches
-> on, exactly as `plan.frozen`'s `growth` is told from PLAN's own freeze. It
+> absent on a serial run's *verify*-phase failures, because a verify failing
+> after a clean apply is indistinguishable from an ordinary defect unless the
+> run was concurrent. It is present on an `apply`-phase failure whether or not
+> the run was parallel: an apply cannot be refused unless the run root moved,
+> which is a real and recordable event with or without a sibling. Run
+> `r_136b30b1ef70` is the case, serial with zero parallel build items and one
+> recorded `apply` conflict on `i_6713d33345d5`. *(Corrected 2026-08-03: the
+> original sentence said the key is absent on a serial run's failures without
+> qualification, which held for one half of the field and not the other.)* It
 > rides an existing type for the same reason those did: the `type` CHECK is
 > generated from `db.EVENT_TYPES` and adding to it is a migration.
 > `progress.landing_failures` is the consumer and reports the count per run.
