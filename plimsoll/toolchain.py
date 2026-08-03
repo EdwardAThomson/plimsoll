@@ -23,6 +23,19 @@ had been measured on the wrong thing: it is definite that no binary named
 answer for itself twice — heredoc bodies are removed before lexing, and a
 head that cannot be a command name discredits every head from that same
 command.
+
+Run ``r_477a648231c4`` broke it again, and differently. Six items
+parked instantly on ``command -v chk`` where ``chk`` is a shell function the
+same verify defines: ``chk() { … cmp … }; chk -l; chk -w``. Nothing was
+misparsed. ``chk`` really is a command head, and every earlier fix was about a
+string that was never shell, so none of them could have helped. The wrong step
+was the one after the parse: **a head is not a binary**. It is a name, and the
+shell resolves a name against the functions the command itself defines before
+it looks at ``PATH`` at all. So a definite miss now means two things rather
+than one: nothing on ``PATH`` answers to the name, *and* nothing in the command
+string defines it. A name the string defines can never be discharged either,
+which is what made this failure terminal: no binary called ``chk`` can be
+installed to satisfy ``command -v chk``.
 """
 
 from __future__ import annotations
@@ -41,8 +54,13 @@ _CONNECTORS = frozenset({"&&", "||", "|", ";", "&", "(", ";;", "|&"})
 
 # Keywords transparent to head position: `if command -v x; then` — the word
 # after `if` is a command head.
+#
+# ``function`` is here for the same reason and it is load-bearing twice over:
+# without it, ``function chk { … }`` surfaces *``function``* as a requirement,
+# and with it the name that follows reaches head position where
+# ``_defined_functions`` can claim it.
 _ARMING_KEYWORDS = frozenset(
-    {"if", "then", "elif", "else", "do", "while", "until", "!", "{"}
+    {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "function"}
 )
 
 # Keywords after which the following words are NOT commands (`for i in ...`,
@@ -194,6 +212,14 @@ def required_binaries(command: str) -> tuple[str, ...]:
     Heredoc bodies are removed first — they are not shell. Anything
     unparseable — unbalanced quotes, expansion in head position, a head that
     cannot be a command name — yields nothing rather than a guess.
+
+    A name the command *defines* is not a requirement, however often it is
+    then called: ``chk() { … }; chk -l`` needs whatever the body needs and
+    needs nothing called ``chk``. The definitions are subtracted last, over
+    the whole string rather than per line, because that is the scope a shell
+    gives them, and because a function defined on line one is called on line
+    nine. Subtraction also silences a real binary of the same name, which is
+    correct: the function shadows it for the length of this command.
     """
     command = _strip_arithmetic(_strip_heredocs(command))
     # A newline separates commands exactly as `;` does, but `shlex` in
@@ -202,8 +228,11 @@ def required_binaries(command: str) -> tuple[str, ...]:
     # until heredocs did. Continuations are rejoined first: `foo \` + newline
     # is one command, not two.
     heads: list[str] = []
+    defined: set[str] = set()
     for line in _unquoted_lines(re.sub(r"\\\n", " ", command)):
-        heads.extend(_heads_in_line(line))
+        line_heads, line_defined = _heads_in_line(line)
+        heads.extend(line_heads)
+        defined.update(line_defined)
     # One head that cannot be a command name condemns all of them. It is
     # evidence about the *parse*, not about that head: if this string yielded
     # `OK store checks=7` we were not reading shell, so `alpha` from the same
@@ -212,9 +241,9 @@ def required_binaries(command: str) -> tuple[str, ...]:
     # misparse the heredoc rule does not already prevent, and on its own it
     # would not have saved the run that motivated it (eight of that verify's
     # twenty inventions were perfectly plausible names).
-    if any(not _PLAUSIBLE_NAME.match(head) for head in heads):
+    if any(not _PLAUSIBLE_NAME.match(head) for head in (*heads, *defined)):
         return ()
-    return tuple(dict.fromkeys(heads))
+    return tuple(name for name in dict.fromkeys(heads) if name not in defined)
 
 
 def _unquoted_lines(command: str) -> list[str]:
@@ -265,20 +294,55 @@ def _unquoted_lines(command: str) -> list[str]:
     return lines
 
 
-def _heads_in_line(command: str) -> tuple[str, ...]:
-    """The head binaries of one newline-free stretch of shell."""
+def _is_definition_at(tokens: list[str], index: int) -> bool:
+    """Do the tokens at ``index`` open a function body, i.e. ``name ()``?
+
+    ``shlex`` runs adjacent punctuation together, so ``chk()`` and ``chk ()``
+    both arrive as one ``()`` token, while ``chk ( )`` arrives as two. Both
+    shapes are accepted because both are the same definition, and a shape we
+    failed to recognise costs an item: the name would be demanded as a binary
+    that cannot exist.
+    """
+    if tokens[index] == "()":
+        return True
+    return tokens[index] == "(" and index + 1 < len(tokens) and tokens[index + 1] == ")"
+
+
+def _heads_in_line(command: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """One newline-free stretch of shell: its head names, and the ones it defines.
+
+    Two lists rather than one filtered list, because the caller subtracts over
+    the whole command and a function may be defined on any line before the
+    line that calls it.
+    """
     lex = shlex.shlex(command, posix=True, punctuation_chars=True)
     lex.whitespace_split = True
     try:
         tokens = list(lex)
     except ValueError:
-        return ()
+        return (), ()
 
     heads: list[str] = []
+    defined: list[str] = []
     expect_head = True
     skip_next = False  # the word after `>` / `<` is a filename, never a head
-    for token in tokens:
+    after_function = False  # the word after `function` is a name, not a call
+    for index, token in enumerate(tokens):
         if token and all(ch in lex.punctuation_chars for ch in token):
+            # `name ()`: the word before this is being defined, not run. Take
+            # it back out of `heads` and re-arm, because what follows the `{`
+            # is the body and its first word is a command head like any other.
+            if (
+                index > 0
+                and _is_definition_at(tokens, index)
+                and heads
+                and heads[-1] == tokens[index - 1]
+            ):
+                defined.append(heads.pop())
+                expect_head = True
+                skip_next = False
+                after_function = False
+                continue
             if "<" in token or ">" in token:
                 skip_next = True
             elif token in _CONNECTORS:
@@ -290,9 +354,17 @@ def _heads_in_line(command: str) -> tuple[str, ...]:
             continue
         if not expect_head:
             continue
+        # `function chk { … }`, bash's other spelling, where no `()` follows.
+        # The name is claimed here and the body is still a body, so head
+        # position survives into it.
+        if after_function:
+            after_function = False
+            defined.append(token)
+            continue
         # Keywords matter only in head position: `echo done` is a plain word,
         # `for i in x` must not surface `i` as a requirement.
         if token in _ARMING_KEYWORDS:
+            after_function = token == "function"
             continue  # transparent — still expecting the head
         if token in _DISARMING_KEYWORDS:
             expect_head = False
@@ -305,7 +377,7 @@ def _heads_in_line(command: str) -> tuple[str, ...]:
         if any(ch in _UNRESOLVABLE for ch in token):
             continue
         heads.append(token)
-    return tuple(heads)
+    return tuple(heads), tuple(defined)
 
 
 def missing_binaries(
@@ -337,6 +409,38 @@ def missing_binaries(
             else:
                 present = shutil.which(name, path=path) is not None
             if not present:
+                missing.append(name)
+    return tuple(missing)
+
+
+def missing_path_binaries(
+    commands: Iterable[str],
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """The same probe, restricted to names ``PATH`` answers for.
+
+    This is the half of :func:`missing_binaries` that is safe to ask **at
+    freeze**, and the restriction is the whole point of having a second
+    function. A bare name is a claim about the machine, and the machine does
+    not change between freeze and the item's turn. A name containing ``/`` is
+    a claim about a path inside the tree, and the tree very much does change:
+    a verify naming ``./scripts/render.sh`` is describing a file an earlier
+    item is going to write, absent at freeze and present by the time it runs.
+    Judging those at freeze would refuse a good checklist for the crime of
+    building something, which is the exact class of error this module keeps
+    committing from the other direction.
+    """
+    if env is None:
+        env = safety.agent_env()
+    path = env.get("PATH", "")
+    missing: list[str] = []
+    seen: set[str] = set()
+    for command in commands:
+        for name in required_binaries(command):
+            if "/" in name or name in seen:
+                continue
+            seen.add(name)
+            if shutil.which(name, path=path) is None:
                 missing.append(name)
     return tuple(missing)
 
