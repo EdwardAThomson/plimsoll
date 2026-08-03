@@ -1138,6 +1138,56 @@ def test_the_landing_barrier_holds_ordinal_order_not_completion_order(
     assert a in waiting[0]
 
 
+def test_parallel_build_control_no_worker_opens_its_own_connection(repo, db, monkeypatch):
+    """`_drive_batch` opens every worker's connection before any worker runs.
+
+    `db.reconnect` finds the database by reading ``PRAGMA database_list`` off
+    the connection handed to it, and two threads doing that against one
+    ``sqlite3.Connection`` at once read back each other's statement:
+    ``'NoneType' object is not subscriptable``, or ``cannot reconnect to an
+    in-memory database`` raised at a database on disk. `lifecycle._drive_batch`
+    already hoists the reconnects onto the driver's thread and its comment says
+    why, and nothing asserted it, so the guarantee lived in a comment while
+    `tests/test_devlog_race.py` was still reconnecting inside its threads and
+    failing about once in every few hundred suite runs because of it.
+
+    Asserted as "which thread called", not as "how many": a future
+    `_drive_batch` that opened connections lazily per worker would keep the
+    count and lose the property.
+    """
+    conn, path = db
+    a, b = _ids(2)
+    _mk_build_item(conn, a, ordinal=0, verify="test -f alpha.py", scope=("alpha.py",))
+    _mk_build_item(conn, b, ordinal=1, verify="test -f beta.py", scope=("beta.py",))
+    _freeze(conn)
+    driver = threading.get_ident()
+    callers: list[int] = []
+    real = lifecycle.db.reconnect
+
+    def watched(shared):
+        callers.append(threading.get_ident())
+        return real(shared)
+
+    monkeypatch.setattr(lifecycle.db, "reconnect", watched)
+
+    def body(name):
+        def write(tree: Path) -> None:
+            (tree / f"{name}.py").write_text(f"{name} = 1\n", encoding="utf-8")
+
+        return write
+
+    state = _drive(
+        conn, path, repo, _Executor({a: body("alpha"), b: body("beta")}), max_parallel=2
+    )
+
+    assert state == "goal_verified"
+    assert len(callers) == 2, "the batch did not open one connection per worker"
+    assert set(callers) == {driver}, (
+        "a worker opened its own connection, so two threads can read"
+        " PRAGMA database_list off the shared connection at once"
+    )
+
+
 def test_control_an_item_that_never_lands_does_not_strand_the_batch(repo, db):
     """The control on the barrier's release: it is a ``finally``, not a step.
 
