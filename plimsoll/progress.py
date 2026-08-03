@@ -797,14 +797,25 @@ def landing_failures(conn: sqlite3.Connection, run_id: str) -> tuple[int, int]:
     the feature being broken."*
 
     Read off the ``landing`` key on the ``item.state_changed`` events a failed
-    landing emits, which is present only for an item that failed while a
-    sibling's work was genuinely concurrent, so an ordinary serial verify
-    failure is not counted and the numbers mean what their names say. Matched
-    on the field, never on the reason text (SCHEMA.md §3, rule 3).
+    landing emits. Matched on the field, never on the reason text (SCHEMA.md
+    §3, rule 3).
 
     Counted per *attempt*, not per item: an item that conflicts twice conflicts
     twice, and averaging it away would hide exactly the checklist this is meant
     to expose.
+
+    **The two halves have different reach, and this docstring used to claim
+    they did not.** It said the key is *"present only for an item that failed
+    while a sibling's work was genuinely concurrent"*, and SCHEMA.md's
+    amendment says the same. `loop._land_phase` passes ``landing`` on a refused
+    apply unconditionally, and only gates the ``verify`` half on the barrier,
+    so the first number counts serial apply conflicts too. That is not a bug in
+    either half: an apply cannot be refused unless the run root moved, which is
+    a real event whether or not a sibling caused it, while a verify failing
+    after a clean apply is indistinguishable from an ordinary defect unless the
+    run was concurrent. Run ``r_136b30b1ef70`` is the evidence: a serial run,
+    zero parallel build items, and one recorded apply conflict on item
+    ``i_6713d33345d5`` (its FINDINGS.md F-73 is the diagnosis).
     """
     apply_conflicts = verify_failures = 0
     for (data,) in conn.execute(
@@ -822,13 +833,73 @@ def landing_failures(conn: sqlite3.Connection, run_id: str) -> tuple[int, int]:
     return apply_conflicts, verify_failures
 
 
-def landing_line(conn: sqlite3.Connection, run_id: str) -> str | None:
-    """The M1 line, or ``None`` when no item has ever landed at a barrier.
+# How many conflicting paths the M1 line names before it stops. A conflict
+# names the files git named, and git names the first few; a line that grew with
+# the fault would stop being a line an operator reads.
+CONFLICT_PATHS_SHOWN = 4
 
-    Silent on a serial run rather than reporting a zero, because a count that
-    is structurally zero teaches an operator that the line means nothing. On a
-    parallel run that had no conflicts it says so out loud, which is SCHEMA.md
-    §3's second rule: a check that found nothing must say it found nothing.
+
+def conflicting_paths(conn: sqlite3.Connection, run_id: str) -> tuple[str, ...]:
+    """Every distinct path a refused apply named this run, first seen first.
+
+    PARALLEL-BUILD.md stage 3's operator half. The count on its own says a
+    landing was refused and leaves the operator to go and find out where, which
+    is the position run ``r_136b30b1ef70`` left one in: the paths were in the
+    event stream and in the attempt row the whole time, and the report named
+    neither. ``verify``-phase entries carry no files by construction
+    (SCHEMA.md §3's amendment) and contribute nothing here.
+    """
+    seen: list[str] = []
+    for (data,) in conn.execute(
+        "SELECT data FROM event WHERE run_id = ? AND type = 'item.state_changed'"
+        " ORDER BY seq",
+        (run_id,),
+    ):
+        landing = json.loads(data).get("landing")
+        if not landing or landing.get("phase") != "apply":
+            continue
+        for name in landing.get("files") or ():
+            if name not in seen:
+                seen.append(name)
+    return tuple(seen)
+
+
+def _conflict_paths_note(conn: sqlite3.Connection, run_id: str) -> str:
+    """``' (a.py, b.py)'``, or empty when git named nothing at all."""
+    paths = conflicting_paths(conn, run_id)
+    if not paths:
+        return ""
+    shown = ", ".join(paths[:CONFLICT_PATHS_SHOWN])
+    rest = len(paths) - CONFLICT_PATHS_SHOWN
+    return f" ({shown}{f', and {rest} more' if rest > 0 else ''})"
+
+
+def landing_line(conn: sqlite3.Connection, run_id: str) -> str | None:
+    """The M1 line, or ``None`` when there is structurally nothing to report.
+
+    Silent on a serial run that had no refused apply, rather than reporting a
+    zero, because a count that is structurally zero teaches an operator that
+    the line means nothing. On a parallel run that had no conflicts it says so
+    out loud, which is SCHEMA.md §3's second rule: a check that found nothing
+    must say it found nothing.
+
+    **A recorded conflict is reported whether or not the run was parallel**
+    (PARALLEL-BUILD.md stage 3). The gate used to be the presence of a parallel
+    build item and nothing else, which made the line unreachable on exactly the
+    run that has already paid for it: ``r_136b30b1ef70`` recorded one refused
+    apply against ``i_6713d33345d5``, had zero parallel build items, and
+    therefore printed nothing at all. A count that cannot fire on a run where
+    the thing it counts happened is `LATER.md`'s unreachable machinery wearing
+    a monitor's hat, and the fix is a gate on whether anything was recorded
+    rather than on whether it could have been.
+
+    The two wordings are kept apart on purpose. *"A checklist that put
+    colliding items in one batch"* is a diagnosis, and it is only available
+    when there was a batch. On a serial run the harness knows the run root
+    moved and does not know what moved it, so the line names the files and
+    stops there. F-73 and F-58 of ``r_136b30b1ef70`` are both the item's own
+    step writing at the run root, and neither would have been found faster by
+    being told about a batch that did not exist.
     """
     conflicted, failed = landing_failures(conn, run_id)
     (gated,) = conn.execute(
@@ -836,11 +907,26 @@ def landing_line(conn: sqlite3.Connection, run_id: str) -> str | None:
         (run_id,),
     ).fetchone()
     if not gated:
-        return None
+        if not (conflicted or failed):
+            return None
+        # ``failed`` is zero here by construction: `loop._land_phase` attaches
+        # the ``verify`` half only when the landing held the barrier, and a
+        # barrier needs a parallel build item, which ``gated`` has just counted
+        # at zero. It is in the guard above so a future change that broke that
+        # would leave the count visible rather than swallow it here.
+        return (
+            f"landings: {conflicted} would not apply to the run root, which had"
+            " moved since the item's work began"
+            f"{_conflict_paths_note(conn, run_id)}."
+            " This run had no parallel build items, so nothing landed beside"
+            " them: a step or a verify that writes at the run root does this on"
+            " its own"
+        )
     if not (conflicted or failed):
         return "parallel landings: none conflicted, none failed after applying"
     return (
-        f"parallel landings: {conflicted} would not apply,"
+        f"parallel landings: {conflicted} would not apply"
+        f"{_conflict_paths_note(conn, run_id)},"
         f" {failed} failed their verify after applying"
         " (a high rate is a checklist that put colliding items in one batch)"
     )
