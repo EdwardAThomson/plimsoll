@@ -87,6 +87,7 @@ import re
 import sqlite3
 import time
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -305,10 +306,28 @@ def _verify_artifacts(
       verify's dropping as an escape — and closing that needs a footprint
       the harness cannot currently take without a per-item view of the tree.
 
-    Called after the gate, never before. ``receipts.check_gate`` compares the
-    tree against the SHA the receipt recorded, and that SHA covers untracked
-    files (`receipts.worktree_sha`), so removing anything first would expire
-    the item's own honestly earned receipt.
+    **Called before every tree SHA the receipt gate reasons about**, which is
+    where the original "after the gate, never before" rule ended up once run
+    ``r_b03a05f4933d`` showed what the old placement cost. That rule was
+    written against a single call and it was right about that call:
+    ``receipts.check_gate`` compares the tree to the SHA the receipt recorded,
+    that SHA covers untracked files (`receipts.worktree_sha`), so a discard
+    inserted between the receipt and the gate expires a receipt the item
+    honestly earned.
+
+    What it missed is that two verify commands take two SHAs, and bytecode
+    from the first moves the tree under it before the second has even run. All
+    six items of that run exited 0 on every command and were refused ``stale``.
+    Neither placement of a single call can fix that; what fixes it is calling
+    this *before* each measurement (`verify.run_verify` takes it as ``tidy``)
+    and once more before the gate. Then every SHA in play is the same tree —
+    the one without the harness's droppings — and this can no longer expire
+    anything, because nothing it removes was ever inside a SHA that was
+    recorded.
+
+    Idempotent by construction and safe to call repeatedly: it names the files
+    that are on disk now and are not in ``before``, so a second call over a
+    tree it has already swept finds nothing and does nothing.
     """
     if item_scope is not None:
         return ()
@@ -382,12 +401,23 @@ def run_item(
     below behaves as it did at stage 1. Given a `isolation.LandingOrder`, this
     item is one of a batch whose work phases are running at the same time, and
     the whole of everything that touches the run root (the apply, the verify,
-    the gate, the DEVLOG entry, the commit, the scope diff) happens between
-    ``wait_for_turn`` and the ``release`` in the ``finally`` below. That is
-    what makes the verify's *cd into the run root* safe: while an item holds
-    the barrier, no sibling is applying, committing, resetting or running a
-    verify there, and the siblings that are still working are working inside
+    the gate, the DEVLOG entry, the commit, the scope diff) happens while the
+    barrier is holding this item and nothing else. That is what makes the
+    verify's *cd into the run root* safe: while an item is landing, no sibling
+    is applying, committing, resetting or running a verify there, and the
+    siblings that are still working are working inside
     ``.plimsoll/worktrees/``, which the run root's own git ignores.
+
+    **The landing is handed over, not waited for** (2026-08-03). This call used
+    to block inside ``wait_for_turn`` until its turn came, which meant a worker
+    slot was spent on an item that had finished everything a worker is for.
+    Run ``r_b03a05f4933d`` paid 16, 15 and 12 minutes of three workers that way
+    while two ready items went unclaimed. So the work phase's end is now a
+    hand-off: the item moves to ``verifying`` with the same reason it always
+    carried, `isolation.LandingOrder.defer` takes the callable that finishes
+    it, this returns `LANDING_DEFERRED`, and the worker starts the next item.
+    The landing itself is unchanged, happens at the same point in ordinal
+    order, and is described in `_deferred_landing`.
 
     Two things the barrier obliges that the serial path does not:
 
@@ -582,26 +612,51 @@ def run_item(
     # docstring says why the two units are not rivals. A parallel item's
     # deliverable is a directory its siblings read, so hiding it in a worktree
     # would break the join item that depends on it.
-    work = (
-        repo.WorkTree(path=root, seed=repo.content_tree(root), root=root)
-        if item_scope is not None
-        else repo.open_work_tree(root, item_id)
-    )
-    # Whether this call is inside the barrier, and how it ended. Both are read
-    # by the `finally` and both have to be right on the exception path too,
-    # which is why they are set before the `try` rather than inside it.
-    held_barrier = False
+    # The seed is a copy of the run root, so it is taken with no landing in
+    # flight: a run root holding a sibling's applied-but-unverified diff would
+    # become the base of this item's own landing patch. Free before deferral,
+    # because every worktree in a batch was opened before any landing started;
+    # since `LandingOrder.defer` an item may start while a sibling lands, so
+    # the exclusion is asked for rather than assumed.
+    with _no_landing_in_flight(landing):
+        work = (
+            repo.WorkTree(path=root, seed=repo.content_tree(root), root=root)
+            if item_scope is not None
+            else repo.open_work_tree(root, item_id)
+        )
+    # How this call ended, and whether it ended by handing its landing over.
+    # Both are read by the `finally` and both have to be right on the exception
+    # path too, which is why they are set before the `try` rather than inside it.
+    deferred = False
     outcome: str | None = None
     try:
         state = _work_phase(att, work=work, executor=executor, pinned=pinned)
         if state is None:
             if landing is not None:
+                # The hand-off. Everything this call still owes the item — the
+                # land phase, the worktree, the rollback of a landing that does
+                # not commit, the release — goes into one callable, and the
+                # worker slot goes back to the batch. `_deferred_landing` is
+                # the `finally` below, moved to the thread that will run it.
                 queue.start_verifying(
                     conn, path, item_id,
                     reason=_landing_reason(landing, item_id),
                 )
-                landing.wait_for_turn(item_id, tick=control)
-                held_barrier = True
+                deferred = True
+                landing.defer(
+                    item_id,
+                    lambda: _deferred_landing(
+                        att,
+                        statement=statement,
+                        work=work,
+                        executor=executor,
+                        pinned=pinned,
+                        item_scope=item_scope,
+                        now=now,
+                        landing=landing,
+                    ),
+                )
+                return LANDING_DEFERRED
             outcome = _land_phase(
                 att,
                 statement=statement,
@@ -610,7 +665,7 @@ def run_item(
                 pinned=pinned,
                 item_scope=item_scope,
                 now=now,
-                gated=landing is not None,
+                gated=False,
             )
             return outcome
         outcome = state
@@ -658,30 +713,92 @@ def run_item(
                 )
         return state
     finally:
-        # Every ending gives the worktree back, including the ones already
-        # reporting a failure and including an exception on its way to
-        # `lifecycle._drive_batch`. A worktree left behind outlives the
-        # process in `.git/worktrees/`, and administrative state that outlives
-        # a crash is a thing the next run has to be able to ignore rather than
-        # a thing to accumulate.
-        if work.isolated:
-            repo.close_work_tree(root, item_id)
-        if landing is not None:
-            # Only an item that actually held the barrier may reset the run
-            # root: an item that ended in its work phase never touched it, and
-            # a `git reset --hard` from a parked sibling would land in the
-            # middle of whoever *is* holding it. Before the release, so the
-            # next item's apply starts from HEAD and not from this one's
-            # rejected diff.
-            if held_barrier and outcome != "done":
+        # A deferred item owes none of this yet: its worktree is what the
+        # landing is going to apply, and the barrier is what owns both until
+        # `_deferred_landing` runs. Nothing else about this block moved.
+        if not deferred:
+            # Every ending gives the worktree back, including the ones already
+            # reporting a failure and including an exception on its way to
+            # `lifecycle._drive_batch`. A worktree left behind outlives the
+            # process in `.git/worktrees/`, and administrative state that
+            # outlives a crash is a thing the next run has to be able to ignore
+            # rather than a thing to accumulate.
+            if work.isolated:
+                repo.close_work_tree(root, item_id)
+            if landing is not None:
+                # An item that ended in its work phase never touched the run
+                # root, so there is nothing to roll back and a
+                # `git reset --hard` from here would land in the middle of
+                # whoever *is* landing. It must still stop being something its
+                # successors are waiting for.
+                landing.release(item_id)
+            elif att.landed_from is not None and outcome != "done":
+                # The serial half of the same obligation, which nothing did
+                # until now: the next item's `git add -A` takes the whole tree,
+                # so a parked item's diff left here is committed under the next
+                # item's name (LATER.md; see `_roll_back_landing`).
                 _roll_back_landing(att, root, outcome)
-            landing.release(item_id)
-        elif att.landed_from is not None and outcome != "done":
-            # The serial half of the same obligation, which nothing did until
-            # now: the next item's `git add -A` takes the whole tree, so a
-            # parked item's diff left here is committed under the next item's
-            # name (LATER.md; see `_roll_back_landing`).
+
+
+def _no_landing_in_flight(
+    landing: isolation.LandingOrder | None,
+) -> AbstractContextManager[None]:
+    """The barrier's floor lock, or nothing at all on the serial path."""
+    return nullcontext() if landing is None else landing.hold()
+
+
+def _deferred_landing(
+    att: ItemAttempt,
+    *,
+    statement: str,
+    work: repo.WorkTree,
+    executor: Executor,
+    pinned: PinnedContext,
+    item_scope: Path | None,
+    now: int,
+    landing: isolation.LandingOrder,
+) -> str:
+    """The land phase, plus the `run_item` obligations that came with it.
+
+    Runs on the lander's thread (`isolation.LandingOrder.drain`) at exactly the
+    point in ordinal order this item's landing would have happened anyway. What
+    it is not is a second version of the landing: `_land_phase` is the same
+    call with the same arguments, the rollback is the same `_roll_back_landing`
+    on the same condition, and the release is the same release. Only the thread
+    and the moment the *worker* was freed are different.
+
+    Which is also the answer to "the landing no longer follows the work
+    closely". It follows it exactly as closely as it did: an item deferred at
+    the instant it used to start waiting, and lands at the instant its turn
+    used to come. Nothing touches its worktree in between — the worktree is
+    this closure's, and the barrier is holding the closure. Stage 2's rollback
+    inverts ``att.landed_from``, captured inside the landing, and stage 3's
+    conflict detail is written by `att.record_failure` inside the landing, so
+    both still measure the interval they were written for.
+    """
+    root = att.root
+    outcome: str | None = None
+    try:
+        outcome = _land_phase(
+            att,
+            statement=statement,
+            work=work,
+            executor=executor,
+            pinned=pinned,
+            item_scope=item_scope,
+            now=now,
+            gated=True,
+        )
+        return outcome
+    finally:
+        if work.isolated:
+            repo.close_work_tree(root, att.item_id)
+        # Before the release, so the next item's apply starts from HEAD and not
+        # from this one's rejected diff. `outcome` is None when `_land_phase`
+        # raised, which is still a landing that did not commit.
+        if outcome != "done":
             _roll_back_landing(att, root, outcome)
+        landing.release(att.item_id)
 
 
 def _roll_back_landing(att: ItemAttempt, root: Path, outcome: str | None) -> None:
@@ -738,6 +855,16 @@ def _roll_back_landing(att: ItemAttempt, root: Path, outcome: str | None) -> Non
         # every outcome that did not park, and it still refuses a file it did
         # not stamp, which is how an operator's own notes survive both halves.
         att.park_recorded(outcome, at=att.beat_now())
+
+
+# What `run_item` returns when it handed its landing to the barrier instead of
+# performing it. Deliberately **not** an `item.state`: the item is in
+# `verifying`, which is where it has always been between EXECUTE and the tick,
+# and SCHEMA.md's state CHECK is a migration nobody needs here. This is a
+# return value only, and the one caller that can see it
+# (`lifecycle._drive_batch`) replaces it with the state the landing produced,
+# so nothing above the driver ever meets it.
+LANDING_DEFERRED = "landing"
 
 
 def _landing_reason(landing: isolation.LandingOrder, item_id: str) -> str:
@@ -1007,6 +1134,17 @@ def _land_phase(
     # touches the tree in between. See `_verify_artifacts` for what is then
     # done with that fact.
     before_verify = repo.footprint(root)
+    # Every discard this landing makes, in the order it made them, so the one
+    # sentence an operator reads still names every file however many verify
+    # commands the item owns. `_verify_artifacts` names only what is on disk
+    # now and absent from `before_verify`, so a path cannot be counted twice.
+    discarded: list[str] = []
+
+    def tidy() -> None:
+        discarded.extend(
+            _verify_artifacts(conn, root, item_id, before_verify, item_scope)
+        )
+
     # The live clock, for the reason every attempt timestamp now reads it: the
     # receipt's ``ran_at`` is what `progress` shows an operator as "verify last
     # ran at", and under the frozen run-level ``now`` every receipt in a run
@@ -1014,7 +1152,7 @@ def _land_phase(
     # already tie-break on rowid, so a real clock can only sharpen them.
     command, exit_code = run_verify(
         conn, path, att.run_id, item_id, att.attempt, root, now=att.beat_now(),
-        item_scope=item_scope,
+        item_scope=item_scope, tidy=tidy,
     )
 
     if exit_code == 2:
@@ -1050,6 +1188,13 @@ def _land_phase(
             ),
         )
 
+    # Before the gate's own measurement, for the same reason it runs before
+    # each receipt's: the two have to be looking at one tree. The last verify
+    # command's droppings were already swept inside `run_verify`, so on the
+    # ordinary path this finds nothing; it is here so that the gate's SHA is
+    # taken under the same rule as every SHA it is compared against, rather
+    # than relying on the last thing `run_verify` happened to do.
+    tidy()
     verdict = receipts.check_gate(
         conn, item_id, tree_sha=receipts.worktree_sha(root, item_scope)
     )
@@ -1062,10 +1207,11 @@ def _land_phase(
         # commit can legitimately re-earn the tick — a failure, not a halt.
         return att.record_failure(f"tick refused ({verdict.status}): {verdict.detail}")
 
-    # Before the footprint is captured, so the harness's own droppings are in
-    # neither the commit nor the scope diff. After the gate, so the receipt
-    # that earned this tick is not expired by our own tidying.
-    discarded = _verify_artifacts(conn, root, item_id, before_verify, item_scope)
+    # Said once, here, for every discard this landing made. The sweeping itself
+    # has already happened — before each receipt's SHA and before the gate's,
+    # which is what stopped the harness's own bytecode from expiring the
+    # item's receipt — and it happened before the footprint below is captured,
+    # so the droppings are in neither the commit nor the scope diff.
     if discarded:
         # Said out loud rather than done quietly. This is the harness deleting
         # files from the tree it is building, and an operator reading

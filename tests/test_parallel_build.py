@@ -932,7 +932,28 @@ def test_t7_control_without_the_per_item_worktree_the_sibling_is_lost(
 # --- M1: the conflict rate, and what a conflict costs ------------------------
 
 
-def _edits(line: int, text: str):
+def _once(parties: int, timeout: float):
+    """A rendezvous that happens on the first pass and never again.
+
+    A retry re-enters EXECUTE alone, and a plain `threading.Barrier` would sit
+    there until it broke. What the caller wants is "these items met once",
+    which is a fact about the first attempt.
+    """
+    barrier = threading.Barrier(parties, timeout=timeout)
+    met = threading.Event()
+
+    def meet() -> None:
+        if met.is_set():
+            return
+        try:
+            barrier.wait()
+        finally:
+            met.set()
+
+    return meet, barrier
+
+
+def _edits(line: int, text: str, rendezvous=None):
     """Rewrite one line of ``shared.py``, leaving the rest alone.
 
     Two items editing lines 2 and 4 of a five-line file do not touch the same
@@ -940,9 +961,23 @@ def _edits(line: int, text: str):
     file in both hunks, so the second patch's pre-image no longer matches once
     the first has landed. That is the collision `scripts/commutability.py`
     measures and §3 counts, reproduced at the smallest size that produces it.
+
+    ``rendezvous`` pins the condition the collision needs and does not
+    otherwise state: **both items seeded their worktrees from the same tree.**
+    A patch is a diff from its own seed, so an item that seeds *after* its
+    sibling's landing has committed produces a patch that applies cleanly and
+    there is no collision to observe. That ordering is not the harness
+    misbehaving — since `isolation.LandingOrder.hold` a worker that starts
+    while a sibling is landing waits for the tree to settle first, which is
+    what stops it seeding a half-applied one — but it is a race, and this test
+    is about the conflict. Meeting inside EXECUTE proves both worktrees exist
+    and neither item has landed, which is exactly the premise. Measured at
+    roughly one full-suite run in five before it was pinned.
     """
 
     def body(tree: Path) -> None:
+        if rendezvous is not None:
+            rendezvous()
         target = tree / "shared.py"
         lines = target.read_text(encoding="utf-8").splitlines()
         lines[line - 1] = text
@@ -977,9 +1012,15 @@ def test_m1_a_conflicted_landing_is_recorded_counted_and_survivable(repo, db):
         conn, b, ordinal=1, verify="grep -q four-B shared.py", scope=("shared.py",)
     )
     _freeze(conn)
-    executor = _Executor({a: _edits(2, "two-A"), b: _edits(4, "four-B")})
+    # Both worktrees seeded from the same tree, asserted rather than raced for.
+    # See `_edits`; the retry meets nobody, so only the first pass waits.
+    meet, both_seeded = _once(2, PATIENCE_S)
+    executor = _Executor({a: _edits(2, "two-A", meet), b: _edits(4, "four-B", meet)})
 
-    state = _drive(conn, path, repo, executor, max_parallel=2)
+    try:
+        state = _drive(conn, path, repo, executor, max_parallel=2)
+    finally:
+        both_seeded.abort()
 
     assert state == "goal_verified"
     # The conflict was recorded as one, on a field and not in a sentence.

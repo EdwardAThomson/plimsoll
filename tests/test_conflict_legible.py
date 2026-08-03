@@ -60,6 +60,7 @@ import dataclasses
 import shutil
 import sqlite3
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -73,6 +74,10 @@ from plimsoll.turn import Usage
 
 RUN_ID = "r_1234567890ab"
 NOW = 1_753_747_200
+
+# Nothing here should ever wait this long. It is the difference between a test
+# that fails and a suite that has to be killed.
+PATIENCE_S = 30.0
 
 # The two claims a conflicted retry must never be handed. The first is the
 # failed block's opening sentence, which is correct advice after a verify
@@ -240,16 +245,47 @@ def _drive(conn, path, repo, executor, *, max_parallel):
     )
 
 
-def _edits(line: int, text: str):
+def _once(parties: int, timeout: float):
+    """A rendezvous that happens on the first pass and never again.
+
+    A retry re-enters EXECUTE alone, and a plain `threading.Barrier` would sit
+    there until it broke. What the caller wants is "these items met once",
+    which is a fact about the first attempt. Same helper, same reasoning, as
+    `test_parallel_build._once`.
+    """
+    barrier = threading.Barrier(parties, timeout=timeout)
+    met = threading.Event()
+
+    def meet() -> None:
+        if met.is_set():
+            return
+        try:
+            barrier.wait()
+        finally:
+            met.set()
+
+    return meet, barrier
+
+
+def _edits(line: int, text: str, rendezvous=None):
     """Rewrite one line of ``shared.py``, the collision `test_parallel_build` uses.
 
     Two items editing lines 2 and 4 of a five-line file never touch the same
     line and still collide: ``git diff``'s three lines of context put the whole
     file in both hunks, so the second patch's pre-image no longer matches once
     the first has landed.
+
+    ``rendezvous`` pins what that sentence assumes and does not say: **both
+    items seeded their worktrees from the same tree**. A patch is a diff from
+    its own seed, so an item that seeds after its sibling has committed applies
+    cleanly and there is no conflict for stage 3 to render. Meeting inside
+    EXECUTE proves both worktrees exist and neither has landed. See
+    `test_parallel_build._edits` for the measurement that prompted it.
     """
 
     def body(tree: Path) -> None:
+        if rendezvous is not None:
+            rendezvous()
         target = tree / "shared.py"
         lines = target.read_text(encoding="utf-8").splitlines()
         lines[line - 1] = text
@@ -279,9 +315,16 @@ def _conflicted_retry(repo, db) -> tuple[RecordingExecutor, str]:
         scope=("shared.py",), parallel=1,
     )
     _freeze(conn)
-    executor = RecordingExecutor({a: _edits(2, "two-A"), b: _edits(4, "four-B")})
+    # Both worktrees seeded from the same tree, asserted rather than raced for.
+    meet, both_seeded = _once(2, PATIENCE_S)
+    executor = RecordingExecutor(
+        {a: _edits(2, "two-A", meet), b: _edits(4, "four-B", meet)}
+    )
 
-    assert _drive(conn, path, repo, executor, max_parallel=2) == "goal_verified"
+    try:
+        assert _drive(conn, path, repo, executor, max_parallel=2) == "goal_verified"
+    finally:
+        both_seeded.abort()
 
     landings = [
         event["data"]["landing"]

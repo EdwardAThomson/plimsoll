@@ -249,6 +249,8 @@ def _drive_batch(
     batch: list[str],
     drive: Callable[..., str],
     landing: isolation.LandingOrder | None = None,
+    width: int | None = None,
+    tick: Callable[[], object] | None = None,
 ) -> list[str]:
     """Run a parallel batch to completion; return every item's final state.
 
@@ -269,6 +271,23 @@ def _drive_batch(
     whose isolation is a part directory and whose commits are already scoped to
     it: they have nothing to serialise, which is why they never needed a
     barrier and why a batch is all of one kind (`isolation.parallel_batch`).
+
+    ``width`` is how many items run at once and ``batch`` is how many run at
+    all; they were the same number until an item could hand its landing over
+    (`isolation.LandingOrder.defer`) and give its slot to the next item in the
+    checklist. The pool does the queuing: ``batch`` tasks are submitted to
+    ``width`` threads, and a worker that defers returns, which is what frees
+    the thread. ``None`` means the old arrangement, one worker per item.
+
+    **This thread is the lander.** It was previously blocked in
+    ``as_completed`` doing nothing while N workers each waited their turn; it
+    now walks the barrier in ordinal order and performs the landings itself
+    (`isolation.LandingOrder.drain`). Two things fall out of that and neither
+    is incidental: one landing at a time is structural rather than derived, and
+    a worker starting an item cannot seed its worktree mid-landing, because the
+    thread that would do the landing is the thread taking the lock. ``tick`` is
+    the driver's control poll, which is what keeps the loop's heartbeat alive
+    while the lander waits on the slowest work phase in the batch.
     """
     # One connection per worker, opened here on the driver's thread rather
     # than inside the worker. `db.reconnect` reads `PRAGMA database_list` off
@@ -282,14 +301,46 @@ def _drive_batch(
     connections = {item_id: db.reconnect(conn) for item_id in batch}
 
     def in_own_connection(item_id: str) -> str:
-        return drive(item_id, connections[item_id], landing)
+        try:
+            return drive(item_id, connections[item_id], landing)
+        except BaseException:
+            # A worker that dies before `run_item`'s own `finally` is reached —
+            # an exhausted iteration budget, a refused claim — never released
+            # the barrier, and the lander would then wait for it forever. The
+            # release is idempotent and the item's failure is recorded below,
+            # so this is a deadlock removed and nothing else.
+            if landing is not None:
+                landing.release(item_id)
+            raise
+
+    def crashed(item_id: str, exc: BaseException) -> None:
+        # One worker's crash must not vanish into a future nobody reads.
+        # Recorded against the run before it propagates, so the event stream
+        # shows which item died even if the traceback only names the driver.
+        append_event(
+            conn,
+            path,
+            run_id,
+            "item.state_changed",
+            item_id=item_id,
+            data={
+                "from": "running",
+                "to": "failed",
+                "reason": f"worker raised: {type(exc).__name__}: {exc}",
+            },
+        )
 
     results: dict[str, str] = {}
     try:
-        with futures.ThreadPoolExecutor(max_workers=len(batch)) as pool:
+        with futures.ThreadPoolExecutor(max_workers=width or len(batch)) as pool:
             submitted = {
                 pool.submit(in_own_connection, item_id): item_id for item_id in batch
             }
+            if landing is not None:
+                # The landings, on this thread, in ordinal order, while the
+                # workers work. Returns once every item in the batch has landed
+                # or told the barrier it never will.
+                landing.drain(tick=tick)
             for future in futures.as_completed(submitted):
                 item_id = submitted[future]
                 try:
@@ -297,23 +348,17 @@ def _drive_batch(
                 except bounds.IterationBudgetExhausted:
                     raise
                 except Exception as exc:  # noqa: BLE001 - recorded, then re-raised
-                    # One worker's crash must not vanish into a future nobody
-                    # reads. Recorded against the run before it propagates, so
-                    # the event stream shows which item died even if the
-                    # traceback only names the driver.
-                    append_event(
-                        conn,
-                        path,
-                        run_id,
-                        "item.state_changed",
-                        item_id=item_id,
-                        data={
-                            "from": "running",
-                            "to": "failed",
-                            "reason": f"worker raised: {type(exc).__name__}: {exc}",
-                        },
-                    )
+                    crashed(item_id, exc)
                     raise
+        if landing is not None:
+            # A deferred item's future returned `loop.LANDING_DEFERRED` the
+            # moment it handed over; its real ending is what the landing
+            # produced. Nothing above this function ever meets the sentinel.
+            for item_id, outcome in landing.outcomes().items():
+                results[item_id] = outcome
+            for item_id, exc in landing.errors().items():
+                crashed(item_id, exc)
+                raise exc
     finally:
         # Including the path where one worker raised and the pool's exit
         # waited for the rest: every connection opened above is closed, or a
@@ -855,18 +900,29 @@ def run_loop(
         # its whole content is who is ahead of whom, which is a fact about the
         # batch. Build items land through it; parallel inquiry items are
         # already confined to their own directories and land nothing.
-        order = (
-            isolation.LandingOrder(batch)
-            if batch and not isolation.is_parallel(conn, batch[0])
-            else None
-        )
+        gated = bool(batch) and not isolation.is_parallel(conn, batch[0])
+        # `batch` is the width — how many model sessions run at once, which is
+        # what --max-parallel and the machine's memory both bound. `dispatched`
+        # is which items this call runs, and since `LandingOrder.defer` those
+        # stopped being the same list: an item that hands its landing over frees
+        # its worker for the next item in the checklist, and there is no reason
+        # to make the sixth item of an eligible six wait for a whole batch to
+        # end before it may start. Only for a gated batch, because only a
+        # deferred landing frees anything; an inquiry batch is unchanged.
+        dispatched = isolation.eligible_run(conn, run_id) if gated else batch
+        order = isolation.LandingOrder(dispatched) if gated else None
         if order is not None:
-            # Once, here, with nothing else running. See `loop.reset_batch_base`
-            # for why this cannot be each worker's own business any more.
-            loop.reset_batch_base(conn, root, batch)
+            # Once, here, with nothing else running, and over everything this
+            # call will dispatch rather than over the first `width` of it. See
+            # `loop.reset_batch_base` for why this cannot be each worker's own
+            # business any more.
+            loop.reset_batch_base(conn, root, dispatched)
         try:
             if batch:
-                states = _drive_batch(conn, path, run_id, batch, drive, order)
+                states = _drive_batch(
+                    conn, path, run_id, dispatched, drive, order,
+                    width=len(batch), tick=poll_control,
+                )
             else:
                 states = [drive(row[0])]
         except bounds.IterationBudgetExhausted:
