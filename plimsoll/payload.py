@@ -20,7 +20,7 @@ import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
-from plimsoll import isolation, receipts
+from plimsoll import assembly, isolation, receipts
 from plimsoll.db import LIVE_VERIFY_SQL
 from plimsoll.findings import fence_for
 from plimsoll.loop_errors import UnknownStep
@@ -153,6 +153,20 @@ class PinnedContext:
     # here so `_dispatch_tool` can refuse a write the item's commit would
     # silently drop.
     part_scope: str = ""
+    # ``(document, fragment path)`` for every document this item declared it
+    # contributes to (schema v19, PARALLEL-BUILD.md stage 4).
+    #
+    # Rendered, where `part_scope` above is not, and the difference is the
+    # whole reason this field exists. A parallel item's constraint is one
+    # directory and the planner writes it into the item's statement; this one
+    # is a path the agent cannot derive, because the fragment lives under the
+    # item's own id and ids are mechanical (`plan.item_id`, a hash of the run
+    # id and the ordinal). An instruction that asks for something the agent has
+    # never been shown is `verify_ids` above, one level in, and LATER.md's
+    # "unreachable machinery" three levels out: the checklist would declare the
+    # document, the agent would write the shared file because that is what the
+    # statement asks for, and every landing would be refused.
+    assembles: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -191,6 +205,7 @@ class StepPayload:
             f"## Current item\n{self.pinned.item_id} "
             f"[{self.pinned.state}] — {self.pinned.statement}\n\n"
             f"## Verify\n{verify}\n\n"
+            f"{self._assembles_block()}"
             f"{self._prior_attempt_block()}"
             f"## Open blocked items (do not re-attempt)\n{blocked}\n\n"
             f"{self._findings_block()}"
@@ -242,6 +257,44 @@ class StepPayload:
             "gets committed. Reading git — `git status`, `git log`, `git "
             "diff` — is fine and often useful.\n\n"
         )
+
+    def _assembles_block(self) -> str:
+        """Where this item's contribution to a shared document actually goes.
+
+        PARALLEL-BUILD.md stage 4. The checklist declares the document
+        assembled from parts and the harness renders it whole at the landing;
+        what remains is telling the agent, because the fragment path contains
+        the item's own mechanical id and nothing else in the prompt shows a
+        path it could write. Without this block the feature is authored,
+        stored, enforced and unreachable: the statement says "record the
+        divergence in DIVERGENCES.md", the agent writes DIVERGENCES.md, and
+        `assembly.direct_writes` refuses the landing every time.
+
+        Empty for COMMIT, following `_prior_attempt_block`: that step has no
+        tools, the writing is already done and applied, and every line here is
+        re-billed per step (SPEC.md §4).
+        """
+        if not self.pinned.assembles or self.step == "COMMIT":
+            return ""
+        lines = [
+            "## Documents assembled from parts",
+            "This run's checklist says the harness assembles the document(s)"
+            " below from one fragment per contributing item. Write your"
+            " fragment; do not create or edit the document itself.",
+        ]
+        for document, fragment in self.pinned.assembles:
+            lines.append(f"- `{document}` -> write your part at `{fragment}`")
+        lines.append(
+            "Your fragment holds your entry and nothing else: no copy of the"
+            " document, no other item's entry, no separator. When this item"
+            " lands, the harness renders the whole document from every"
+            " contributing item's fragment in checklist order, so writing the"
+            " document itself would be overwritten by that render and your"
+            " landing is refused rather than allowed to do it silently. If the"
+            " document needs a title or a table header and this is the"
+            " earliest contributing item, put it at the top of your fragment."
+        )
+        return "\n".join(lines) + "\n\n"
 
     def _prior_attempt_block(self) -> str:
         """What the last attempt of this item did, for the attempt repeating it.
@@ -605,5 +658,9 @@ def _pinned(
             isolation.part_pathspec(item_id)
             if isolation.is_parallel(conn, item_id)
             else ""
+        ),
+        assembles=tuple(
+            (document, assembly.fragment_relpath(item_id, document))
+            for document in assembly.documents_for(conn, item_id)
         ),
     )

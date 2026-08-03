@@ -90,6 +90,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from plimsoll import (
+    assembly,
     audit,
     blocked,  # noqa: F401 — re-export
     bounds,
@@ -942,6 +943,20 @@ def _land_phase(
     files, insertions, deletions, staged_paths = stage_all(
         root, None if item_scope is None else isolation.part_pathspec(item_id)
     )
+    # An item that wrote a document this run assembles from parts
+    # (PARALLEL-BUILD.md stage 4). Refused here rather than allowed and then
+    # silently overwritten by the render below, which is the failure this whole
+    # stage exists to stop being silent. It is an ordinary recorded failure on
+    # the §3 breaker, with the fragment path in the message, so the retry is
+    # told where the entry actually goes; the freeze-time half
+    # (`plan.validate_freeze_judgements`) catches the checklist that asked for
+    # it, and this catches the item that did it anyway, on both executor paths.
+    # After the gate and the staging, because it reads the item's staged
+    # footprint, which is the one list that says what the item wrote whichever
+    # side owned the tool loop (SPEC.md §16).
+    trespass = assembly.direct_writes(conn, att.run_id, staged_paths)
+    if trespass:
+        return att.record_failure(assembly.trespass_message(item_id, trespass))
     # The other half of that scope: what the item wrote *outside* its part
     # directory, which the line above cannot see and no commit will take.
     # Captured at the same moment as the footprint, for the same reason (the
@@ -1021,6 +1036,28 @@ def _land_phase(
         return att.record_failure(f"doc audit: {exc}")
     if not audit.devlog_mentions(conn, item_id):
         return att.record_failure(f"doc audit: item id missing from {audit.DEVLOG}")
+
+    # Documents this run assembles from parts (PARALLEL-BUILD.md stage 4),
+    # rendered whole from every contributor's fragment in ordinal order. Here
+    # for the three reasons the DEVLOG entry above is here: inside the landing
+    # barrier, so nothing else is touching the run root; after the staged
+    # footprint was captured, so the document is never reported as this item's
+    # overreach; and before the commit, so it rides the contributing item's own
+    # commit and one item is still one commit. An item that declares no
+    # contribution reaches one indexed query and nothing else, which is what
+    # keeps a checklist that never heard of this identical to the run it
+    # produced before it existed.
+    #
+    # An operator's own unstamped copy is refused rather than replaced (D7,
+    # `interpret.RefusingHumanOverwrite`), and joins the same recorded-failure
+    # ladder the DEVLOG refusal above does. What is lost is the rendering; the
+    # fragments are the record and they are this item's own files.
+    try:
+        assembly.assemble_for_item(
+            conn, root, item_id, run_id=att.run_id, now=now
+        )
+    except RefusingHumanOverwrite as exc:
+        return att.record_failure(f"assembled document: {exc}")
 
     att.tick()
     info = commit_item(
