@@ -95,6 +95,7 @@ import sqlite3
 import sys
 import threading
 from collections.abc import Callable, Iterable
+from contextlib import AbstractContextManager
 from pathlib import Path
 
 from plimsoll import assumptions, audit, blocked, capacity, db, events, findings
@@ -453,13 +454,54 @@ def _record_narrowing(
     )
 
 
+def eligible_run(conn: sqlite3.Connection, run_id: str) -> list[str]:
+    """The ready items at the head of the queue that may run together, in order.
+
+    The unbounded answer: neither ``--max-parallel`` nor the machine's memory
+    has been applied. `parallel_batch` narrows this to the number of *workers*;
+    `lifecycle.run_loop` dispatches this whole run to those workers, because
+    the two numbers stopped being the same the moment a worker could hand its
+    landing over and pick up the next item (`LandingOrder.defer`). Six eligible
+    items and four workers is now four model sessions at a time over six items,
+    where before it was four items and then, separately, two.
+
+    Stops at the first item that may not join: a serial item, an item of a
+    different kind, an item with no declared scope. See `parallel_batch` for
+    why each of those ends the run rather than being skipped over.
+    """
+    rows = conn.execute(
+        "SELECT i.id, i.parallel, i.kind,"
+        " EXISTS (SELECT 1 FROM item_scope s WHERE s.item_id = i.id)"
+        " FROM item i WHERE i.run_id = ? AND i.state = 'ready' ORDER BY i.ordinal",
+        (run_id,),
+    ).fetchall()
+    eligible: list[str] = []
+    head_kind: str | None = None
+    for item_id, parallel, kind, has_scope in rows:
+        if not _eligible(parallel, kind, bool(has_scope)):
+            break
+        if head_kind is None:
+            head_kind = kind
+        elif kind != head_kind:
+            break
+        eligible.append(item_id)
+    return eligible
+
+
 def parallel_batch(
     conn: sqlite3.Connection,
     run_id: str,
     *,
     limit: int = DEFAULT_MAX_PARALLEL,
 ) -> list[str]:
-    """Ready items that may run together, or [] if the next one may not.
+    """How many workers this dispatch gets, named as the items they start with.
+
+    Since `LandingOrder.defer`, this is the *width* rather than the whole of
+    what will run: `eligible_run` is the set of items dispatched, this is how
+    many of them are in flight at once, and `lifecycle.run_loop` composes the
+    two. Everything below is unchanged, including which items are eligible and
+    every narrowing it records — those were always statements about how many
+    model sessions may run together, and that is exactly what this still is.
 
     Deliberately all-or-nothing on the head of the queue. Mixing a serial item
     into a parallel batch would put a whole-tree ``git add -A`` alongside
@@ -493,22 +535,7 @@ def parallel_batch(
         # rather than raise, so this is checked rather than assumed. Serial is
         # always correct; parallel on an unserialized driver is not.
         return []
-    rows = conn.execute(
-        "SELECT i.id, i.parallel, i.kind,"
-        " EXISTS (SELECT 1 FROM item_scope s WHERE s.item_id = i.id)"
-        " FROM item i WHERE i.run_id = ? AND i.state = 'ready' ORDER BY i.ordinal",
-        (run_id,),
-    ).fetchall()
-    eligible: list[str] = []
-    head_kind: str | None = None
-    for item_id, parallel, kind, has_scope in rows:
-        if not _eligible(parallel, kind, bool(has_scope)):
-            break
-        if head_kind is None:
-            head_kind = kind
-        elif kind != head_kind:
-            break
-        eligible.append(item_id)
+    eligible = eligible_run(conn, run_id)
     # The operator's bound, applied to the whole eligible run rather than
     # stopping the scan at it, so the count the machine's bound is recorded
     # against is what the planner authored and not what --max-parallel left.
@@ -590,13 +617,68 @@ class LandingOrder:
     ends in its work phase never held the barrier and has nothing to give back,
     but it must still stop being something its successors are waiting for, or
     one parked item deadlocks the rest of the batch.
+
+    **The wait is not paid by a worker** (2026-08-03). Run ``r_b03a05f4933d``
+    measured what the first version of this class cost: items 2, 3 and 4
+    finished their model sessions and then sat inside `loop.run_item` for 16,
+    15 and 12 minutes holding a worker slot, waiting for item 1 — which was
+    still *working*, not landing — while items 5 and 6 stayed ``ready`` and
+    unclaimed for the whole 57 minutes. Landing serially is the deliberate
+    property; a worker blocked in a queue is not, and the two were the same
+    line of code.
+
+    So the barrier is now a **hand-off**, not a wait. An item whose work is
+    done calls `defer` with the callable that finishes it, gives its worker
+    back, and is landed later by whoever calls `drain` — in production
+    `lifecycle._drive_batch`, on the driver thread. Nothing about *when* an
+    item lands changed: `drain` walks ``self._order``, so the landings happen
+    in the same order at the same points they did before. What changed is who
+    is idle in between, and that a slot freed at the hand-off can start the
+    next item in the checklist.
+
+    Three consequences worth stating, because each is a property somebody
+    could reasonably fear was traded away:
+
+    - **Ordinal order is stronger, not weaker.** It used to be a rule every
+      worker independently obeyed by asking `_blocking`; it is now the order of
+      a ``for`` loop over the frozen checklist order. "4 of 6 done" still means
+      the first four, and ``git log`` is still the checklist read backwards.
+    - **One landing at a time is stronger, not weaker.** There is one lander,
+      so the property is structural rather than derived from every worker
+      releasing correctly.
+    - **What a deferred item *is* has a name already.** It is in ``verifying``,
+      with `loop._landing_reason`'s existing sentence on its state change, and
+      there is no ninth ``item.state`` for "finished but not landed" because
+      ``verifying`` is exactly that and always was: the harness owns the item,
+      the model does not, and the receipt has not been earned. `queue.reclaim_stale`
+      sweeps ``running`` only, so a claim nobody is beating for cannot be taken
+      away from an item queued to land.
+
+    **`hold` is the one genuinely new mechanism**, and it is a lock rather than
+    an ordering. A worker that starts an item while a sibling is landing would
+    seed its worktree (`repo.open_work_tree`) from a run root holding that
+    sibling's applied-but-unverified diff, and that half-tree would become the
+    base of its own landing patch. Before deferral this could not happen: every
+    worktree in a batch was opened before any landing began. So the lander
+    holds this for the whole of each landing and `loop.run_item` takes it for
+    the moment it seeds. The cost is bounded by one landing and is paid by a
+    worker that would otherwise not have started at all.
     """
 
     def __init__(self, order: Iterable[str]) -> None:
         self._order = tuple(order)
         self._position = {item_id: n for n, item_id in enumerate(self._order)}
         self._released: set[str] = set()
+        # item -> the callable that finishes its landing, parked here between
+        # the worker that produced it and the lander that runs it.
+        self._pending: dict[str, Callable[[], str]] = {}
+        self._outcomes: dict[str, str] = {}
+        self._errors: dict[str, BaseException] = {}
         self._cv = threading.Condition()
+        # Held for the whole of a landing; taken briefly by a worker seeding a
+        # worktree. Not the barrier: the barrier orders landings against each
+        # other, and this excludes a landing from a tree being copied out of.
+        self._floor = threading.Lock()
 
     def _blocking(self, item_id: str) -> tuple[str, ...]:
         """Items before ``item_id`` that have not landed or given up yet.
@@ -612,36 +694,22 @@ class LandingOrder:
         with self._cv:
             return self._blocking(item_id)
 
-    def wait_for_turn(
-        self,
-        item_id: str,
-        *,
-        tick: Callable[[], object] | None = None,
-        poll_s: float = LANDING_TICK_S,
-    ) -> int:
-        """Block until it is ``item_id``'s turn; return how many it waited for.
+    def defer(self, item_id: str, land: Callable[[], str]) -> None:
+        """Hand this item's landing over, and give the worker slot back.
 
-        ``tick`` is called while waiting and its return value discarded. It is
-        the run driver's control poll, which beats the loop's heartbeat: a
-        worker sitting at the barrier for a sibling's whole model session is
-        the longest this harness is ever deliberately idle, and an idle loop
-        that stops beating is indistinguishable from a dead one. The verb the
-        poll returns is deliberately not acted on here: an item that has
-        finished its work and is queued to land is past the point where a pause
-        can abandon it cheaply, and the next poll after the landing is where
-        the operator's verb is answered.
+        ``land`` is everything `loop.run_item` would have done after the
+        barrier and everything its ``finally`` owed: the land phase, the
+        worktree, the rollback of a landing that did not commit, and the
+        `release`. It is called by `drain`, once, on the lander's thread, and
+        what it returns is the item's final state.
+
+        Called *after* the item has been moved to ``verifying`` with the reason
+        that says what it is waiting for, so an operator reading the event
+        stream sees the hand-off, not a gap.
         """
-        behind = len(self.pending_before(item_id))
-        while True:
-            with self._cv:
-                if not self._blocking(item_id):
-                    return behind
-                self._cv.wait(poll_s)
-                clear = not self._blocking(item_id)
-            if clear:
-                return behind
-            if tick is not None:
-                tick()
+        with self._cv:
+            self._pending[item_id] = land
+            self._cv.notify_all()
 
     def release(self, item_id: str) -> None:
         """Stop being something the rest of the batch is waiting for.
@@ -652,3 +720,88 @@ class LandingOrder:
         with self._cv:
             self._released.add(item_id)
             self._cv.notify_all()
+
+    def hold(self) -> AbstractContextManager[None]:
+        """Exclude a landing for as long as the caller is reading the run root.
+
+        One caller, `loop.run_item`, for the one operation that copies the run
+        root out of itself: seeding a work worktree. See the class docstring.
+        """
+        return self._floor
+
+    def outcome(self, item_id: str) -> str | None:
+        """The final state `drain` got out of this item's landing, if it landed."""
+        with self._cv:
+            return self._outcomes.get(item_id)
+
+    def outcomes(self) -> dict[str, str]:
+        """Every landed item's final state, by item."""
+        with self._cv:
+            return dict(self._outcomes)
+
+    def errors(self) -> dict[str, BaseException]:
+        """Landings that raised, by item. Empty is the normal case."""
+        with self._cv:
+            return dict(self._errors)
+
+    def _claim_next(
+        self,
+        item_id: str,
+        tick: Callable[[], object] | None,
+        poll_s: float,
+    ) -> Callable[[], str] | None:
+        """Wait until ``item_id`` has handed over a landing, or will never.
+
+        ``tick`` is called while waiting and its return value discarded. It is
+        the run driver's control poll, which beats the loop's heartbeat: the
+        lander waiting on the slowest item's model session is the longest this
+        harness is ever deliberately idle, and an idle loop that stops beating
+        is indistinguishable from a dead one. The verb the poll returns is
+        deliberately not acted on here: an item that has finished its work and
+        is queued to land is past the point where a pause can abandon it
+        cheaply, and the next poll after the landing is where the operator's
+        verb is answered.
+        """
+        while True:
+            with self._cv:
+                if item_id in self._pending:
+                    return self._pending.pop(item_id)
+                if item_id in self._released:
+                    return None
+                self._cv.wait(poll_s)
+                if item_id in self._pending:
+                    return self._pending.pop(item_id)
+                if item_id in self._released:
+                    return None
+            if tick is not None:
+                tick()
+
+    def drain(
+        self,
+        *,
+        tick: Callable[[], object] | None = None,
+        poll_s: float = LANDING_TICK_S,
+    ) -> dict[str, str]:
+        """Land every item that has work to land, in ordinal order, one at a time.
+
+        The whole of the barrier's meaning, now said once in one place instead
+        of being derived from every worker obeying the same rule: this walks
+        the frozen checklist order and does not move to the next item until the
+        current one has landed or has told the barrier it never will.
+
+        A landing that *raises* is recorded and the walk continues, because
+        "nothing is cancelled when one item fails" is the batch's stated
+        policy (`lifecycle._drive_batch`) and it would be odd for the lander to
+        be the one place that abandons the rest. The caller re-raises after
+        collecting; see `errors`.
+        """
+        for item_id in self._order:
+            land = self._claim_next(item_id, tick, poll_s)
+            if land is None:
+                continue
+            with self._floor:
+                try:
+                    self._outcomes[item_id] = land()
+                except Exception as exc:  # noqa: BLE001 — recorded, re-raised by the caller
+                    self._errors[item_id] = exc
+        return dict(self._outcomes)
