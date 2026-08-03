@@ -24,6 +24,7 @@ Timestamps are parameters, never clocked here (project convention).
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -123,6 +124,41 @@ def _is_transport_abandon(outcome: str, error: str | None) -> bool:
     return outcome == "abandoned" and (error or "").startswith(TRANSPORT_EXHAUSTED)
 
 
+def _last_landing(conn: sqlite3.Connection, item_id: str) -> dict | None:
+    """The ``landing`` detail on this item's most recent failure, if it has one.
+
+    PARALLEL-BUILD.md stage 3's discriminator. SCHEMA.md §3's 2026-08-02
+    amendment puts a ``landing`` key of ``{phase, files, detail}`` on the
+    ``verifying`` to ``failed`` edge of a landing that did not land, and says
+    plainly that *"the key is absent on a serial run's failures, so its
+    presence is what a reader matches on"*. So this reads the field, and never
+    the reason text, which is the same rule `progress.landing_failures` follows
+    and the reason a new event type is neither needed nor available (the
+    ``type`` CHECK is generated from ``db.EVENT_TYPES``).
+
+    **The most recent ``failed`` edge, not the most recent one carrying a
+    ``landing``.** Those differ for an item that conflicted once and then
+    failed a verify: searching backwards for a landing key would hand the
+    second retry the first attempt's conflict and tell it the tree had moved
+    when it had not. The caller has already established that the last *ended*
+    attempt failed, and `queue.record_failure` ends the attempt and emits this
+    edge together, so the newest ``failed`` edge is that attempt's and no
+    correlation column is needed to know it. The cursor is walked lazily and
+    broken at the first match, so this reads one row in the ordinary case.
+    """
+    for (data,) in conn.execute(
+        "SELECT data FROM event WHERE item_id = ? AND type = 'item.state_changed'"
+        " ORDER BY seq DESC",
+        (item_id,),
+    ):
+        recorded = json.loads(data)
+        if recorded.get("to") != "failed":
+            continue
+        landing = recorded.get("landing")
+        return landing if isinstance(landing, dict) else None
+    return None
+
+
 def _prior_attempt(conn: sqlite3.Connection, item_id: str) -> PriorAttempt | None:
     """The last ended attempt, as much of it as the retry needs to be told.
 
@@ -141,6 +177,12 @@ def _prior_attempt(conn: sqlite3.Connection, item_id: str) -> PriorAttempt | Non
     was reset, so the retry is starting from the last commit with nothing to
     be told; saying "attempt 2 of 2" would be wrong besides, since neither
     outcome touches ``consecutive_failures``.
+
+    A recorded failure whose landing's *apply* was refused returns
+    ``kind='conflicted'`` instead (PARALLEL-BUILD.md stage 3), read off the
+    event's ``landing`` field by `_last_landing`. It is the same failure to the
+    breaker and a different thing to the agent, and the receipt lookup below is
+    skipped for it because a refused apply happens before any verify runs.
     """
     row = conn.execute(
         "SELECT id, outcome, error FROM attempt WHERE item_id = ? AND ended_at IS NOT NULL"
@@ -161,6 +203,27 @@ def _prior_attempt(conn: sqlite3.Connection, item_id: str) -> PriorAttempt | Non
     # `consecutive_failures` is what the breaker counts and what
     # `effective_max_retries` is compared against, so the attempt number is
     # derived from the same pair `record_failure` will judge this attempt on.
+    landing = _last_landing(conn, item_id)
+    if landing is not None and landing.get("phase") == "apply":
+        # PARALLEL-BUILD.md stage 3. The apply is the landing's first act, so
+        # this attempt never reached its verify: there is no receipt to read,
+        # no verify to name, and no correction path to offer. The ladder
+        # position is real, because a refused apply rides `record_failure` onto
+        # the §3 breaker exactly as a failed verify does.
+        #
+        # Only ``phase == 'apply'``. The other half of M1's count is a verify
+        # that failed *after* a clean apply, and SCHEMA.md's amendment is
+        # explicit about why the two are kept apart: *"a post-apply verify
+        # failure may equally be an ordinary defect and nothing in the tree
+        # distinguishes them"*. That one keeps the ordinary failed rendering,
+        # including the correction path, because for it that advice is right.
+        return PriorAttempt(
+            kind="conflicted",
+            attempt_no=failures + 1,
+            limit=queue.effective_max_retries(max_retries),
+            error=error or "",
+            conflict_files=tuple(landing.get("files") or ()),
+        )
     receipt = conn.execute(
         "SELECT verify_cmd_id, command, exit_code, output_tail, output_truncated"
         " FROM receipt WHERE attempt_id = ? AND exit_code <> 0"

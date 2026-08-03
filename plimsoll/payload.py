@@ -48,18 +48,38 @@ RETRY_OUTPUT_CHARS = 2000
 class PriorAttempt:
     """What the last ended attempt of this item left behind, for the retry.
 
-    ``kind`` is ``'failed'`` (a recorded failure, with the retry ladder's
-    position in ``attempt_no``/``limit``) or ``'interrupted'`` (a
-    transport-exhausted abandon: §4 release semantics, nothing failed and
-    nothing was judged). The two must never render as each other: telling a
-    resume that a verify failed would send it hunting a failure that did not
-    happen, which is the same lie as telling a fresh item it is a retry.
+    ``kind`` is one of three, and no two of them may render as each other.
+
+    - ``'failed'``: a recorded failure, with the retry ladder's position in
+      ``attempt_no``/``limit``.
+    - ``'interrupted'``: a transport-exhausted abandon (§4 release semantics:
+      nothing failed and nothing was judged). Telling a resume that a verify
+      failed would send it hunting a failure that did not happen, which is the
+      same lie as telling a fresh item it is a retry.
+    - ``'conflicted'``: PARALLEL-BUILD.md stage 3. The attempt's work never
+      reached the run root at all: `repo.transfer`'s all-or-nothing patch was
+      refused because the run root had moved since the worktree was seeded,
+      and no verify ran. It rides the §3 breaker exactly as ``'failed'`` does
+      and carries the same ladder position, so it is a failure in every sense
+      the queue cares about; what differs is the response it calls for.
+      Rendering it as ``'failed'`` gives the retry advice that is not merely
+      unhelpful but backwards, since the failed block's opening sentence is
+      *"doing the same work again is the one response already known not to
+      work"* and redoing the work against the moved tree is precisely what a
+      conflict asks for.
 
     ``verify_id``/``command``/``exit_code``/``output`` are populated only when
     the prior attempt died on a verify and a failing receipt for that attempt
     exists. A failure can also be an empty extraction or a doc-audit miss,
     where ``error`` is the whole of what is known and there is no verify to
-    name.
+    name. They are always empty on ``'conflicted'``, because a refused apply
+    happens before the verify is reached.
+
+    ``conflict_files`` are the paths ``git apply`` named, carried as data
+    rather than left to be read out of ``error``'s prose. They come off the
+    ``landing`` field of the ``item.state_changed`` event (SCHEMA.md §3's
+    2026-08-02 amendment), which is the record the harness matches on, never
+    the reason text.
     """
 
     kind: str
@@ -73,6 +93,7 @@ class PriorAttempt:
     output_chars: int = 0  # what the receipt recorded, before this slice
     output_truncated: bool = False  # ...and whether that record was itself a tail
     suspect: str | None = None  # queue.verify_looks_suspect's own words
+    conflict_files: tuple[str, ...] = ()  # 'conflicted' only; git's own names
 
 
 @dataclass(frozen=True)
@@ -240,6 +261,11 @@ class StepPayload:
         backtick run inside it (``findings.fence_for``), for the reason
         finding evidence is: recorded output must not be able to forge the
         structure of the document that reports it.
+
+        Three kinds, three blocks, and the routing is the whole of the safety
+        property: an interrupted resume must not be told a verify failed, and a
+        conflicted apply must not be told to question a verify that never ran
+        (`_conflict_block`).
         """
         prior = self.pinned.prior_attempt
         if prior is None or self.step == "COMMIT":
@@ -261,6 +287,8 @@ class StepPayload:
                 "files that are not tracked yet. Check what is already there "
                 "before writing it again.\n\n"
             )
+        if prior.kind == "conflicted":
+            return self._conflict_block(prior)
         lines = [
             f"## Previous attempt (this is attempt {prior.attempt_no} of"
             f" {prior.limit})\n"
@@ -284,6 +312,78 @@ class StepPayload:
             # and two copies of a judgement drift.
             lines.append(f"- the harness's own read: {prior.suspect}")
         return "\n".join(lines) + "\n\n" + self._correction_block(prior)
+
+    def _conflict_block(self, prior: PriorAttempt) -> str:
+        """The last attempt's work never landed: the tree moved under it.
+
+        PARALLEL-BUILD.md stage 3, *"the conflict detail in the retry's
+        prior-attempt context so the retry knows the tree moved"*. Stage 2
+        already put `git apply`'s file names into the attempt's ``error``, and
+        that text already reached here, so the names were never the missing
+        part. What was missing is that they arrived under the failed block's
+        opening sentence, which tells the retry that doing the same work again
+        is the one response already known not to work. For a refused apply that
+        is backwards: nothing judged the work, and redoing it against the tree
+        as it now stands is the whole of the correct response.
+
+        Three claims this block makes that the failed block cannot, each of
+        which is a property of the code and not a reassurance:
+
+        - **The run root did not change.** ``repo.transfer`` refuses ``--3way``
+          precisely so an apply is all-or-nothing, and `TransferConflict`
+          leaves ``into`` untouched.
+        - **The last attempt's files are gone.** `repo.open_work_tree` is per
+          attempt, and `loop.run_item` gives the worktree back in a ``finally``
+          on every ending. The retry's worktree is seeded from the run root's
+          content, which already holds whatever moved. Saying the work survives
+          would be one more banner that lied, and the retry would go looking
+          for files that are not there.
+        - **There is no verify to read or to correct.** The apply is the first
+          act of the landing, so a conflict happens before any verify runs.
+          `_correction_block` is not rendered from here and could not usefully
+          be: ``verify_id`` is empty, and pointing a conflicted retry at
+          `amend-verify` would invite it to replace a check that never spoke.
+
+        Deliberately silent about *why* the tree moved. In a batch it is
+        usually a sibling landing first, and the harness does not know that.
+        Run ``r_136b30b1ef70`` conflicted on a serial run, where no sibling
+        exists: finding F-73 traced it to the item's own verify writing into
+        the run root during the step that verify gates, and F-58 to a
+        ``plimsoll finding`` call regenerating a run-root document mid-step.
+        Naming a cause the harness cannot observe is how a diagnosis becomes a
+        lie, so this names the files and lets the agent read them.
+        """
+        files = "\n".join(f"- `{name}`" for name in prior.conflict_files) or (
+            "- (git named no file)"
+        )
+        return (
+            f"## Previous attempt (conflicted, not judged; this is attempt"
+            f" {prior.attempt_no} of {prior.limit})\n"
+            "The last attempt of this item finished its work and the work never"
+            " landed. The harness moves an item's work into the run root as one"
+            " all-or-nothing patch, and that patch was refused: the run root had"
+            " moved since this item's work began. The files git named:\n"
+            f"{files}\n"
+            "\n"
+            f"Recorded as: {prior.error}\n"
+            "\n"
+            "What follows from that, and why this is not an ordinary failed"
+            " attempt:\n"
+            "- **Nothing judged your work.** No verify ran. There is no failing"
+            " check to read, and none to correct.\n"
+            "- **The run root is unchanged by that attempt.** The patch is"
+            " all-or-nothing, so none of it applied.\n"
+            "- **That attempt's files are gone.** It worked in a worktree that"
+            " did not outlive it. You have a fresh one, seeded from the run root"
+            " as it now stands, which already contains whatever moved.\n"
+            "- **Redoing the work is the right response here**, which it is not"
+            " after a failed verify. Read the files listed above as they are"
+            " now, before redoing it: the versions your last attempt started"
+            " from are not the versions you have.\n"
+            "If your own step or verify writes into the run root rather than"
+            " into this worktree, that is enough to cause this on its own, with"
+            " no other item involved. Write into the worktree.\n\n"
+        )
 
     @staticmethod
     def _output_note(prior: PriorAttempt) -> str:
