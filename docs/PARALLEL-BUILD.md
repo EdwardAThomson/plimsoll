@@ -763,6 +763,18 @@ concurrency gets blamed for its bugs.
 
 ### Stage 2. Let the work phase run concurrently. The barrier stays serial.
 
+> **Amendment, 2026-08-03: the barrier is a hand-off, not a wait.** This stage's
+> sentence stays exactly true and is now enforced differently.
+> `LandingOrder.wait_for_turn` is gone. One lander walks the frozen checklist
+> order (`LandingOrder.drain`), so ordinal order and one-landing-at-a-time are
+> structural rather than a rule every worker independently obeyed. What changed
+> is who pays for the wait: an item hands its landing over (`defer`) and its
+> worker starts the next item, where before it sat idle holding a slot. Run
+> `r_b03a05f4933d` measured the cost of the old shape at 16, 15 and 12 minutes
+> of idle worker time on one batch, while two `ready` items went unclaimed for
+> the whole run. `--max-parallel` now bounds concurrent model sessions rather
+> than the size of a dispatch.
+
 `parallel_batch` learns build items; PLAN learns it may set them; the landing
 phase runs in ordinal order at a barrier, one item at a time, unchanged from
 stage 1.

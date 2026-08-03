@@ -623,3 +623,29 @@ event and the operator reading it.
 Closing it needs the same `landing` field `attempt._last_landing` reads,
 correlated per attempt, and the event table has no attempt id, so it is not a
 one-liner.
+
+## A verify's own bytecode still moves the tree when the item's scope is a directory
+
+Closed 2026-08-03 for the case run `r_b03a05f4933d` died of: the harness's own
+verify droppings are discarded before every tree SHA the receipt gate reasons
+about, so a `.pyc` outside the item's declared scope can no longer expire a
+receipt the verify honestly earned.
+
+What is left is the item that declares a *directory*. `filters/` covers
+`filters/__pycache__/x.pyc`, so it is a deliverable by `loop._verify_artifacts`'
+own rule and nothing removes it; the first verify command's receipt is then
+bound to a tree the second command's bytecode replaces, and the tick is refused
+`stale` exactly as before. Item 9 of `r_b03a05f4933d` (`filters/`, `tests/`,
+`README.md`) is that shape and never ran, so this is reasoned rather than
+observed.
+
+Three candidate fixes, none taken. A filename rule for bytecode is the blacklist
+`_verify_artifacts` refuses, on the ground that it would be wrong for some
+project on its first day. `PYTHONDONTWRITEBYTECODE=1` in `verify._run_shell`
+would be complete for Python and is an environment measure rather than a pattern
+match, but it neuters a verify whose purpose is to produce bytecode:
+`python -m compileall -q todo` is a real frozen verify from `r_bf597934b31e` and
+would exit 0 having done nothing. The third is SCHEMA.md §1's gate itself, which
+demands every receipt name the current tree and therefore demands that a
+multi-command verify leave the tree fixed after its first command. That is a
+spec change and was not that fix's to make.
