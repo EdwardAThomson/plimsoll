@@ -51,6 +51,14 @@ attribute one item's work to another without saying so.
 
 ## 3. A run ends for a reason that is true
 
+> **Done, 2026-08-03.** All three closed. `interpret.run_acceptance` executes
+> the criteria at the boundary and `lifecycle.goal_verdict` turns the result
+> into the `end_reason`, with `goal_unverified` added at schema v21. On an open
+> run they run strictly after growth declines, because a frontier still growing
+> has work coming. `interpret.completed` is emitted rather than deregistered,
+> carrying the criteria, so a dead registered type became the store the ending
+> reads back.
+
 **Kind:** design, then build.
 
 Three things that are one thing. The project's whole argument is that a tick is
@@ -68,6 +76,14 @@ does not.
   nothing.** The same shape one level down.
 
 ## 4. Instruments that mislead
+
+> **Done, 2026-08-03.** Both closed, and neither needed a schema change. The
+> correlation `LATER.md` called hard turned out to be available without an
+> attempt id: `attempt.ended` carries the attempt's own seq and `record_failure`
+> emits it immediately before the failed edge, so one item's stream joins them
+> by adjacency. Narrowing was worse than recorded here: the `--max-parallel` cut
+> was entirely silent, not merely stderr-only. Both bounds now ride a field on
+> an existing event type.
 
 **Kind:** build; the second may need a schema decision.
 
@@ -111,8 +127,10 @@ same pass.
 > three consecutive runs of its own file. It failed once in three full-suite
 > runs, on the run that took 431s against a normal 270s because another agent's
 > suite was running concurrently. Cause unknown. Not diagnosed, and it should
-> not be called fixed until it is. A suite that fails for environmental reasons is a suite people learn
-to ignore, and it is the only automated evidence this project has.
+> not be called fixed until it is.
+
+A suite that fails for environmental reasons is a suite people learn to ignore,
+and it is the only automated evidence this project has.
 
 ## 6. Metering
 
