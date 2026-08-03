@@ -24,9 +24,57 @@ below carries the command and the exit status behind it.
 | `docs/LATER.md` | known gaps and deferred decisions, each with what would close it |
 | `docs/DEVLOG.md` | every run this project has driven: what it cost, and which defect it exposed |
 | `docs/PARALLEL-BUILD.md` | the design and staging for concurrent build items |
+| `docs/ROADMAP.md` | what is next and in what order, with why each is where it is |
 | `docs/history/` | the Phase 1a and 1b build orders, complete |
 | `evidence/` | the derived documents of each completed run, so the citations above resolve |
 | `notes/` | source material, including the assessment of one agent on one real project |
+
+## How it is built
+
+Python 3.12, standard library only. **No runtime dependencies**: `dependencies = []`
+in `pyproject.toml`, and the harness is 47 modules of stdlib plus SQLite. State
+is one SQLite database per run at `<target>/.plimsoll/state.db`, and an
+append-only event stream beside it at `events.jsonl`, which a watcher reads
+without ever opening the database.
+
+Model access goes through one of two executors. The `loop` executor owns the
+tool loop itself and speaks to a metered API; the `delegate` executor hands each
+step to `claude -p` and owns nothing but the payload. Both are behind one
+protocol, so a run's discipline is identical either way and only the transport
+differs.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    P["one prompt"] --> S[SURVEY]
+    S --> I["INTERPRET<br/>goal, mode, acceptance criteria"]
+    I --> PL["PLAN<br/>checklist: items, scopes, deps, verifies"]
+    PL --> F{"freeze<br/>5 judgements"}
+    F -->|refused| PL
+    F -->|accepted| L["the loop"]
+
+    L --> W["work phase<br/>per-item git worktree<br/>PREPARE, EXECUTE"]
+    W --> B{"landing barrier<br/>ordinal order, one at a time"}
+    B --> LA["land phase<br/>apply diff into the run root"]
+    LA --> V["run the verifies"]
+    V --> G{"receipt gate<br/>exit 0, tree sha matches,<br/>negative control failed"}
+    G -->|refused| RT["retry, or park blocked"]
+    G -->|ok| C["harness commit, one per item"]
+    C --> L
+    RT --> L
+
+    L -->|queue empty| A["run the acceptance criteria"]
+    A --> E["goal_verified / goal_unverified"]
+
+    L -.-> EV[("events.jsonl")]
+    EV -.-> WA["watcher<br/>alerts out of band"]
+```
+
+Independent items run their work phases concurrently, each in its own worktree,
+and land one at a time in checklist order. The barrier is what keeps a receipt
+honest: nothing else touches the run root while an item's verify runs against
+it.
 
 ## Running one unattended
 
@@ -106,26 +154,11 @@ has not closed.
 
 ## Next
 
-Three things, in the order they matter to the design principle above.
+`docs/ROADMAP.md` holds the ordered list and why each item is where it is. It
+changes as runs find things, which is most weeks, so it lives there rather than
+here.
 
-**A conflict should be legible.** Concurrent items land one at a time and a
-landing that will not apply is currently an opaque failure. It should carry its
-own error text, its own event, and the conflicting paths into the retry that
-has to deal with it (`docs/PARALLEL-BUILD.md`, stage 3).
-
-**Shared documents should be indexes, not stores.** One document that every
-item appends to accounts for 36 of the 39 colliding pairs measured across past
-runs. `DEVLOG.md` is already generated from a table; the per-run ledgers are
-not (stage 4).
-
-**Memory, and knowing when it is wrong.** `docs/SPEC.md` §6 specifies a
-durable/volatile split with a re-probe on every run, and three of its four
-mechanisms do not exist. A cached negative capability is the expensive kind: it
-does not stop a run, it quietly redirects it into workarounds, and every
-workaround looks like diligence in the log. This is the largest known gap
-(`docs/LATER.md`).
-
-Further out, the measurement this is all for: run it under `agent-reviews`'
-existing runner contract against `mini-SWE-agent` on identical instances, model
-and scorer. Everything above is a claim about long autonomous work, and that is
-the harness that can refuse the claim.
+Further out, the measurement all of this is for: run plimsoll under
+`agent-reviews`' existing runner contract against `mini-SWE-agent` on identical
+instances, model and scorer. Everything here is a claim about long autonomous
+work, and that is the harness that can refuse the claim.
