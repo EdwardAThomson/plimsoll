@@ -1531,7 +1531,7 @@ produce the checklist that gives it items to build.
 > `Backend`, which §16 got wrong" points at a clause this section no longer
 > states, and a reader arriving from that section will look for it and not
 > find it. The clause was not amended beside; it was rewritten in place by
-> `01d2b10` (2026-07-29 18:33, "Entry point, delegate backend, environment
+> `59a5b2c` (2026-07-29 18:33, "Entry point, delegate backend, environment
 > probe"), the same commit that built `DelegateBackend`. The quotation in the
 > paragraph above is the whole surviving trace of the original wording, which
 > is luck rather than discipline: the rule that a superseded clause stays with

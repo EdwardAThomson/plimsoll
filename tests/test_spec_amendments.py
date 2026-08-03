@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SPEC = REPO_ROOT / "SPEC.md"
+SPEC = REPO_ROOT / "docs" / "SPEC.md"
 
 # The form fixed by this run's ASSUMPTIONS.md: a short block immediately after
 # the superseded clause, opening with this literal string, naming the

@@ -13,7 +13,7 @@ from a real run."** It does not supersede the reasoning there, most of which
 still holds and is quoted where this document relies on it.
 It supersedes the recommendation on one ground: the evidence that note asked
 for was never collected, and could not have been, because the parallelism it
-proposed to measure had never once executed. `e8e6b6e` (2026-08-02) says so in
+proposed to measure had never once executed. `a9edc42` (2026-08-02) says so in
 its own subject line, "Pass --max-parallel to the child that was supposed to
 receive it", and in its body: *"the parallelism that shipped on 2026-08-01 has
 never executed."* Waiting for evidence from a mechanism that cannot run is not
@@ -71,14 +71,14 @@ shared tree, so it is never parallel."*
 > to change the shared tree, and one confined to a scratch directory has not
 > built anything.
 
-And `b3ab40e`'s commit message gives the design premise the restriction hangs
+And `5d4abd5`'s commit message gives the design premise the restriction hangs
 off:
 
 > The unit of isolation is a directory, `parts/<item_id>/`, not a git worktree.
 > No checkouts, no repo copies, and no merge conflicts as a brand new failure
 > mode the harness has no concept of.
 
-`a5c13d0` records why the refusal is at parse time rather than a silent
+`2657651` records why the refusal is at parse time rather than a silent
 downgrade:
 
 > `parallel` on a build item is refused at parse time rather than silently
@@ -119,7 +119,7 @@ Four of the premises around it have moved.
    could lose work silently; this one cannot. That changes what a wrong
    isolation decision costs.
 
-4. **The feature has still never run.** `e8e6b6e` fixed `detached.start`
+4. **The feature has still never run.** `a9edc42` fixed `detached.start`
    dropping `max_parallel` on the floor, and `--detach` is how every real run
    starts. The four inquiry items of `r_b2c588921361` that PLAN marked
    `parallel: true` (`evidence/fixrun/checklist.yaml`) committed at 17:05:56,
@@ -319,10 +319,10 @@ next write rather than lost data.
   this harness crosses that boundary routinely."*
 
 The working agent's session is one of those processes, and it demonstrably runs
-git. Commit `a0e185d` of run `r_b2c588921361` was made by the agent inside its
+git. Commit `03287e0` of run `r_b2c588921361` was made by the agent inside its
 EXECUTE step, not by the harness: the COMMIT step's own note, recorded as the
-body of the harness's following commit `5e0b6b5`, opens *"**Committed**
-`a0e185d` on `main`, 2 files, +2 -0"* and goes on to describe pinning
+body of the harness's following commit `476d32d`, opens *"**Committed**
+`03287e0` on `main`, 2 files, +2 -0"* and goes on to describe pinning
 `plimsoll <noreply>`, `--no-gpg-sign` and `core.hooksPath=/dev/null` by hand.
 Nine of the sixteen item ids in this repository's history carry two commits
 rather than one. I confirmed the cause for that one; for the rest it is an
@@ -330,7 +330,7 @@ inference from the same shape, a work commit and a harness commit seconds
 apart under one item id.
 
 That behaviour was induced by verifies of the form
-`git log --grep='D10:' 0faf5df..HEAD`, which `evidence/fixrun/checklist.yaml`
+`git log --grep='D10:' 0e233ba..HEAD`, which `evidence/fixrun/checklist.yaml`
 contains and which `plan.validate_verify_targets` (`plimsoll/plan.py:700`) now
 refuses at freeze. So the specific cause is closed. The general fact is not:
 nothing prevents a delegate from running `git commit`, and any design that
@@ -359,8 +359,8 @@ concurrency on the verify phase is not (two suites on this four-core box cost
 
 **How often would concurrent build items actually conflict?** Measured with a
 throwaway script, since deleted, on the ten D-numbered build items of the
-fixrun (work commits `3dd393f`, `8ff6326`, `c0fbfbc`, `73fe960`, `859be79`,
-`4bb4791`, `1be8d9a`, `2cfd155`, `cca78fa`, `1db4e41`). Each item's diff
+fixrun (work commits `ac3592c`, `dc1cf06`, `c78f7a7`, `a005550`, `efc7c85`,
+`4174655`, `7496e3e`, `bce9e88`, `8b915fe`, `adca32e`). Each item's diff
 against its own parent is reduced to the set of pre-image line ranges it edits,
 widened by git's three lines of context; two items collide when any pair of
 ranges in the same file overlaps, which is the condition under which landing one
@@ -504,7 +504,7 @@ Costs to build. This is the honest part, and it is the largest of the four:
 splits it in two at the verify. The split is along a seam the module already
 has, since everything from `queue.start_verifying` at `:409` onward is the
 landing, and everything before it is the work. But it is a split, and D15
-(`9ad6942`, `18b1520`) has just finished making that function readable.
+(`a547a54`, `2f05c3e`) has just finished making that function readable.
 
 Costs at run time: rework. An item whose sibling landed first may have to redo
 its work. From §3's measurement, on real data, that is 2 pairs of 45 textually,
@@ -603,7 +603,7 @@ acceptance test below names the control that makes it falsifiable.
 *"The failure mode of this codebase is unreachable machinery"* (`LATER.md:106`,
 eleven instances). So every test starts where a real caller starts, and one test
 exists for each surface that has to be authored: the planner, the CLI, the
-detached child. `e8e6b6e` is the precedent that matters most here:
+detached child. `a9edc42` is the precedent that matters most here:
 `child_argv` rendered `--max-parallel` correctly and `test_executor_select.py`
 proved it, and `start()` dropped the argument, so the feature shipped and never
 ran. *"What nothing tested was whether anyone calls it that way."*
@@ -629,7 +629,7 @@ its docstring names it: *"The negative control on the dispatcher."*
 a two-item parallel batch, assert that the two items' `attempt.started_at` and
 `ended_at` intervals intersect. This is the check that reads the data the
 harness already writes, and it is the check that would have caught the
-`--max-parallel` bug: `e8e6b6e` diagnosed that bug by noticing *"each attempt
+`--max-parallel` bug: `a9edc42` diagnosed that bug by noticing *"each attempt
 starting in the same second the previous one ended."*
 
 *Control*: the same assertion against a `max_parallel=1` run must report
@@ -640,13 +640,13 @@ non-overlap.
 - PLAN can author it: `emit_checklist` with `kind: build, parallel: true` is
   accepted and the item row carries `parallel = 1`. Today
   `plimsoll/plan.py:958` refuses it, and lifting `isolation.is_parallel`
-  without lifting this reproduces `a5c13d0` exactly: a column no planner can
+  without lifting this reproduces `2657651` exactly: a column no planner can
   set.
 - The operator can reach it: `cli.main(["run", ..., "--max-parallel", "3"])`
   reaches `run_loop` with 3.
 - The detached child receives it: drive `detached.start` and read the argv it
   hands to `Popen`. This one already exists, as of today:
-  `tests/test_detached_max_parallel.py:51`, added by `e8e6b6e`, with the two
+  `tests/test_detached_max_parallel.py:51`, added by `a9edc42`, with the two
   controls that make it mean something (`test_a_different_ceiling_is_not_hardcoded`,
   `test_serial_stays_silent`). Nothing new is needed here; it is listed because
   the equivalent is missing for the other two surfaces.
@@ -746,7 +746,7 @@ No conflict is possible at this stage by construction.
 
 **Independently valuable**: the work phase stops happening in the tree that the
 harness's own documents, database and verify live in. That is the hazard class
-`fix/safe-path` (`396ef35`) fixed for spawned children and could not fix for the
+`fix/safe-path` (`51fb8d7`) fixed for spawned children and could not fix for the
 agent itself. `DEVLOG.md:283-284` is the same family: *"Running the harness from
 a working directory that contains a `plimsoll/` package uses that copy. Nothing
 warns."*
@@ -817,7 +817,7 @@ earlier ones, and because it touches documents a human also edits.
 > `max_parallel > 1` on inquiry items, which is stage 0's starting condition,
 > and does not wait on stages 1 to 3 at all.
 >
-> **It removes a lock that exists today.** `90f097c`, "make the DEVLOG creation
+> **It removes a lock that exists today.** `4eaa950`, "make the DEVLOG creation
 > exclusive, not just the append", added an `fcntl.flock` on `DEVLOG.md` because
 > three threads barriered at the creation lost an entry in 195 of 200 trials.
 > The lock is correct and it is the cost of the file being a store: a rendering
@@ -846,7 +846,7 @@ earlier ones, and because it touches documents a human also edits.
 >
 > **Status: in flight, not done.** A change implementing the `DEVLOG.md` half is
 > being written on another branch as this note is written, and is not in this
-> tree at `c9d65f9`. The per-run ledger half, which is the expensive one and the
+> tree at `119419b`. The per-run ledger half, which is the expensive one and the
 > one that actually causes the 36, has nothing in flight and no design settled:
 > the harness does not know those documents exist, since a checklist invented
 > them per run. Neither half is complete and this note records the case for
@@ -858,7 +858,7 @@ earlier ones, and because it touches documents a human also edits.
 
 - **Whether SPEC.md §11 rules this out.** It lists *"multi-agent orchestration,
   fan-out, agent trees"* as deliberately not built. A batch of checklist items
-  on one queue with one item per worker is none of those, and `b3ab40e` already
+  on one queue with one item per worker is none of those, and `5d4abd5` already
   took that reading for inquiry items without recording that it had. I am
   reading it the same way and flagging that it is a reading.
 - **Whether the venv result holds on a real worktree.** Measured on a `/tmp`
@@ -903,7 +903,7 @@ earlier ones, and because it touches documents a human also edits.
   > cannot tell which was which. That is why a cherry-pick was refused, since
   > it takes commits only and would drop everything the agent left dirty.
 
-- **Whether the agent still commits on its own.** `a0e185d` proves it did on
+- **Whether the agent still commits on its own.** `03287e0` proves it did on
   2026-08-01, and `plan.validate_verify_targets` has since removed the verify
   shape that caused it. Whether a delegate under `bypassPermissions` does it
   unprompted is unknown, and it is the assumption most worth checking before

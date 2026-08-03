@@ -89,7 +89,7 @@ demonstrate, and it is worth saying plainly that it worked.
 
 ### `r_6e9c2170ec0a`: a verify that pinned a commit
 
-PLAN authored `test "$(git -C .../subject rev-parse HEAD | cut -c1-7)" = 2df7aab`
+PLAN authored `test "$(git -C .../subject rev-parse HEAD | cut -c1-7)" = 2ecc9d0`
 with a clean-tree condition beside it. The verify asserted that the subject tree
 was at one specific commit forever. It failed twice, the item blocked at the
 retry limit, and nineteen items behind it never ran.
@@ -109,12 +109,12 @@ worked exactly as specified. What did not work was anyone finding out: the
 stall was recorded in the event stream and `progress` never mentioned it, so
 the operator's only view of the run showed a healthy-looking report of a run
 that had stopped making progress. That gap is divergence D4, fixed 2026-08-01
-in `d53cbd4`.
+in `6bad5e5`.
 
 ### `r_5568723a3f33`: the spec audit
 
 Nine of nine, $68.89, 69 findings, each with a command, real output and an exit
-status. It read `SPEC.md` and `SCHEMA.md` against the tree at `fef5457` and
+status. It read `SPEC.md` and `SCHEMA.md` against the tree at `7ca13af` and
 found fifteen places where the specification and the implementation disagree.
 Those are `DIVERGENCES.md`, and resolving them is what `r_b2c588921361` is
 doing now.
@@ -137,7 +137,7 @@ read.
 ### `r_b2c588921361`: the divergence run, and what watching it fail was worth
 
 In flight. Eight of seventeen items. It has merged one divergence fix so far
-(D10, `3dd393f`), which is a poor return on five hours and $22.64 against its
+(D10, `ac3592c`), which is a poor return on five hours and $22.64 against its
 stated goal.
 
 Against its actual value it is the most productive run to date, because seven
@@ -145,15 +145,15 @@ harness defects were found by watching it fail:
 
 | Commit | What was wrong |
 |---|---|
-| `0faf5df` | the preamble commit was signed with the operator's SSH key, and died when it could not be |
-| `5be7909` | a closed run refused to record findings, which made `amend-verify` unreachable on exactly the runs that need it |
-| `240b10a` | `receipt` stored a hash of the verify output and discarded the output |
-| `a084867` | nothing in the package had ever asked how much memory the machine had |
-| `c8686b8` | `queue.unblock` existed with no CLI, so unparking an item required faking an amendment |
-| `31c3c8b` | a test inherited the SIGHUP disposition it meant to assert about |
-| `cc623f0` | a disclosure: `240b10a` also carried an unrelated test change, unannounced |
+| `0e233ba` | the preamble commit was signed with the operator's SSH key, and died when it could not be |
+| `e465b03` | a closed run refused to record findings, which made `amend-verify` unreachable on exactly the runs that need it |
+| `732d630` | `receipt` stored a hash of the verify output and discarded the output |
+| `9bea2e6` | nothing in the package had ever asked how much memory the machine had |
+| `aea33b6` | `queue.unblock` existed with no CLI, so unparking an item required faking an amendment |
+| `6d9f6a9` | a test inherited the SIGHUP disposition it meant to assert about |
+| `ff51233` | a disclosure: `732d630` also carried an unrelated test change, unannounced |
 
-Three of those seven are the unreachable-machinery pattern again. `240b10a` is
+Three of those seven are the unreachable-machinery pattern again. `732d630` is
 the one that paid for itself within the day: the four unexplained verify
 failures that had blocked item #5 since early afternoon survived two confident
 wrong diagnoses (load flakiness, then a busy-spin in a concurrency test), both
@@ -175,7 +175,7 @@ fragments of the programs' own source. That is the fourth instance of this
 function inventing requirements, and it happened twenty minutes after the entry
 above called the first one "the first recorded instance". Root cause: the
 parser split on every newline before lexing, so a quoted argument spanning
-lines was torn out of its quotes. Fixed in `183a05b`.
+lines was torn out of its quotes. Fixed in `ce225f4`.
 
 Two further things fell out of unparking it:
 
@@ -253,7 +253,7 @@ rather than waiting for a heuristic that cannot fire in time.
 
 **`_amend_block` had never rendered on a closed run.** It hangs off
 `_findings_block`, which returns empty unless the run is open. Closed runs have
-the frozen checklists that need an amendment door, and `5be7909` opened
+the frozen checklists that need an amendment door, and `e465b03` opened
 findings to them for exactly that reason. The instruction describing the door
 was shown only to the runs that did not need it. That, and not agent
 inattention, is the best explanation for why `amend-verify` has never once been

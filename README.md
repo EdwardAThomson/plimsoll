@@ -13,13 +13,17 @@ one prompt in, a working CLI out, unattended, `goal_verified` on 7 of 7 items
 
 | path | what it is |
 | --- | --- |
-| `SPEC.md` | the design — 16 sections, draft 0.1 |
-| `PLAN.md` | the build order, what proves each phase, what would make us stop |
-| `SCHEMA.md` | the three contracts everything reads or writes: data model, INTERPRET output, event stream |
-| `core-plan.md` | the ordered Phase 1a checklist — built, 20 of 21 |
-| `core-plan-1b.md` | Phase 1b: the delegate executor, benchmark findings, deferred hardening |
-| `notes/fractal-assessment.md` | the primary input: 28 iterations, $272.75, one real project |
-| `notes/first-real-run.md` | the first two real runs, what killed one and what fixed it |
+| `plimsoll/` | the harness |
+| `docs/SPEC.md` | the design, 16 sections, with every amendment dated beside the clause it changes |
+| `docs/SCHEMA.md` | the three contracts everything reads or writes: data model, INTERPRET output, event stream |
+| `docs/DIVERGENCES.md` | where spec and implementation disagreed, and how each was resolved |
+| `docs/DESIGN-DEBT.md` | twenty axes against 23 reviewed agents, five of them gaps |
+| `docs/LATER.md` | known gaps and deferred decisions, each with what would close it |
+| `docs/DEVLOG.md` | every run this project has driven: what it cost, and which defect it exposed |
+| `docs/PARALLEL-BUILD.md` | the design and staging for concurrent build items |
+| `docs/history/` | the Phase 1a and 1b build orders, complete |
+| `evidence/` | the derived documents of each completed run, so the citations above resolve |
+| `notes/` | source material, including the assessment of one agent on one real project |
 
 ## Running one unattended
 

@@ -32,7 +32,7 @@ from plimsoll import capacity
 from plimsoll.db import EVENT_TYPES
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SCHEMA = REPO_ROOT / "SCHEMA.md"
+SCHEMA = REPO_ROOT / "docs" / "SCHEMA.md"
 
 
 def _section_3() -> str:

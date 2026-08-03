@@ -25,7 +25,7 @@ byte-identical outside `.git/` to the read-only reviews tree the comparison
 pinned, so the review line numbers carry over unchanged.
 
 **Every plimsoll line number below was re-read in this tree, not copied from the
-ledger.** The comparison pinned plimsoll at `c4616ea` and several of its
+ledger.** The comparison pinned plimsoll at `7085874` and several of its
 plimsoll citations have since drifted off the passage they were recorded for;
 where that happened the section cites the line that carries the passage here and
 says so. Every cited line is quoted back verbatim, so each claim rests on
@@ -33,13 +33,13 @@ printed evidence rather than on recall.
 
 > **Correction, 2026-08-02.** That paragraph was true when it was written and is
 > now false, and the tree moved rather than the document. Re-checked today at
-> `c9d65f9` by mechanically parsing every `path:line` in this file that is
+> `119419b` by mechanically parsing every `path:line` in this file that is
 > followed by an indented quote of the cited line, and comparing the quote
 > against the line: **43 such citations, of which 12 still resolve, 16 have moved
 > within the same file, and 15 no longer exist in the file cited.**
 >
 > Almost all of it is one commit. Thirteen of the fifteen were citations into
-> `loop.py`, and `94a5b08`, "Merge fix/loop-split: D15, 2,123 lines to 583
+> `loop.py`, and `926f5ce`, "Merge fix/loop-split: D15, 2,123 lines to 583
 > across eight modules", moved twelve of those into the modules that now hold
 > them: the payload constructor to `plimsoll/payload.py:454`, the verify runner
 > to `plimsoll/verify.py:84`, the step tool table to
@@ -50,7 +50,7 @@ printed evidence rather than on recall.
 >
 > Three are genuine supersessions rather than moves, and those are the ones a
 > reader should care about. `loop.py:785`'s `message = f"{item_id}: {statement}"`
-> was replaced by `repo.commit_subject` (`c45bc99`), which is the axis's own
+> was replaced by `repo.commit_subject` (`f2b7c9c`), which is the axis's own
 > mechanism changing under it. `safety.py:107` and `:114`'s hardcoded
 > `env_file = shlex.quote(str(root / ".env"))` was generalised into
 > `MASKED_FILENAMES` and a loop over it (`plimsoll/safety.py:57`, `:158-159`),
@@ -161,7 +161,7 @@ and `plimsoll/loop.py:785` is the whole of the derivation:
 
     message = f"{item_id}: {statement}"
 
-> **Amendment, 2026-08-02.** That line no longer exists, as of `073b9cd`. The
+> **Amendment, 2026-08-02.** That line no longer exists, as of `cd2e5f2`. The
 > derivation lives in `repo.commit_subject` and the quotable lines are
 > `return f"{item_id}: {statement}", False` (the whole statement, when it fits)
 > and `return f"{item_id}: {cut}…", True` (a first clause, or a word-boundary
@@ -1611,7 +1611,7 @@ and it is gated so the banner cannot become permanent wallpaper,
 
     def _stall_is_current(conn: sqlite3.Connection, run_id: str) -> bool:
 
-Commit `d53cbd4`, "Say when a run has run out of work, and put the alarm
+Commit `6bad5e5`, "Say when a run has run out of work, and put the alarm
 first", is the change that wired it. The second operator surface was never
 unwired, `plimsoll/watcher.py:167`:
 
@@ -1684,7 +1684,7 @@ produced under constraints that could have embarrassed it.
 *Source: `/home/edward/skills/wayfinder_skill.md`, a third-party agent skill for
 planning work too large for one session as a map issue on a tracker with
 decision tickets as child issues. Read in full on 2026-08-02, at this tree's
-`c9d65f9`. It is a skill, not a running agent, so unlike the twenty axes above
+`119419b`. It is a skill, not a running agent, so unlike the twenty axes above
 there is no implementation behind it and every claim about it is a claim about a
 document's prose.*
 
@@ -1785,7 +1785,7 @@ less: see the fog-of-war comparison below.
 behind this rule and that is not quite what happened. Wayfinder forbids the bare
 id: *"A wall of `#42, #43, #44` is illegible; names read at a glance."*
 plimsoll's commit subject has always carried both, id first, and today's fix
-(`c45bc99`, `073b9cd`) did not replace an id with a name. It bounded the name.
+(`f2b7c9c`, `cd2e5f2`) did not replace an id with a name. It bounded the name.
 `plimsoll/repo.py:252`:
 
     def commit_subject(item_id: str, statement: str) -> tuple[str, bool]:
@@ -1858,7 +1858,7 @@ the number):
 > nothing at all — they already go through SQLite, and `FINDINGS.md` is
 > regenerated whole from the table on every insert.
 
-and assumptions, DIVERGENCES.md D8, decided 2026-08-01 and fixed in `859be79`:
+and assumptions, DIVERGENCES.md D8, decided 2026-08-01 and fixed in `efc7c85`:
 *"The table is now the record and the file a rendering of it, in the shape
 `findings.py` already had"*. Two documents, both converted, both for exactly
 wayfinder's reason.
@@ -1870,7 +1870,7 @@ It does not hold for `DEVLOG.md`, where the departure is explicit and reasoned,
 
 and the cost of that departure is visible in the code that pays it: a creation
 race that lost an entry in 195 of 200 trials, closed by an `fcntl.flock` on the
-file itself, `plimsoll/audit.py:217` (`90f097c`, "make the DEVLOG creation
+file itself, `plimsoll/audit.py:217` (`4eaa950`, "make the DEVLOG creation
 exclusive, not just the append"):
 
     fcntl.flock(fd, fcntl.LOCK_EX)
@@ -1878,7 +1878,7 @@ exclusive, not just the append"):
 A lock is what you need when a document is a store. A rendering of a table needs
 no lock, because there is no shared file to race for. **A change making the
 `DEVLOG.md` half of this true is in flight on another branch as this section is
-written; it is not in this tree at `c9d65f9`, and nothing here should be read as
+written; it is not in this tree at `119419b`, and nothing here should be read as
 saying it has landed.**
 
 And it does not hold at all for the per-run ledgers, which are the expensive
@@ -1938,7 +1938,7 @@ failure class. It is the one this project has already named, `LATER.md:106`:
    Which of the three is right is a question about what open mode is for, and
    this section does not answer it.
 
-   > **Amendment, 2026-08-02, `981c01f`.** Answered, and none of the three was
+   > **Amendment, 2026-08-02, `da34e7e`.** Answered, and none of the three was
    > right. A step tool puts frontier growth inside an item's session, where the
    > model holds one item's context and not the run's findings. A subcommand
    > needs an operator, and an unattended open run is exactly the case the

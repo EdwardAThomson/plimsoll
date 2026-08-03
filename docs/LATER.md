@@ -131,40 +131,40 @@ appears in `assemble_payload(...).render()`. `tests/test_cli_findings.py` and
 a substitute for asking, at review time, *what invokes this?*
 
 **2026-08-01: seven further instances, all fixed that day.** Each is later than
-`2a05641`, the commit that wrote this section, so none of them is a restatement
+`6da814b`, the commit that wrote this section, so none of them is a restatement
 of the four above. Each was confirmed against this tree before being listed
 here; the long form, with a path:line and a quoted line per instance, is in
 `parts/i_e68b2d64f205/unreachable-evidence.md`.
 
-- `d53cbd4` reached the exhausted-queue exit. `lifecycle.run_loop` had always
+- `6bad5e5` reached the exhausted-queue exit. `lifecycle.run_loop` had always
   distinguished "nothing ready" from "everything done", and had always returned
   the string "blocked" to its caller and nothing else: no event, no run-row
   change, no file. The operator's window read as quiet rather than dead. The
   `progress` banner and the BLOCKED.md regeneration now read it back.
-- `d53cbd4` also reached `stall.detected`, emitted since the stall detector
+- `6bad5e5` also reached `stall.detected`, emitted since the stall detector
   shipped and read by nothing. `progress.py` contained no reference to stalls,
   so a stalled run and a healthy one looked identical to the operator. This is
   the spec audit's D4, recorded below as open and closed by that commit.
-- `a5c13d0` reached the `parallel` declaration. The column and the batching
+- `2657651` reached the `parallel` declaration. The column and the batching
   that honours it had landed twenty-five minutes earlier the same day in
-  `b3ab40e`, and no planner could set the field, so it existed with nothing
+  `5d4abd5`, and no planner could set the field, so it existed with nothing
   able to author it. PLAN now emits it and it carries through to the item row.
-- `fb2c9f7` reached the verify ids. `amend-verify`'s evidence gate requires the
+- `a14075b` reached the verify ids. `amend-verify`'s evidence gate requires the
   justifying finding to name the id of the verify it replaces, and the pinned
   context listed verify *commands* with no ids at all, so the instruction asked
   the agent for something it had never been shown. Run `r_f6dca96683df` paid
   for that: it cited the item id in both findings, the only identifier it had
   been given, and the gate then refused exactly the evidence it exists to
   accept.
-- `5be7909` reached the correction path from the runs that need it.
+- `e465b03` reached the correction path from the runs that need it.
   `plimsoll finding` refused closed-mode runs, so `finding` then `amend-verify`
   was unreachable on precisely the frozen checklists the amendment door was
   built for. The July incident described below was itself a closed-mode run.
-- `3dd393f` reached `attempt.transport_retries`, written faithfully since the
+- `ac3592c` reached `attempt.transport_retries`, written faithfully since the
   retry ladder landed and never once read back. The two runs SPEC.md §4 exists
   to tell apart, one slow because the transport keeps backing off and one slow
   because it is stuck, looked identical in `progress`. This is the audit's D10.
-- `c8686b8` reached `queue.unblock`, whose docstring had called it "an operator
+- `aea33b6` reached `queue.unblock`, whose docstring had called it "an operator
   action" since it was written, with no operator able to reach it. Its single
   caller was `amend-verify`, which unparks as a side effect of replacing a
   verify, so an item parked behind a verify that turned out to be fine could be
@@ -185,7 +185,7 @@ open run has ever extended its frontier, which is the defining feature of the
 mode, and `plan.ruled_out_ledger` was a second mechanism dead behind the first,
 since nothing that grows means nothing to gate. Found by the wayfinder
 comparison in `DESIGN-DEBT.md` asking *what invokes this*, exactly as this
-section recommends, and not by any failing test. Fixed on `981c01f`: `run_loop`
+section recommends, and not by any failing test. Fixed on `da34e7e`: `run_loop`
 asks at the boundary it already distinguishes, and every test in
 `tests/test_open_run_growth.py` starts at the run driver rather than at the
 function.
@@ -224,7 +224,7 @@ retire both constants.
 ## What the spec audit found and nobody has fixed
 
 Run `r_5568723a3f33` (2026-07-30, open mode, 9/9 items, 69 findings) audited
-`SPEC.md` and `SCHEMA.md` at commit `fef5457` against the implementation and
+`SPEC.md` and `SCHEMA.md` at commit `7ca13af` against the implementation and
 recorded 15 divergences, D1-D15, in
 `~/Projects/scratch/spec-audit/FINDINGS.md`. Four were spot-checked against
 the live tree by hand and confirmed. Two were already known here (`D2` is the
@@ -294,7 +294,7 @@ being contained. Setting a cgroup limit would convert an invisible host-wide
 problem into a visible contained one.
 
 **2026-08-02: two of the three are closed** (`fix/capacity`, merged at
-`e1ef413`). `run.started` now carries a `capacity` key: memory available and
+`7a6eb5b`). `run.started` now carries a `capacity` key: memory available and
 its probe, CPUs and their probe, and the two constants (`worker_memory_mb`,
 `headroom_mb`) the narrowing applies, so a reader can reconstruct why a batch
 was cut rather than only that it was (`capacity.Capacity.pinned`,
@@ -329,7 +329,7 @@ but not that it *was*, or when. Narrower still, and noticed while checking the
 above: the `capacity` key is not declared in SCHEMA.md's `run.started` row,
 which still reads "mode, preset, model, backend, executor, ceiling", and the
 word does not appear in that document at all. The precedent for closing that is
-`81d0bde`, which declared the three keys `verify.amended` grew the same day.
+`fbc1d02`, which declared the three keys `verify.amended` grew the same day.
 The operator-side cgroup gap from the original note is unchanged: this
 container still has no `memory.max`, and `/sys/fs/cgroup/memory.max` reads
 `max` today.
@@ -357,13 +357,13 @@ amendment for this one case. It cuts against §1's freeze, which exists so
 drift, but the loop cannot be trusted to tell the difference about its own
 failing test — which is the argument for leaving it with the operator.
 
-**2026-08-01: `plimsoll amend-verify` shipped (`69397be`).** The narrow, audited
+**2026-08-01: `plimsoll amend-verify` shipped (`58d02af`).** The narrow, audited
 amendment this section asked about now exists. It is a CLI subcommand, so both
 executors can reach it; it replaces exactly one verify's command with a row that
 supersedes the old one; it destroys nothing, and the superseded row plus every
 receipt earned against it survive. It is paid for with an established finding of
 the same run naming the verify being replaced, and a successful amendment
-returns the parked item to `ready` with its failure count reset. `5be7909` then
+returns the parked item to `ready` with its failure count reset. `e465b03` then
 made findings recordable on closed-mode runs, without which the gate could never
 be satisfied on a frozen checklist, which is the only kind of run this section
 is about.
@@ -452,7 +452,7 @@ escalation on top of a door the agent has already been shown.
 
 What would change the answer is evidence that a third attempt earns its cost,
 and no run has produced any: the retry prompt only began carrying the
-correction path at `8598011` (2026-08-02 12:04) and no run has been started
+correction path at `1eb978b` (2026-08-02 12:04) and no run has been started
 since, so nothing has yet reached the limit having been told about it. Until
 then the honest reading is that
 `verify.suspect` is a signal whose only reachable use is the operator reading
@@ -540,7 +540,7 @@ prompt, and prompts are not guarantees. `isolation.COMMIT_LOCK` is a
 from the index.
 
 Observed unprompted on all six items of `r_bf597934b31e`, and on
-`r_b2c588921361` (`a0e185d`), where the agent additionally pinned
+`r_b2c588921361` (`03287e0`), where the agent additionally pinned
 `plimsoll <noreply>` by hand, so author identity is not a reliable tell. In
 `r_bf597934b31e` it did the opposite and used the ambient operator identity.
 The behaviour is not even self-consistent.
