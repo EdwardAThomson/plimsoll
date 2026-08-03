@@ -1,13 +1,16 @@
 # plimsoll
 
-An autonomous build loop: takes **one prompt**, writes its own spec and
-checklist, and builds it unattended — committing per item, stopping cleanly when
-it genuinely cannot continue.
+An autonomous build loop built for **long unsupervised work**. It takes one
+prompt, writes its own spec and checklist, and builds unattended: a fresh
+session per item, a commit per item, and a tick only where a verify command
+exited 0 against the tree that item produced. Independent items run
+concurrently. When it genuinely cannot continue it stops and says so, out of
+band, rather than continuing to look busy.
 
-Phases 1a and 1b are built and merged — 798 tests, verified independently
-rather than taken from the checklist. It has completed its first real run:
-one prompt in, a working CLI out, unattended, `goal_verified` on 7 of 7 items
-(`notes/first-real-run.md`).
+Its last unattended run took one sentence and returned a working web
+application in 24 minutes: 6 of 6 items, no retries, its own test suite green
+and the result checked by hand. 1,121 tests, and every claim in the documents
+below carries the command and the exit status behind it.
 
 ## What's here
 
@@ -34,7 +37,7 @@ plimsoll run ./target --prompt "build the thing" --detach \
 
 `--detach` returns immediately and the run survives the terminal. It also
 starts a watcher (`plimsoll/watcher.py`) beside the loop, because a run
-nobody can see failing is the one unacceptable outcome (`SPEC.md` §7):
+nobody can see failing is the one unacceptable outcome (`docs/SPEC.md` §7):
 
 - alerts land in `target/.plimsoll/alerts.jsonl`, one JSON line each, with no
   configuration. `--notify-cmd` is optional and gets the same line on stdin,
@@ -57,22 +60,17 @@ python -m plimsoll.watcher ./target --run-id r_... --notify-cmd '...'
 
 ## Why it exists
 
-Two reasons, in order. To understand how agents are actually built, by building
-one. And to take the best parts of the ones that already exist, from a basis of
-evidence rather than reputation: `~/Projects/agent-reviews` holds code-level
-reviews of 23 open-source agents and their benchmark results, every design
-question here is cited to it inline in `SPEC.md` as `[agent]`, and
-`DESIGN-DEBT.md` records the twenty axes where a reviewed agent does something
-better, five of them gaps this project has not closed.
+An agent that can build for a long time without supervision, and that holds up
+on **open-ended proposals** rather than only on a list somebody has already
+decomposed. That is the whole design principle, and everything else here is
+downstream of it.
 
-What it is aiming at is an agent that can build for a long time without
-supervision, and that holds up on open-ended proposals rather than only on a
-list somebody has already decomposed. Parallelism follows from that as a
-necessity, not as a goal: a run that takes three hours serially is a run nobody
-leaves alone.
-
-Long autonomy is what forces the discipline. An agent nobody is watching is an
-agent whose claims nobody is checking, so the claims have to check themselves:
+Two things follow from it directly. **Parallelism** is a necessity rather than
+a goal: a run that takes three hours serially is a run nobody leaves alone, so
+independent items have to run at once, which is why the checklist declares what
+each item touches and the harness refuses a dependency it cannot justify.
+**Discipline** is the other, because an agent nobody is watching is an agent
+whose claims nobody is checking, so the claims have to check themselves:
 
 - **A tick is earned or it does not exist.** An item is done when a verify
   command exits 0 against the tree that item produced, recorded with that
@@ -86,21 +84,48 @@ agent whose claims nobody is checking, so the claims have to check themselves:
 - **A run nobody can see failing is the one unacceptable outcome.** An
   unattended run supervises itself and says so out of band.
 
+Secondary, and the reason the design is not guesswork: this was also built to
+understand how agents are put together, and to take the best parts of the ones
+that already exist from a basis of evidence rather than reputation.
+`~/Projects/agent-reviews` holds code-level reviews of 23 open-source agents
+and their benchmark results; every design question here is cited to it inline
+in `docs/SPEC.md` as `[agent]`, and `docs/DESIGN-DEBT.md` records twenty axes
+where a reviewed agent does something better, five of them gaps this project
+has not closed.
+
 ## Related, outside this directory
 
 - `~/Projects/agent-reviews` — code-level review of 23 open-source agents. The
-  prior art for every design question here, cited inline in `SPEC.md` as
+  prior art for every design question here, cited inline in `docs/SPEC.md` as
   `[agent]`. Also holds the SWE-bench rig that can benchmark this once it runs.
 - `~/Projects/llm-backends` — the transport layer. Six API backends, three CLI
-  backends, one registry. `SPEC.md` §12 takes this as given and specifies only
+  backends, one registry. `docs/SPEC.md` §12 takes this as given and specifies only
   the agent layer above it.
 - `~/Projects/LLM-Remote-Runner` — a working two-implementation adapter seam in
   TypeScript. Reference for the interface shape, not a dependency.
 
 ## Next
 
-`SPEC.md` §14. Read `mini-SWE-agent` first, then build the smallest loop that can
-be *measured* — PREPARE → EXECUTE → COMMIT, no PLAN, no REVIEW — and run it under
-`agent-reviews`' existing runner contract. If a three-step loop cannot beat
-mini-SWE-agent on identical instances, model and scorer, nothing else in the spec
-matters.
+Three things, in the order they matter to the design principle above.
+
+**A conflict should be legible.** Concurrent items land one at a time and a
+landing that will not apply is currently an opaque failure. It should carry its
+own error text, its own event, and the conflicting paths into the retry that
+has to deal with it (`docs/PARALLEL-BUILD.md`, stage 3).
+
+**Shared documents should be indexes, not stores.** One document that every
+item appends to accounts for 36 of the 39 colliding pairs measured across past
+runs. `DEVLOG.md` is already generated from a table; the per-run ledgers are
+not (stage 4).
+
+**Memory, and knowing when it is wrong.** `docs/SPEC.md` §6 specifies a
+durable/volatile split with a re-probe on every run, and three of its four
+mechanisms do not exist. A cached negative capability is the expensive kind: it
+does not stop a run, it quietly redirects it into workarounds, and every
+workaround looks like diligence in the log. This is the largest known gap
+(`docs/LATER.md`).
+
+Further out, the measurement this is all for: run it under `agent-reviews`'
+existing runner contract against `mini-SWE-agent` on identical instances, model
+and scorer. Everything above is a claim about long autonomous work, and that is
+the harness that can refuse the claim.
