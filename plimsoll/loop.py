@@ -83,6 +83,7 @@ learns that the work happened somewhere else.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import time
 from collections.abc import Callable
@@ -184,6 +185,68 @@ if TYPE_CHECKING:
 
 
 # --- the per-item loop ------------------------------------------------------
+
+
+# A shell refusing to run what it was handed, in the words the shells actually
+# use. Anchored on the diagnostic's own prefix. Dash writes
+# ``sh: 1: Syntax error: "(" unexpected``, bash writes
+# ``bash: -c: line 1: syntax error near unexpected token``, zsh writes
+# ``zsh:1: parse error near``, so the leading name ending in ``sh`` is what
+# separates the shell's complaint from a *program's*. That distinction is the
+# whole point: a linter reporting "syntax error" in a file it was asked to
+# check is the item's work being judged and must never be read as the harness
+# failing to run the check. Python's ``SyntaxError`` has no space and does not
+# match either.
+_SHELL_CANNOT_RUN = re.compile(
+    r"^(?P<line>(?:[^\s:]*/)?[\w.-]*sh(?:\.exe)?[^\n]*?:[ \t]*"
+    r"(?:syntax|parse)\s+error\b[^\n]*)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def shell_refused_to_run(output: str) -> str | None:
+    """The shell's own words when it could not run the command, else ``None``.
+
+    The signal that separates SPEC.md §3 rule 1's two populations. Exit 2 is
+    "preconditions unmet" only if running the command again could one day
+    reach 0; a command the shell cannot parse never will, in that shell, on
+    any day. Run ``r_d8fd827fa511`` wrote ``diff <(a) <(b)`` and ran it under
+    dash, which exits 2 on a parse error, and the harness filed three of them
+    as chores an operator could discharge.
+
+    Read from the receipt the verify already wrote (schema v15 stores the
+    output for exactly this class of question) rather than by running anything
+    again: re-running to classify would execute a command whose defining
+    property is that the harness does not understand it, and a second run of
+    a verify has side effects the first one's receipt has already been
+    written against.
+
+    Conservative by construction. Unrecognised output falls through to
+    ``None`` and the item parks as a precondition exactly as it does today,
+    because the cost of the two mistakes is not symmetric: calling a real
+    unmet precondition unrunnable tells an operator to amend a verify that
+    was fine, while missing an unrunnable one leaves today's behaviour, which
+    at least has a run's worth of precedent.
+    """
+    match = _SHELL_CANNOT_RUN.search(output or "")
+    return match.group("line").strip() if match else None
+
+
+def _last_verify_output(conn: sqlite3.Connection, attempt_id: str) -> str:
+    """What this attempt's last verify command printed, as the receipt kept it.
+
+    ``run_verify`` stops at the first non-zero command and returns only its
+    text and exit code, so the output is reachable solely through the receipt
+    it wrote on the way, which is the ordering the receipt gate already
+    relies on: every completed execution has written one before the verdict
+    is read.
+    """
+    row = conn.execute(
+        "SELECT output_tail FROM receipt WHERE attempt_id = ?"
+        " ORDER BY ran_at DESC, rowid DESC LIMIT 1",
+        (attempt_id,),
+    ).fetchone()
+    return (row[0] or "") if row is not None else ""
 
 
 def _verify_artifacts(
@@ -497,17 +560,13 @@ def run_item(
             item_id,
             reason=f"toolchain preflight: missing {', '.join(absent)}",
         )
-        return att.park_recorded(
-            queue.record_precondition_unmet(
-                conn,
-                path,
-                item_id,
-                attempt,
-                now=now,
-                command=toolchain.discharge_command(absent),
-            ),
-            at=now,
-        )
+        # A genuine unmet precondition and the model case for one: the binary
+        # is absent, installing it is the action, and running the install to 0
+        # is what clears the park. Through the recorder on `att` for the
+        # clock, which is the same fix the exit-2 park below needed: this
+        # park read the run-level frozen ``now`` too, and recorded the same
+        # ``ended_at`` before ``started_at``.
+        return att.park_precondition_unmet(toolchain.discharge_command(absent))
 
     if att.pause_requested():
         return att.pause_item()
@@ -614,8 +673,70 @@ def run_item(
             # next item's apply starts from HEAD and not from this one's
             # rejected diff.
             if held_barrier and outcome != "done":
-                reset_worktree(root)
+                _roll_back_landing(att, root, outcome)
             landing.release(item_id)
+        elif att.landed_from is not None and outcome != "done":
+            # The serial half of the same obligation, which nothing did until
+            # now: the next item's `git add -A` takes the whole tree, so a
+            # parked item's diff left here is committed under the next item's
+            # name (LATER.md; see `_roll_back_landing`).
+            _roll_back_landing(att, root, outcome)
+
+
+def _roll_back_landing(att: ItemAttempt, root: Path, outcome: str | None) -> None:
+    """Take this attempt's landed diff back out of the run root, then re-report.
+
+    The rollback half is LATER.md's "a serial item's rejected diff is left in
+    the tree for the next item to commit", which stage 2 closed inside a batch
+    and only there. It is the same defect on both paths and now the same three
+    lines: an item applied its diff into the run root, did not earn a commit,
+    and left it behind. On the serial path the next item's ``git add -A`` takes
+    it, so one item's rejected or parked work is committed under another
+    item's name with that item's receipt attesting to a tree it did not
+    produce. Run ``r_d8fd827fa511`` parked three items and left six files
+    untracked in its run root; item 9 of that checklist declared the scope
+    ``filters/*.py, tests/*.py``, so had the run continued it would have
+    committed all six.
+
+    The re-render is the half stage 2 did not need to think about and this one
+    does. ``reset_worktree`` is ``git reset --hard`` plus ``git clean -fd``,
+    and BLOCKED.md is an untracked file in the run root that the park wrote
+    moments ago, so a bare reset here deletes the report the operator is about
+    to be sent to. ``park_recorded`` is the one writer and it is a whole-file
+    render of current state, so writing it again after the tree settles is
+    exactly right and is a no-op for every outcome that did not park.
+
+    What is deliberately *not* rolled back: a transport-exhausted abandon,
+    which lands on purpose so the retry resumes the model's written work
+    (SPEC.md §4). It returns from the work phase, where ``att.landed_from`` is
+    never set, so it does not reach here.
+    """
+    # The exact inverse of the landing, not a reset to HEAD. `reset_worktree`
+    # is `git reset --hard` plus `git clean -fd`, and the run root can hold
+    # files no commit has and this item did not write: an operator's own
+    # BLOCKED.md is the live example, and `audit._append_blocked` puts
+    # doc-audit findings in one. Reverting precisely what this attempt put
+    # here cannot reach them. The reverse patch is computed against the tree
+    # as it stands, so by construction it applies; the fallback exists only
+    # because raising out of a `finally` would swallow the item's outcome.
+    try:
+        if att.landed_from is None:
+            reset_worktree(root)
+        else:
+            repo.transfer(root, root, repo.content_tree(root), att.landed_from)
+    except repo.TransferConflict as exc:
+        isolation.log(
+            f"{att.item_id}: could not take this attempt's landed diff back out"
+            f" of the run root ({exc}); resetting to HEAD instead"
+        )
+        reset_worktree(root)
+    if outcome is not None:
+        # The rollback has just deleted BLOCKED.md if the park wrote it, and
+        # `park_recorded` is a whole-file render of current state, so writing
+        # it again here is the same document and not a second one. A no-op for
+        # every outcome that did not park, and it still refuses a file it did
+        # not stamp, which is how an operator's own notes survive both halves.
+        att.park_recorded(outcome, at=att.beat_now())
 
 
 def _landing_reason(landing: isolation.LandingOrder, item_id: str) -> str:
@@ -832,6 +953,13 @@ def _land_phase(
     if not gated:
         queue.start_verifying(conn, path, item_id, reason="EXECUTE finished")
     if work.isolated:
+        # What the run root held before this item's diff went into it, so a
+        # landing that does not end in a commit can be taken back out again
+        # without touching anything that was already there. Captured here
+        # rather than derived from HEAD because HEAD is not the whole answer:
+        # the run root can legitimately carry files no commit has, an
+        # operator's own BLOCKED.md among them.
+        pre_landing = repo.content_tree(root)
         try:
             land_work(root, work, item_id)
         except repo.TransferConflict as exc:
@@ -865,6 +993,12 @@ def _land_phase(
                     "detail": str(exc)[:400],
                 },
             )
+        # The run root now holds this item's diff, and holds it whether or not
+        # this attempt goes on to earn a commit. `run_item`'s `finally` reads
+        # this to decide whether it owes the next item a rollback; see there.
+        # Set only on the apply that succeeded, since the conflict above returns
+        # with the run root untouched, because `git apply` is all-or-nothing.
+        att.landed_from = pre_landing
     # The item's footprint the instant before the harness runs anything of its
     # own in the tree. Everything that appears between here and the gate below
     # was created by a command *this process* ran, not by the item's agent:
@@ -872,26 +1006,30 @@ def _land_phase(
     # touches the tree in between. See `_verify_artifacts` for what is then
     # done with that fact.
     before_verify = repo.footprint(root)
+    # The live clock, for the reason every attempt timestamp now reads it: the
+    # receipt's ``ran_at`` is what `progress` shows an operator as "verify last
+    # ran at", and under the frozen run-level ``now`` every receipt in a run
+    # carried the instant the run started. The orderings that read this column
+    # already tie-break on rowid, so a real clock can only sharpen them.
     command, exit_code = run_verify(
-        conn, path, att.run_id, item_id, att.attempt, root, now=now,
+        conn, path, att.run_id, item_id, att.attempt, root, now=att.beat_now(),
         item_scope=item_scope,
     )
 
     if exit_code == 2:
         # SPEC.md §3 on-verify rule 1: preconditions unmet, nothing asserted —
         # neither pass nor fail. Parks sticky with the command as what is owed.
-        return att.park_recorded(
-            queue.record_precondition_unmet(
-                conn,
-                path,
-                item_id,
-                att.attempt,
-                now=now,
-                command=command,
-                transport_retries=att.transport,
-            ),
-            at=now,
-        )
+        #
+        # "Owed" is a promise that an action exists. Exit 2 alone does not
+        # establish one: a shell that cannot run the command exits 2 as
+        # readily as a command that ran and found the world unready, and only
+        # the first of those two is something an operator can go and do. So
+        # the shell's own words decide which park this is. A parse error is
+        # a defect in a frozen verify and no amount of patience clears it.
+        refusal = shell_refused_to_run(_last_verify_output(conn, att.attempt))
+        if refusal is not None:
+            return att.park_unrunnable(command, refusal)
+        return att.park_precondition_unmet(command)
     if exit_code != 0:
         # In a batch this is the other half of M1's count, and the honest
         # thing to say about it is that the harness cannot tell the two apart.
@@ -916,7 +1054,7 @@ def _land_phase(
     )
     if verdict.status in ("drop", "control_passed"):
         # The verify itself is lying; a retry re-runs the same lie. Halt.
-        return att.record_gate_halt(verdict.detail, at=now)
+        return att.record_gate_halt(verdict.detail)
     if verdict.status != "ok":
         # 'stale' (tree changed under a passing verify) or a missing/failed
         # receipt: suspicious on an unattended run, but a retry from the last

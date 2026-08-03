@@ -33,6 +33,7 @@ from __future__ import annotations
 import hashlib
 import re
 import sqlite3
+from dataclasses import dataclass
 from pathlib import Path
 
 from plimsoll.db import LIVE_VERIFY_SQL
@@ -44,6 +45,38 @@ from plimsoll.events import append_event
 DEFAULT_MAX_RETRIES = 2
 
 ATTEMPT_OUTCOMES = ("ok", "failed", "abandoned", "reclaimed")
+
+
+@dataclass(frozen=True)
+class AttemptSpend:
+    """What an attempt burned, for the recorders that end one without a tick.
+
+    ``release`` and ``record_success`` have always been handed the attempt's
+    usage; the four recorders that park or fail an item never were, so they
+    called ``end_attempt`` with the four accounting columns defaulted to NULL.
+    Run ``r_d8fd827fa511`` parked three items on exit 2 and recorded
+    ``cost_usd``, ``input_tokens`` and ``output_tokens`` NULL on all three:
+    roughly thirty-five minutes of model work that had certainly happened and
+    that the run's own accounting could not see. The §5 ceiling reads the same
+    columns, so a run that parks often understates the spend it is bounded by.
+
+    One object rather than four more keyword arguments on each of four
+    functions: the four columns are only ever written together, from one
+    place (``attempt.ItemAttempt.spend``), and threading them as a group is
+    what keeps the next recorder from quietly forgetting three of them.
+
+    The default is the honest zero-knowledge value, not zero: an unmetered
+    backend leaves NULL, which is what SCHEMA.md asks for and what
+    ``bounds.py``'s ``IS NOT NULL`` sums already skip.
+    """
+
+    cost_usd: float | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    model_served: str | None = None
+
+
+NOTHING_RECORDED = AttemptSpend()
 
 # The SPEC.md §3 transition diagram, as edges. Two edges the diagram does not
 # draw: ('running', 'ready') is claim expiry ("a reclaimed item returns to
@@ -744,6 +777,7 @@ def record_failure(
     default_max_retries: int = DEFAULT_MAX_RETRIES,
     transport_retries: int = 0,
     landing: dict | None = None,
+    spend: AttemptSpend = NOTHING_RECORDED,
 ) -> str:
     """``verifying`` → ``failed``, then retry or trip the breaker; return new state.
 
@@ -758,6 +792,10 @@ def record_failure(
     key's presence is the M1 signal and not merely a label on every failure.
     It goes on the ``verifying`` → ``failed`` edge, which is the transition the
     landing actually caused.
+
+    ``spend`` is what the attempt burned on its way here. A failed attempt
+    costs exactly what a successful one costs and must be accounted the same;
+    see ``AttemptSpend``.
     """
     item = _require_verifying(conn, item_id)
     end_attempt(
@@ -768,6 +806,10 @@ def record_failure(
         outcome="failed",
         error=error,
         transport_retries=transport_retries,
+        cost_usd=spend.cost_usd,
+        input_tokens=spend.input_tokens,
+        output_tokens=spend.output_tokens,
+        model_served=spend.model_served,
     )
     failures = item["consecutive_failures"] + 1
     _set_state(
@@ -831,14 +873,21 @@ def _park_sticky_from_verifying(
     reason: str,
     owed: str | None,
     transport_retries: int = 0,
+    spend: AttemptSpend = NOTHING_RECORDED,
 ) -> str:
-    """Shared tail of the two verifying→blocked recorders.
+    """Shared tail of the verifying→blocked recorders.
 
-    Sticky on purpose: neither routing is a failure the counter should see,
-    and neither is a condition a retry can change — exit 2 waits on something
-    owed, and a gate anomaly means the verify itself is lying (#28712: a
-    deliberate park never auto-clears). The edge is checked BEFORE the
-    attempt is ended, because ``end_attempt`` is irreversible under v4.
+    Sticky on purpose: none of these routings is a failure the counter should
+    see, and none is a condition a retry can change: exit 2 waits on
+    something owed, an unparseable verify waits on an amendment, and a gate
+    anomaly means the verify itself is lying (#28712: a deliberate park never
+    auto-clears). The edge is checked BEFORE the attempt is ended, because
+    ``end_attempt`` is irreversible under v4.
+
+    ``owed`` is a promise: it says there is an action the operator can take
+    that clears this park. ``None`` means there is not one, and the callers
+    below are split on exactly that question rather than on how the verify
+    exited.
     """
     item = _require_verifying(conn, item_id)
     end_attempt(
@@ -849,6 +898,10 @@ def _park_sticky_from_verifying(
         outcome=outcome,
         error=reason,
         transport_retries=transport_retries,
+        cost_usd=spend.cost_usd,
+        input_tokens=spend.input_tokens,
+        output_tokens=spend.output_tokens,
+        model_served=spend.model_served,
     )
     _set_state(
         conn,
@@ -878,6 +931,7 @@ def record_precondition_unmet(
     now: int,
     command: str,
     transport_retries: int = 0,
+    spend: AttemptSpend = NOTHING_RECORDED,
 ) -> str:
     """Exit 2: ``verifying`` → ``blocked(sticky)`` — neither pass nor fail.
 
@@ -885,6 +939,11 @@ def record_precondition_unmet(
     an absent API key is not a failed criterion, so the failure counter is
     untouched and the attempt ends ``abandoned``, not ``failed``. What is
     owed is the command itself: run it to 0 and the item can be unblocked.
+
+    That last sentence is a promise, and it is only true of a command the
+    shell can actually run. ``record_unrunnable_verify`` is the sibling for
+    the case where it cannot; the caller decides which of the two an exit 2
+    is, because only the caller has the output the shell produced.
     """
     reason = f"preconditions unmet (exit 2): {command}"
     return _park_sticky_from_verifying(
@@ -897,6 +956,64 @@ def record_precondition_unmet(
         reason=reason,
         owed=command,
         transport_retries=transport_retries,
+        spend=spend,
+    )
+
+
+def record_unrunnable_verify(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    item_id: str,
+    attempt_id: str,
+    *,
+    now: int,
+    command: str,
+    diagnostic: str,
+    transport_retries: int = 0,
+    spend: AttemptSpend = NOTHING_RECORDED,
+) -> str:
+    """The verify shell could not run the command: ``verifying`` → ``blocked(sticky)``
+    with **nothing owed**.
+
+    Run ``r_d8fd827fa511`` wrote its verifies with bash process substitution
+    and ran them under ``/bin/sh``, which is dash. Dash exits 2 on a parse
+    error, exit 2 is SPEC.md §3 rule 1, and three items were therefore parked
+    as *waiting on the world* with the unparseable command recorded as what
+    was owed. It could not be discharged: no operator can run
+    ``diff <(a) <(b)`` to 0 in a shell that cannot parse ``<(``. BLOCKED.md
+    presented three impossible instructions as three chores.
+
+    So the split here is not "which exit code" but "is there an action that
+    clears this". A precondition is a fact about the world and the world can
+    change; a command the shell rejects is a fact about the checklist, whose
+    verify is frozen, and the only route out is an operator amending it or
+    unblocking the item. ``owed`` is ``None`` because there is no such
+    command, and saying nothing is owed is the honest form of not knowing an
+    action to name.
+
+    Sticky and counter-untouched for the same reason every other park on this
+    tail is: the item's work was never judged. The attempt ends ``abandoned``
+    rather than ``failed`` (nothing about the item failed, the check did not
+    run), which is exactly what exit 2 records and is the one thing the two
+    cases still agree on.
+    """
+    reason = (
+        f"verify unrunnable: the shell could not run this command, so no run"
+        f" of it can reach 0 and nothing an operator does to the world will"
+        f" change that. Amend the verify or unblock the item. The shell said:"
+        f" {diagnostic}. The command: {command}"
+    )
+    return _park_sticky_from_verifying(
+        conn,
+        path,
+        item_id,
+        attempt_id,
+        now=now,
+        outcome="abandoned",
+        reason=reason,
+        owed=None,
+        transport_retries=transport_retries,
+        spend=spend,
     )
 
 
@@ -909,6 +1026,7 @@ def record_auth_blocked(
     now: int,
     reason: str,
     transport_retries: int = 0,
+    spend: AttemptSpend = NOTHING_RECORDED,
 ) -> str:
     """Auth failure, rotations exhausted: ``verifying`` → ``blocked(sticky)``.
 
@@ -927,6 +1045,7 @@ def record_auth_blocked(
         reason=f"auth failure: {reason}",
         owed="configure a valid credential, then unblock",
         transport_retries=transport_retries,
+        spend=spend,
     )
 
 
@@ -939,6 +1058,7 @@ def record_halt(
     now: int,
     reason: str,
     transport_retries: int = 0,
+    spend: AttemptSpend = NOTHING_RECORDED,
 ) -> str:
     """Gate anomaly: ``verifying`` → ``blocked(sticky)``, attempt ``failed``.
 
@@ -957,6 +1077,7 @@ def record_halt(
         reason=reason,
         owed=None,
         transport_retries=transport_retries,
+        spend=spend,
     )
 
 
