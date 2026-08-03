@@ -93,6 +93,21 @@ def _audit_ok():
 
 
 class TestEligibility:
+    """Who may batch with whom, on a machine pinned to have room for them.
+
+    The pin is class-scoped and not file-scoped on purpose: `TestCapacity`
+    below reads the real machine and asserts the narrowing re-probes it, and a
+    file-wide pin would leave those tests checking a constant. Here the
+    question is eligibility, and `isolation.parallel_batch` answers it through
+    `capacity.affordable_workers`, which on a box under about 2560 MiB returns
+    ``[]`` whatever the rows say — so without the pin the two tests that expect
+    a batch fail for a reason that has nothing to do with eligibility.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _pinned_machine(self, pinned_capacity):
+        """`tests/conftest.py`; see the class docstring for why it stops here."""
+
     def test_a_build_item_is_never_parallel(self, db):
         """Its purpose is to change the shared tree. One confined to a scratch
         directory has not built anything, so the declaration is refused rather

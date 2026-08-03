@@ -44,6 +44,16 @@ eleven are precisely a column no planner could set (`2657651`) and an argument
 The controls are named so they all match::
 
     -k "assembled and control"
+
+One of those controls needs the machine in a particular state and now says so.
+``test_assembled_and_control_a_shared_ledger_batch_conflicts_at_the_landing``
+drives three items at ``max_parallel=3`` and asserts they collide; on a box
+with less than about 2560 MiB available `capacity.affordable_workers` narrows
+the batch, `isolation.parallel_batch` returns nothing rather than a batch of
+one, the three items land one after another with nothing to collide over, and
+the control fails on the very assertion that makes the test below it mean
+something. ``_pinned_machine`` fixes the reading; its own control is in
+`tests/test_parallel_build.py` under ``-k "pinned and control"``.
 """
 
 from __future__ import annotations
@@ -152,6 +162,17 @@ def _row(n: int) -> str:
 def _fixture_ids(count: int = ITEMS) -> list[str]:
     """Ids of the shape the harness mints, distinct and ordinal-ordered."""
     return [f"i_{n:012d}" for n in range(count)]
+
+
+@pytest.fixture(autouse=True)
+def _pinned_machine(pinned_capacity):
+    """The machine this file needs, stated instead of hoped for.
+
+    See the module docstring, and `tests/conftest.py` for the fixture. File
+    wide rather than on the one control that fails without it: the tests that
+    do not need a batch are indifferent to the pin, and one rule for the file
+    is cheaper to keep true than a list of exceptions.
+    """
 
 
 @pytest.fixture

@@ -42,6 +42,16 @@ one that makes this file evidence rather than the code agreeing with itself: it
 takes the payload a genuine conflicted retry was handed and puts back exactly
 the one thing stage 2 produced, ``kind='failed'``, which is byte for byte the
 pre-fix rendering.
+
+**The conflict has to be real, so the batch that produces it is pinned.**
+``_conflicted_retry`` drives two items at ``max_parallel=2`` and every test
+here rests on the collision that follows. `capacity.affordable_workers`
+re-probes at dispatch and `isolation.parallel_batch` returns nothing rather
+than a batch of one, so under about 2560 MiB available the two items run
+serially, the second one's diff applies cleanly, and this file fails on its
+own premise assertion with a reading of the room rather than of the code.
+``_pinned_machine`` below fixes that reading; the pin's control lives in
+`tests/test_parallel_build.py` under ``-k "pinned and control"``.
 """
 
 from __future__ import annotations
@@ -93,6 +103,16 @@ def _registered_worktrees(root: Path) -> list[str]:
         if line.startswith("worktree ")
     ]
     return [p for p in paths if Path(p).resolve() != Path(root).resolve()]
+
+
+@pytest.fixture(autouse=True)
+def _pinned_machine(pinned_capacity):
+    """The machine this file needs, stated instead of hoped for.
+
+    See the module docstring, and `tests/conftest.py` for the fixture. File
+    wide, because every test here reaches a conflict through
+    ``_conflicted_retry`` and nothing here reads the real machine.
+    """
 
 
 @pytest.fixture
