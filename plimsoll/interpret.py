@@ -30,21 +30,55 @@ Decisions scoped to this item:
   assumptions.
 - Writes fail safe: an existing target file without a valid stamp is
   human-authored and is never overwritten, even on the extend/create paths.
+
+**The criteria are executed** (2026-08-03, ROADMAP.md item 3). Until then this
+step produced a runnable command per acceptance criterion, wrote them into
+SPEC.md for a human to read, and nothing anywhere ran them: the largest
+instance of LATER.md's "unreachable machinery" left in the tree. Two halves
+close it, and both live here because this module owns the shape:
+
+- ``interpret.completed`` is emitted, carrying the criteria themselves. It was
+  registered in SCHEMA.md §3 from the beginning and written by no code, which
+  is the same failure one level down. It is now the durable record the ending
+  reads back (``recorded_acceptance``), so the criteria survive a resume, a
+  detach and an ``adopt`` run that writes no SPEC.md at all. Parsing the
+  rendered file back would have covered none of those.
+- ``run_acceptance`` executes them at the point a run would otherwise end, and
+  ``lifecycle.run_loop`` lets the result choose between ``goal_verified`` and
+  ``goal_unverified``. A criterion the run's shell cannot even parse is
+  reported as unrunnable rather than failed, because pointing an operator at a
+  check that never executed is the instrument-that-lies shape this project has
+  now shipped five times.
+
+A criterion whose command will not parse is caught here first, at the moment
+the model emits it, and becomes an acknowledged gap exactly as an uncommanded
+one does. That is the fifth freeze judgement's argument applied one step
+earlier: nothing has been built yet, so the cost of noticing is nil, and run
+r_d8fd827fa511 is what a command validated under one shell and executed under
+another costs later.
 """
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 from typing import Any
 
-from plimsoll.events import events_path
+from plimsoll import verify
+from plimsoll.events import append_event, events_path
 from plimsoll.presets import AutonomyRefused, Preset
 from plimsoll.survey import SurveyEntry, parse_stamp
 from plimsoll.turn import Backend, Turn, Usage
 
 GENERATED_BY = "plimsoll/0.1"
+
+# The same ceiling a frozen verify command gets by default (`verify_cmd
+# .timeout_s`, schema §1). An acceptance criterion is the same kind of thing
+# one level up, and a hang here would otherwise hold a finished run open for
+# ever; `verify._run_shell` turns it into exit 124 rather than an exception.
+ACCEPTANCE_TIMEOUT_S = 600
 
 # SCHEMA.md §2: stamp, then these sections, in this order.
 SPEC_SECTIONS = ("Goal", "Mode", "Acceptance", "Scope", "Out of scope", "Environment")
@@ -174,6 +208,11 @@ class InterpretResult:
     assumptions: tuple[Assumption, ...]
     gaps: tuple[str, ...]  # criteria diverted to assumptions for lacking a command
     usage: Usage
+    # Criteria whose command the run's own shell will not parse: (criterion,
+    # command, the shell's complaint). Diverted to assumptions like `gaps`, and
+    # kept apart from them because "no command exists" and "this command is not
+    # a command" are different things to tell an operator.
+    unparseable: tuple[tuple[str, str, str], ...] = ()
 
 
 def classify_decision(inventory: list[SurveyEntry]) -> str:
@@ -235,9 +274,10 @@ class _SpecArgs:
     out_of_scope: tuple[str, ...]
     environment: tuple[tuple[str, str], ...]
     assumptions: tuple[Assumption, ...]
+    unparseable: tuple[tuple[str, str, str], ...] = ()
 
 
-def _validate_args(args: dict[str, Any]) -> _SpecArgs:
+def _validate_args(args: dict[str, Any], *, shell: str | None = None) -> _SpecArgs:
     goal = _str_field(args, "goal", "emit_spec")
     mode = _str_field(args, "mode", "emit_spec")
     _require(mode in ("closed", "open"), f"mode must be 'closed' or 'open', got {mode!r}")
@@ -255,10 +295,32 @@ def _validate_args(args: dict[str, Any]) -> _SpecArgs:
             commanded.append(AcceptanceEntry(criterion=criterion, command=command.strip()))
         else:
             gaps.append(criterion)
+    # Asked of the run's own shell, and only when the caller could say which
+    # one that is. `-n` reads the command and runs nothing, so this is exact
+    # rather than a rule of thumb and safe to point at anything
+    # (`verify.syntax_error`). A criterion the shell will not parse is not a
+    # runnable command, so it goes where every other unrunnable criterion
+    # goes; leaving it in `## Acceptance` would mean an ending judged on a
+    # check that could never execute.
+    unparseable: list[tuple[str, str, str]] = []
+    if shell is not None:
+        parses: list[AcceptanceEntry] = []
+        for entry in commanded:
+            complaint = verify.syntax_error(entry.command, shell=shell)
+            if complaint is None:
+                parses.append(entry)
+            else:
+                unparseable.append((entry.criterion, entry.command, complaint))
+        commanded = parses
     if not commanded:
         raise NoFalsifiableAcceptance(
             "no acceptance criterion carries a runnable command; "
             "a spec whose acceptance cannot fail is not a spec"
+            + (
+                f" ({len(unparseable)} carried a command {shell} cannot parse)"
+                if unparseable
+                else ""
+            )
         )
 
     environment = []
@@ -311,6 +373,7 @@ def _validate_args(args: dict[str, Any]) -> _SpecArgs:
         out_of_scope=_str_list(args, "out_of_scope"),
         assumptions=tuple(assumptions),
         environment=tuple(environment),
+        unparseable=tuple(unparseable),
     )
 
 
@@ -441,6 +504,12 @@ def interpret(
     single file is written — the ambiguity is the operator's to resolve. An
     unambiguous interpretation proceeds; there was nothing to decide.
     ``None`` (every pre-preset caller) means no gate.
+
+    Last of all, ``interpret.completed``, carrying the acceptance criteria.
+    That event is what the run's ending reads back to decide whether the goal
+    verified (``run_acceptance``, ``lifecycle.goal_verdict``), so it is emitted
+    only once every file is on disk and every assumption row is in: it says
+    INTERPRET completed, and a call that then fails has not.
     """
     root = Path(root)
     decision = classify_decision(inventory)
@@ -455,7 +524,12 @@ def interpret(
             "backend reply carried no emit_spec tool call "
             f"(finish_reason={response.finish_reason!r})"
         )
-    spec = _validate_args(call.arguments)
+    # The run's own recorded shell (schema v20), never a fresh probe: the
+    # criterion parsed here is the criterion `run_acceptance` executes, and two
+    # probes are two answers. A run row without one reads back as `/bin/sh`,
+    # which is what those runs execute under.
+    shell = verify.shell_for_run(conn, run_id)
+    spec = _validate_args(call.arguments, shell=shell)
 
     gap_assumptions = tuple(
         Assumption(
@@ -465,6 +539,23 @@ def interpret(
             reversal_cost="cheap",
         )
         for criterion in spec.gaps
+    ) + tuple(
+        Assumption(
+            ambiguity=(
+                f"acceptance criterion's command does not parse under {shell}:"
+                f" {criterion}"
+            ),
+            choice=(
+                "record as an acknowledged gap, not an ## Acceptance entry;"
+                f" the shell said: {complaint}"
+            ),
+            rejected=(
+                "keeping an acceptance entry whose command cannot run, and"
+                " judging the run's ending on it"
+            ),
+            reversal_cost="cheap",
+        )
+        for criterion, _command, complaint in spec.unparseable
     )
     assumptions = spec.assumptions + gap_assumptions
     if preset is not None and not preset.auto_decide and assumptions:
@@ -506,6 +597,34 @@ def interpret(
     # nothing still owes the operator a stamped ASSUMPTIONS.md saying so.
     write_assumptions(conn, run_id, root=root, generated_at=generated_at)
 
+    # SCHEMA.md §3's `interpret.completed`, registered since the registry
+    # existed and written by nothing until now. Its three documented fields are
+    # mode, disposition and acceptance_count; `acceptance` is the fourth and
+    # the load-bearing one, because it is what makes the criteria readable at
+    # the end of the run without reparsing SPEC.md, which an `adopt` run never
+    # writes and a human's own file need not resemble.
+    #
+    # Last, after every file is on disk and every assumption row is in: the
+    # event says INTERPRET completed, so it must not be written by a call that
+    # then fails.
+    append_event(
+        conn,
+        events_path(root),
+        run_id,
+        "interpret.completed",
+        data={
+            "mode": spec.mode,
+            "disposition": decision,
+            "acceptance_count": len(spec.acceptance),
+            "acceptance": [
+                {"criterion": entry.criterion, "command": entry.command}
+                for entry in spec.acceptance
+            ],
+            "gaps": len(spec.gaps) + len(spec.unparseable),
+            "shell": shell,
+        },
+    )
+
     return InterpretResult(
         mode=spec.mode,
         mode_reason=spec.mode_reason,
@@ -517,4 +636,210 @@ def interpret(
         assumptions=assumptions,
         gaps=spec.gaps,
         usage=response.usage,
+        unparseable=spec.unparseable,
     )
+
+
+# --- the acceptance criteria, executed --------------------------------------
+
+
+@dataclass(frozen=True)
+class AcceptanceRun:
+    """One criterion's command, and what happened when the run ended.
+
+    ``exit_code`` is ``None`` exactly when the command never executed, and
+    ``complaint`` then carries the shell's own words. The two are kept apart
+    all the way to the operator, because "this criterion failed" and "this
+    criterion could not be attempted" are different diagnoses and a harness
+    that reports the second as the first sends a reader to look at their own
+    work for a defect in ours.
+    """
+
+    criterion: str
+    command: str
+    exit_code: int | None
+    complaint: str | None = None
+
+    @property
+    def ran(self) -> bool:
+        return self.exit_code is not None
+
+    @property
+    def passed(self) -> bool:
+        return self.exit_code == 0
+
+
+@dataclass(frozen=True)
+class AcceptanceVerdict:
+    """What the run's acceptance criteria said, and whether they said anything."""
+
+    results: tuple[AcceptanceRun, ...]
+    shell: str
+
+    @property
+    def known(self) -> bool:
+        """Were there any criteria to execute at all?
+
+        False for every run frozen before schema v21, and for any run built
+        without INTERPRET (the tests do this constantly). INTERPRET refuses an
+        interpretation with no commanded criterion, so a real run started after
+        v21 always has some.
+        """
+        return bool(self.results)
+
+    @property
+    def verified(self) -> bool:
+        """Every criterion executed and exited 0.
+
+        Vacuously true with no criteria, which is why callers ask ``known``
+        first. A criterion that could not be attempted is not a pass: nothing
+        was proved by it, and the point of this whole path is that an
+        unproved goal is not a verified one.
+        """
+        return all(result.passed for result in self.results)
+
+    def summary(self) -> dict:
+        """The `run.ended` payload's ``acceptance`` key.
+
+        The counts an operator reads first, then the criteria that spoiled it,
+        named in full. Passing criteria are counted and not listed: they are
+        the boring case and the stream already has one ``acceptance.ran`` per
+        criterion for anyone who wants them all.
+        """
+        failed = [r for r in self.results if r.ran and not r.passed]
+        unrunnable = [r for r in self.results if not r.ran]
+        return {
+            "criteria": len(self.results),
+            "passed": sum(1 for r in self.results if r.passed),
+            "verified": self.verified if self.known else None,
+            "shell": self.shell,
+            "failed": [
+                {
+                    "criterion": r.criterion,
+                    "command": r.command,
+                    "exit_code": r.exit_code,
+                }
+                for r in failed
+            ],
+            "unrunnable": [
+                {
+                    "criterion": r.criterion,
+                    "command": r.command,
+                    "complaint": r.complaint,
+                }
+                for r in unrunnable
+            ],
+        }
+
+
+def recorded_acceptance(
+    conn: sqlite3.Connection, run_id: str
+) -> tuple[AcceptanceEntry, ...]:
+    """This run's acceptance criteria, read back from ``interpret.completed``.
+
+    The event is the store. There is no column and no table, for the reason
+    ``lifecycle._emit_run_started_once`` gives for the capacity pin: this is an
+    observation of one moment in the run, it needs no index and nothing updates
+    it. Reading state back out of the stream is how ``check_run_ceiling`` knows
+    which multiples it has already alerted and how ``audit.commits_since_audit``
+    finds its window, so it is the established shape here rather than a new one.
+
+    Empty for a run that never went through INTERPRET, and for every run frozen
+    before this event was emitted. That is a real answer and not a failure:
+    those runs recorded no criteria, and the ending says so rather than
+    inventing a verdict.
+    """
+    row = conn.execute(
+        "SELECT data FROM event WHERE run_id = ? AND type = 'interpret.completed'"
+        " ORDER BY seq DESC LIMIT 1",
+        (run_id,),
+    ).fetchone()
+    if row is None:
+        return ()
+    entries = json.loads(row[0]).get("acceptance") or []
+    return tuple(
+        AcceptanceEntry(criterion=entry["criterion"], command=entry["command"])
+        for entry in entries
+        if entry.get("criterion") and entry.get("command")
+    )
+
+
+def run_acceptance(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    run_id: str,
+    root: str | Path,
+    *,
+    now: int,
+) -> AcceptanceVerdict:
+    """Execute this run's acceptance criteria and record what they did.
+
+    Called once, by ``lifecycle.run_loop``, at the point the run would
+    otherwise end: the queue is empty, every item ticked, and on an open run
+    the frontier has declined to grow. Every criterion is attempted, including
+    the ones after the first failure, because unlike an item's verify chain
+    these are not steps in a sequence and an operator deciding what to do next
+    wants the whole picture rather than the first thing to break.
+
+    The shell is the run's recorded one and the command is parsed before it is
+    executed, both through ``verify``: same binary, same envelope, same
+    sandbox, and the same treatment of a hang (exit 124). A command that will
+    not parse is recorded as not run, never as failed.
+
+    Cost: shell, not model. Each criterion is one ``<shell> -n`` and at most
+    one execution of a command INTERPRET wrote as a check, which is the same
+    class of thing as an item's verify and is measured in milliseconds unless
+    the criterion itself is a whole test suite. Nothing here calls a backend.
+
+    ``now`` is the recording timestamp, passed in and never clocked here.
+    """
+    shell = verify.shell_for_run(conn, run_id)
+    root = Path(root)
+    results: list[AcceptanceRun] = []
+    for entry in recorded_acceptance(conn, run_id):
+        complaint = verify.syntax_error(entry.command, shell=shell)
+        if complaint is None:
+            # `verify._run_shell` by name, as `amend` borrows it and for the
+            # same reason: it is where the verify envelope lives, and a second
+            # copy would judge the run's own goal in a weaker sandbox than the
+            # one every item's verify was judged in.
+            exit_code, output = verify._run_shell(
+                entry.command, root, ACCEPTANCE_TIMEOUT_S, shell=shell
+            )
+        else:
+            exit_code, output = None, complaint
+        results.append(
+            AcceptanceRun(
+                criterion=entry.criterion,
+                command=entry.command,
+                exit_code=exit_code,
+                complaint=complaint,
+            )
+        )
+        # Imported here for the reason `record_assumption` is: `receipts` is
+        # further down the same stack and only this function needs it.
+        from plimsoll.receipts import output_tail
+
+        tail, truncated = output_tail(output)
+        # No duration on the event, deliberately: `verify.ran` carries none
+        # either (the receipt behind it is where an item's timings live), and
+        # a wall-clock reading in the payload would make two identical runs
+        # produce two different streams, which `test_executor_protocol`
+        # compares byte for byte to prove the executor seam changes nothing.
+        append_event(
+            conn,
+            path,
+            run_id,
+            "acceptance.ran",
+            data={
+                "criterion": entry.criterion,
+                "command": entry.command,
+                "exit_code": exit_code,
+                "ran": complaint is None,
+                "shell": shell,
+                "ran_at": now,
+                "output_tail": tail,
+                "output_truncated": truncated,
+            },
+        )
+    return AcceptanceVerdict(results=tuple(results), shell=shell)

@@ -28,7 +28,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
 
 STATE_DIR = ".plimsoll"
 # Run roots created before the tool was named carry `.harness/`. They are read
@@ -238,9 +238,37 @@ EVENT_TYPES: tuple[str, ...] = (
     # terminal refusal existed only as a line on stderr, and a run that died
     # in its preamble left an event stream with no trace of PLAN at all.
     "plan.refused",
+    # v21. One acceptance criterion executed at the point the run would
+    # otherwise end. Not `verify.ran`: that type is per item and its readers
+    # count it per item, while this is the run's own goal being checked and
+    # carries no item at all. Registered rather than folded into `run.ended`'s
+    # payload because an execution is an execution. SPEC.md §3's rule for
+    # verifies is that every one of them, pass or fail, is recorded where it
+    # can be read back, and an aggregate in the ending would lose which
+    # criterion failed and what it printed.
+    "acceptance.ran",
 )
 
 _EVENT_TYPE_SQL = ", ".join(f"'{t}'" for t in EVENT_TYPES)
+
+# SCHEMA.md §1's closed list, and the CHECK on `run.end_reason` below is
+# generated from it so the tuple and the constraint cannot drift.
+#
+# `goal_unverified` is v21's addition (2026-08-03). Before it the CHECK held
+# two values and a run that ended without verifying anything still recorded
+# `goal_verified`, with the honest reason riding in the `run.ended` payload:
+# an open run whose frontier stopped growing had executed no acceptance
+# criterion at all, and said "verified" on the row every reader trusts. The
+# third value is what lets `lifecycle.run_loop` say which of the two it got.
+# It is not a third *kind* of ending (the run is over either way), it is the
+# verdict on the goal, which is exactly what this column has always been.
+END_REASONS: tuple[str, ...] = (
+    "goal_verified",
+    "goal_unverified",
+    "operator_stopped",
+)
+
+_END_REASON_SQL = ",".join(f"'{r}'" for r in END_REASONS)
 
 # SCHEMA.md §3 defines the envelope, not DDL; the table shape mirrors the
 # envelope fields. PRIMARY KEY (run_id, seq) is the §3 invariant that seq is
@@ -758,6 +786,71 @@ _DDL_V20 = """
 ALTER TABLE run ADD COLUMN verify_shell TEXT;
 """
 
+# Schema v21: a run can end saying its goal was not verified, and the criteria
+# that decide it leave a record when they execute.
+#
+# Two halves of one change. The registry admits ``acceptance.ran``, which needs
+# v5's event rebuild exactly as v8, v9, v12 and v17 did. And ``run.end_reason``
+# admits a third value, which needs the table rebuilt, because SQLite cannot
+# alter a CHECK.
+#
+# The rebuild is the only one of these that touches a table the freeze triggers
+# read. Every earlier rebuild could say "no trigger fires on this table"; that
+# is still true here (nothing fires on `run`), but `trg_item_frozen_no_insert_closed`
+# fires on `item` and *reads* `run` in its WHEN clause, so dropping `run` leaves
+# a trigger pointing at a table that momentarily does not exist and the rename
+# then tries to reparse it. ``PRAGMA legacy_alter_table = ON`` is what stops the
+# rename rewriting trigger and view bodies; the trigger's text is left exactly
+# as v1 wrote it, and it resolves against the rebuilt table because the rebuilt
+# table has the same name and the same `mode` column. Restored to OFF at the
+# end, so nothing after this migration inherits the legacy rename semantics.
+#
+# ``PRAGMA foreign_keys = OFF`` for the same span, per SQLite's own procedure
+# for this kind of change: five tables carry a foreign key into `run`, and with
+# enforcement on, ``DROP TABLE run`` is an implicit delete of every parent row
+# and fails. The pragma is a no-op inside a transaction, which is why it is at
+# the top of the script rather than in Python: ``executescript`` commits any
+# open transaction before it runs. If it ever failed to take effect, the DROP
+# raises and the migration stops; there is no path where it half-applies.
+#
+# ``open_db`` already refuses any migration while another process is running the
+# loop, which is what makes a rebuild safe to ship at all (its docstring says
+# why an ADD COLUMN would not need that and a rebuild does).
+_DDL_V21 = (
+    _DDL_V8
+    + f"""
+PRAGMA foreign_keys = OFF;
+PRAGMA legacy_alter_table = ON;
+CREATE TABLE run_new (
+  id            TEXT PRIMARY KEY,        -- r_<12 hex>
+  prompt        TEXT NOT NULL,           -- verbatim, never edited
+  mode          TEXT NOT NULL CHECK (mode IN ('closed','open')),
+  goal          TEXT NOT NULL,           -- frozen at INTERPRET; immutable
+  disposition   TEXT NOT NULL CHECK (disposition IN ('create','adopt','extend')),
+  preset        TEXT NOT NULL DEFAULT 'full',
+  backend       TEXT NOT NULL,           -- llm-backends id
+  model         TEXT NOT NULL,
+  ceiling_unit  TEXT CHECK (ceiling_unit IN ('usd','hours','iterations')),
+  ceiling_value REAL,                    -- alerts at each multiple; never stops
+  started_at    INTEGER NOT NULL,
+  ended_at      INTEGER,
+  end_reason    TEXT CHECK (end_reason IN ({_END_REASON_SQL})),
+  executor      TEXT NOT NULL DEFAULT 'loop'
+                CHECK (executor IN ('loop','delegate')),
+  verify_shell  TEXT
+);
+INSERT INTO run_new
+  SELECT id, prompt, mode, goal, disposition, preset, backend, model,
+         ceiling_unit, ceiling_value, started_at, ended_at, end_reason,
+         executor, verify_shell
+  FROM run;
+DROP TABLE run;
+ALTER TABLE run_new RENAME TO run;
+PRAGMA legacy_alter_table = OFF;
+PRAGMA foreign_keys = ON;
+"""
+)
+
 _MIGRATIONS: dict[int, str] = {
     1: _DDL_V1,
     2: _DDL_V2,
@@ -779,6 +872,7 @@ _MIGRATIONS: dict[int, str] = {
     18: _DDL_V18,
     19: _DDL_V19,
     20: _DDL_V20,
+    21: _DDL_V21,
 }
 
 TABLES = (
