@@ -720,3 +720,17 @@ would exit 0 having done nothing. The third is SCHEMA.md §1's gate itself, whic
 demands every receipt name the current tree and therefore demands that a
 multi-command verify leave the tree fixed after its first command. That is a
 spec change and was not that fix's to make.
+
+> **Closed, 2026-08-04, the third way.** Reasoned above and then observed:
+> `r_bb72cd6e0801` item 10 hit exactly this shape (scope `filters/`,
+> `tests/`, two verify commands, nine bytecode blobs moving the tree between
+> them) during the live concurrency run `docs/ROADMAP.md` item 1 records.
+> `732beed` took the third candidate. `run_verify` now returns the verify
+> window it ran in (the attempt whose receipts it wrote, closing on the tree
+> once the last discard is done), and the gate compares every command's
+> latest receipt and the current tree against that window's close rather
+> than demanding the tree never moved. `docs/SCHEMA.md` §1 carries the
+> amended clause with a dated note beside the original. What the old rule
+> caught for free and this one cannot: a change made mid-window by something
+> that is not a verify command, indistinguishable from bytecode by anything
+> the harness can measure. Judged the right trade in the same commit.

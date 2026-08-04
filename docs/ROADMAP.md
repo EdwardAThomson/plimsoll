@@ -28,6 +28,30 @@ whatever stage 4 lands. One run at `--max-parallel 4` exercises all of them.
 Cheapest item here, and it gates the rest: if concurrency misbehaves in the
 field, everything below reorders.
 
+> **In progress, 2026-08-04, on a second machine.** `r_bb72cd6e0801` is
+> proving the same point again: two real defects found and fixed already,
+> neither visible from the test suite alone.
+>
+> **The gate refused an honest multi-command verify.** Item 10 (scope
+> `filters/`, `tests/`) exited 0 on every command and was refused
+> `tick refused (stale)` twice regardless, because its own two verify
+> commands' bytecode droppings moved the tree between them and the old gate
+> demanded a verify sequence leave the tree exactly as it found it, which no
+> multi-command sequence can do. This is `docs/LATER.md`'s "A verify's own
+> bytecode still moves the tree when the item's scope is a directory,"
+> reasoned but unobserved when it was filed 2026-08-03 (this run is the
+> observation). Closed `732beed`, `docs/SCHEMA.md` §1 carries the amended
+> clause.
+>
+> **D12's own test suite passed for the wrong reason.** The docker probe's
+> tests narrowed `PATH` to one fixture directory; `verify._run_shell` wraps a
+> probe in `unshare` when sandboxing is available, a narrowed `PATH` cannot
+> find `unshare`, and the probe failing to start read as "docker absent," so
+> the suite was green on a machine without docker and would have failed on
+> one with it, the negative control passing for a reason that was not the one
+> it claimed. Closed `d483692`. Found only because this run happened on a
+> second, real machine.
+
 ## 2. Commit integrity
 
 **Kind:** build, with one design question inside it.
