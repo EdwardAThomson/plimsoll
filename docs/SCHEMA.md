@@ -466,6 +466,55 @@ the receipt is stale, so the tick is not carried. This and the negative control
 are the two things `[Goose]`'s `SuccessCheck::Shell` does not do (§15), and they
 are the whole of what is new here.
 
+> **Amendment, 2026-08-04 (the verify window).** The two paragraphs above stand
+> except for four words. "`tree_sha` equal to the current worktree SHA" is now
+> **`tree_sha` earned in the verify window that the gate is closing, and that
+> window's closing SHA equal to the current worktree SHA**. No column changes
+> and no migration is needed; `receipt.attempt_id` already names the window,
+> because one attempt runs the item's verify sequence exactly once.
+>
+> The window opens when the first `verify_cmd` of an attempt starts and closes
+> when the last one's output has been measured and the harness's own droppings
+> discarded. Its closing SHA is the `tree_sha` of the last receipt written in
+> it. Two things are then asked at the gate: every command's latest receipt
+> carries this attempt's id, and the closing SHA equals the tree now.
+>
+> **What was wrong with the old clause.** It required a verify *sequence* to
+> leave the tree exactly as it found it, and no multi-command sequence can
+> promise that — the first command moves the tree and the second one measures
+> the result. Run `r_bb72cd6e0801` item 10, scope `filters/` and `tests/`:
+> command 1 ran `python -m filters.<mod>` over six modules and left
+> `filters/__pycache__/*.pyc`; command 2 ran `compileall -q filters tests` and
+> added `tests/__pycache__/*.pyc`. Every command exited 0, every negative
+> control failed as it should, the two trees differ by nine bytecode blobs and
+> nothing else (`398c44226496` → `def406e7852e`), and the item was refused
+> `stale` twice and parked at its retry limit with the run's last item unbuilt.
+> `r_b03a05f4933d` lost six of six items the same way, and the discard added
+> for it (SPEC.md §16's amendment of 2026-08-02) cannot reach this case: the
+> bytecode is *inside* the item's declared scope, where the harness's only rule
+> for telling a dropping from a deliverable says to leave it alone.
+>
+> **What the clause protects, restated.** Not that nothing changed while the
+> verify ran — that the verify ran against the tree that is about to be
+> committed. Everything that moves inside the window was written by a command
+> the harness itself ran, the item's diff being already applied and its agent's
+> session over, so it is either a deliverable the commit carries or a dropping
+> already swept. Everything that moves after the window closed was written by
+> something else, and is refused exactly as before. The harness never asks
+> *what* a verify wrote, which would be the filename blacklist §1's discard
+> rule refuses; it asks *when* its own commands were running.
+>
+> **What this gives up.** An earlier command's receipt is no longer compared to
+> any tree. A change made during the window by something that is not a verify
+> command — an agent's background process outliving its EXECUTE step — is
+> therefore no longer caught here. It was only ever caught by accident, it is
+> indistinguishable from bytecode by anything the harness can measure, and the
+> price of catching it was refusing every honest multi-command verify.
+>
+> **What it gains.** A receipt from an *earlier* attempt can no longer tick an
+> item, which the old clause permitted whenever the tree happened to be back
+> where that receipt left it.
+
 **Assertion-count drop is an anomaly, not a pass.** If the latest receipt's
 `assertion_count` is lower than the previous receipt for the same
 `verify_cmd_id`, halt the item. Fractal's `npm test` ran 8 of 21 and stayed

@@ -10,6 +10,7 @@ index-building function here.
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -72,12 +73,33 @@ def _bindir(tmp_path, name: str) -> Path:
     return d
 
 
+# The probe's binary is a name no machine can already carry, so "absent" is a
+# fact about the fixture rather than about the box. Naming it `docker` was the
+# original sin: this suite ran green on a laptop without docker and failed on a
+# machine with it, and D12 exists precisely so a machine fact never freezes
+# into a plan.
+PROBE_BIN = "plimsoll-probe-9f3c1d"
+PROBE_CMD = f"command -v {PROBE_BIN}"
+
+
 def _absent_env() -> dict:
-    return {"PATH": "/nonexistent-path-9f3c1d"}
+    """A working PATH that cannot find the probe's binary.
+
+    The real PATH, not a narrowed one. `verify._run_shell` wraps the command in
+    `unshare` when `safety.sandbox_available()`, and a PATH holding only a
+    fixture directory cannot find `unshare`, so the probe failed to start and
+    returned 127. That reads as "absent" and is why the control here used to
+    pass while proving nothing.
+    """
+    return {"PATH": os.environ["PATH"]}
 
 
 def _present_env(bindir: Path) -> dict:
-    return {"PATH": str(bindir)}
+    """The real PATH with the fixture's directory in front of it.
+
+    Prepended rather than substituted, for the reason `_absent_env` gives.
+    """
+    return {"PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}"}
 
 
 # --- write-boundary guards: the disjoint columns, one layer up -------------
@@ -102,12 +124,12 @@ class TestDisjointColumns:
     def test_a_probe_write_with_a_body_is_rejected(self, conn):
         with pytest.raises(TypeError):
             memory.register_probe(  # type: ignore[call-arg]
-                conn, scope="run", name="docker", command="command -v docker", body="x"
+                conn, scope="run", name="docker", command=PROBE_CMD, body="x"
             )
         # Control: with the extra keyword removed, the identical call succeeds
         # — so the raise above is about the keyword, not about `conn` or any
         # other argument.
-        assert memory.register_probe(conn, scope="run", name="docker", command="command -v docker")
+        assert memory.register_probe(conn, scope="run", name="docker", command=PROBE_CMD)
 
     def test_a_memo_write_with_a_command_is_rejected(self, conn, tmp_path):
         with pytest.raises(TypeError):
@@ -137,10 +159,10 @@ class TestDisjointColumns:
 class TestRegisterProbe:
     def test_unknown_scope_is_refused(self, conn):
         with pytest.raises(memory.UnknownScope):
-            memory.register_probe(conn, scope="galaxy", name="docker", command="command -v docker")
+            memory.register_probe(conn, scope="galaxy", name="docker", command=PROBE_CMD)
 
     def test_registering_twice_updates_the_command_rather_than_duplicating(self, conn):
-        pid1 = memory.register_probe(conn, scope="run", name="docker", command="command -v docker")
+        pid1 = memory.register_probe(conn, scope="run", name="docker", command=PROBE_CMD)
         pid2 = memory.register_probe(conn, scope="run", name="docker", command="which docker")
         assert pid1 == pid2
         (count,) = conn.execute("SELECT COUNT(*) FROM probe").fetchone()
@@ -207,9 +229,9 @@ class TestRecordMemo:
 class TestObserve:
     def test_a_failing_probe_records_absence_as_a_fact(self, conn, tmp_path, monkeypatch):
         monkeypatch.setattr(safety, "agent_env", lambda base=None: _absent_env())
-        pid = memory.register_probe(conn, scope="run", name="docker", command="command -v docker")
+        pid = memory.register_probe(conn, scope="run", name="docker", command=PROBE_CMD)
         result = memory.observe(
-            conn, events_path(tmp_path), RUN_ID, (pid, "run", "docker", "command -v docker"),
+            conn, events_path(tmp_path), RUN_ID, (pid, "run", "docker", PROBE_CMD),
             tmp_path, "/bin/sh", now=NOW,
         )
         assert result["value"] is None
@@ -218,21 +240,21 @@ class TestObserve:
         assert row == (None, result["exit_code"])
 
     def test_a_passing_probe_records_its_value(self, conn, tmp_path, monkeypatch):
-        bindir = _bindir(tmp_path, "docker")
+        bindir = _bindir(tmp_path, PROBE_BIN)
         monkeypatch.setattr(safety, "agent_env", lambda base=None: _present_env(bindir))
-        pid = memory.register_probe(conn, scope="run", name="docker", command="command -v docker")
+        pid = memory.register_probe(conn, scope="run", name="docker", command=PROBE_CMD)
         result = memory.observe(
-            conn, events_path(tmp_path), RUN_ID, (pid, "run", "docker", "command -v docker"),
+            conn, events_path(tmp_path), RUN_ID, (pid, "run", "docker", PROBE_CMD),
             tmp_path, "/bin/sh", now=NOW,
         )
-        assert result["value"] == str(bindir / "docker")
+        assert result["value"] == str(bindir / PROBE_BIN)
         assert result["exit_code"] == 0
 
     def test_the_first_ever_observation_emits_no_contradiction(self, conn, tmp_path, monkeypatch):
         monkeypatch.setattr(safety, "agent_env", lambda base=None: _absent_env())
-        pid = memory.register_probe(conn, scope="run", name="docker", command="command -v docker")
+        pid = memory.register_probe(conn, scope="run", name="docker", command=PROBE_CMD)
         memory.observe(
-            conn, events_path(tmp_path), RUN_ID, (pid, "run", "docker", "command -v docker"),
+            conn, events_path(tmp_path), RUN_ID, (pid, "run", "docker", PROBE_CMD),
             tmp_path, "/bin/sh", now=NOW,
         )
         types = [e["type"] for e in read_events(events_path(tmp_path))]
@@ -242,13 +264,13 @@ class TestObserve:
         """Negative control for the contradiction event (the note's §6 proof #4)."""
         conn = two_runs
         monkeypatch.setattr(safety, "agent_env", lambda base=None: _absent_env())
-        pid = memory.register_probe(conn, scope="run", name="docker", command="command -v docker")
+        pid = memory.register_probe(conn, scope="run", name="docker", command=PROBE_CMD)
         memory.observe(
-            conn, events_path(tmp_path), RUN_ID, (pid, "run", "docker", "command -v docker"),
+            conn, events_path(tmp_path), RUN_ID, (pid, "run", "docker", PROBE_CMD),
             tmp_path, "/bin/sh", now=NOW,
         )
         memory.observe(
-            conn, events_path(tmp_path), OTHER_RUN_ID, (pid, "run", "docker", "command -v docker"),
+            conn, events_path(tmp_path), OTHER_RUN_ID, (pid, "run", "docker", PROBE_CMD),
             tmp_path, "/bin/sh", now=LATER,
         )
         types = [e["type"] for e in read_events(events_path(tmp_path))]
@@ -256,17 +278,17 @@ class TestObserve:
 
     def test_a_changed_value_across_runs_fires_with_was_and_now(self, two_runs, tmp_path, monkeypatch):
         conn = two_runs
-        bindir = _bindir(tmp_path, "docker")
-        pid = memory.register_probe(conn, scope="run", name="docker", command="command -v docker")
+        bindir = _bindir(tmp_path, PROBE_BIN)
+        pid = memory.register_probe(conn, scope="run", name="docker", command=PROBE_CMD)
 
         monkeypatch.setattr(safety, "agent_env", lambda base=None: _absent_env())
         memory.observe(
-            conn, events_path(tmp_path), RUN_ID, (pid, "run", "docker", "command -v docker"),
+            conn, events_path(tmp_path), RUN_ID, (pid, "run", "docker", PROBE_CMD),
             tmp_path, "/bin/sh", now=NOW,
         )
         monkeypatch.setattr(safety, "agent_env", lambda base=None: _present_env(bindir))
         memory.observe(
-            conn, events_path(tmp_path), OTHER_RUN_ID, (pid, "run", "docker", "command -v docker"),
+            conn, events_path(tmp_path), OTHER_RUN_ID, (pid, "run", "docker", PROBE_CMD),
             tmp_path, "/bin/sh", now=LATER,
         )
 
@@ -274,7 +296,7 @@ class TestObserve:
         assert len(events) == 1
         assert events[0]["data"]["probe"] == "docker"
         assert events[0]["data"]["was"] is None
-        assert events[0]["data"]["now"] == str(bindir / "docker")
+        assert events[0]["data"]["now"] == str(bindir / PROBE_BIN)
 
 
 # --- render_index_body: read-time -------------------------------------------
@@ -287,9 +309,9 @@ class TestIndex:
         assert "No probes registered." in body
 
     def test_a_probe_never_observed_renders_unobserved_with_its_command(self, conn):
-        memory.register_probe(conn, scope="run", name="docker", command="command -v docker")
+        memory.register_probe(conn, scope="run", name="docker", command=PROBE_CMD)
         body = memory.render_index_body(conn, RUN_ID)
-        assert "docker: UNOBSERVED — run: `command -v docker`" in body
+        assert f"docker: UNOBSERVED — run: `{PROBE_CMD}`" in body
 
     def test_a_prior_runs_observation_never_renders_as_this_runs_fact(
         self, two_runs, tmp_path, monkeypatch
@@ -298,19 +320,19 @@ class TestIndex:
         observation and no run 2 observation shows UNOBSERVED, never the old
         value."""
         conn = two_runs
-        bindir = _bindir(tmp_path, "docker")
+        bindir = _bindir(tmp_path, PROBE_BIN)
         monkeypatch.setattr(safety, "agent_env", lambda base=None: _present_env(bindir))
-        pid = memory.register_probe(conn, scope="run", name="docker", command="command -v docker")
+        pid = memory.register_probe(conn, scope="run", name="docker", command=PROBE_CMD)
         memory.observe(
-            conn, events_path(tmp_path), RUN_ID, (pid, "run", "docker", "command -v docker"),
+            conn, events_path(tmp_path), RUN_ID, (pid, "run", "docker", PROBE_CMD),
             tmp_path, "/bin/sh", now=NOW,
         )
         # Run 1's index shows the fact.
-        assert f"docker: {bindir / 'docker'}" in memory.render_index_body(conn, RUN_ID)
+        assert f"docker: {bindir / PROBE_BIN}" in memory.render_index_body(conn, RUN_ID)
         # Run 2 has not observed anything yet: UNOBSERVED, never run 1's value.
         body2 = memory.render_index_body(conn, OTHER_RUN_ID)
         assert "docker: UNOBSERVED" in body2
-        assert str(bindir / "docker") not in body2
+        assert str(bindir / PROBE_BIN) not in body2
 
     def test_most_specific_scope_wins_for_a_repeated_key(self, conn, tmp_path):
         memory.record_memo(
@@ -355,27 +377,27 @@ class TestDockerReplay:
         self, two_runs, tmp_path, monkeypatch
     ):
         conn = two_runs
-        pid = memory.register_probe(conn, scope="run", name="docker", command="command -v docker")
+        pid = memory.register_probe(conn, scope="run", name="docker", command=PROBE_CMD)
 
         # t0: docker is absent.
         monkeypatch.setattr(safety, "agent_env", lambda base=None: _absent_env())
         memory.observe(
-            conn, events_path(tmp_path), RUN_ID, (pid, "run", "docker", "command -v docker"),
+            conn, events_path(tmp_path), RUN_ID, (pid, "run", "docker", PROBE_CMD),
             tmp_path, "/bin/sh", now=NOW,
         )
         run1_body = memory.render_index_body(conn, RUN_ID)
         assert "docker: ABSENT" in run1_body
 
         # The binary appears.
-        bindir = _bindir(tmp_path, "docker")
+        bindir = _bindir(tmp_path, PROBE_BIN)
         monkeypatch.setattr(safety, "agent_env", lambda base=None: _present_env(bindir))
         memory.observe(
-            conn, events_path(tmp_path), OTHER_RUN_ID, (pid, "run", "docker", "command -v docker"),
+            conn, events_path(tmp_path), OTHER_RUN_ID, (pid, "run", "docker", PROBE_CMD),
             tmp_path, "/bin/sh", now=LATER,
         )
 
         run2_body = memory.render_index_body(conn, OTHER_RUN_ID)
-        assert f"docker: {bindir / 'docker'}" in run2_body
+        assert f"docker: {bindir / PROBE_BIN}" in run2_body
         # Negative control, verbatim from the design note's §6: the string
         # ABSENT must not appear for that probe in run 2's index.
         for line in run2_body.splitlines():
@@ -388,9 +410,9 @@ class TestDockerReplay:
 
 class TestRecheckAbsent:
     def test_a_present_capability_is_removed_from_the_missing_set(self, conn, tmp_path, monkeypatch):
-        bindir = _bindir(tmp_path, "docker")
+        bindir = _bindir(tmp_path, PROBE_BIN)
         monkeypatch.setattr(safety, "agent_env", lambda base=None: _present_env(bindir))
-        memory.register_probe(conn, scope="run", name="docker", command="command -v docker")
+        memory.register_probe(conn, scope="run", name="docker", command=PROBE_CMD)
         still = memory.recheck_absent(
             conn, events_path(tmp_path), RUN_ID, tmp_path, "/bin/sh", ("docker",), now=NOW
         )
@@ -398,7 +420,7 @@ class TestRecheckAbsent:
 
     def test_control_a_still_absent_capability_stays_missing(self, conn, tmp_path, monkeypatch):
         monkeypatch.setattr(safety, "agent_env", lambda base=None: _absent_env())
-        memory.register_probe(conn, scope="run", name="docker", command="command -v docker")
+        memory.register_probe(conn, scope="run", name="docker", command=PROBE_CMD)
         still = memory.recheck_absent(
             conn, events_path(tmp_path), RUN_ID, tmp_path, "/bin/sh", ("docker",), now=NOW
         )
@@ -413,9 +435,9 @@ class TestRecheckAbsent:
 
 class TestProbesContradictingAbsence:
     def test_a_probe_named_in_the_text_and_present_now_is_returned(self, conn, tmp_path, monkeypatch):
-        bindir = _bindir(tmp_path, "docker")
+        bindir = _bindir(tmp_path, PROBE_BIN)
         monkeypatch.setattr(safety, "agent_env", lambda base=None: _present_env(bindir))
-        memory.register_probe(conn, scope="run", name="docker", command="command -v docker")
+        memory.register_probe(conn, scope="run", name="docker", command=PROBE_CMD)
         found = memory.probes_contradicting_absence(
             conn, events_path(tmp_path), RUN_ID, tmp_path, "/bin/sh",
             "docker is unavailable in this environment", now=NOW,
@@ -423,9 +445,9 @@ class TestProbesContradictingAbsence:
         assert found == ("docker",)
 
     def test_control_text_naming_no_known_probe_returns_nothing(self, conn, tmp_path, monkeypatch):
-        bindir = _bindir(tmp_path, "docker")
+        bindir = _bindir(tmp_path, PROBE_BIN)
         monkeypatch.setattr(safety, "agent_env", lambda base=None: _present_env(bindir))
-        memory.register_probe(conn, scope="run", name="docker", command="command -v docker")
+        memory.register_probe(conn, scope="run", name="docker", command=PROBE_CMD)
         found = memory.probes_contradicting_absence(
             conn, events_path(tmp_path), RUN_ID, tmp_path, "/bin/sh",
             "the network endpoint is unreachable", now=NOW,
@@ -434,7 +456,7 @@ class TestProbesContradictingAbsence:
 
     def test_control_a_named_probe_still_absent_is_not_returned(self, conn, tmp_path, monkeypatch):
         monkeypatch.setattr(safety, "agent_env", lambda base=None: _absent_env())
-        memory.register_probe(conn, scope="run", name="docker", command="command -v docker")
+        memory.register_probe(conn, scope="run", name="docker", command=PROBE_CMD)
         found = memory.probes_contradicting_absence(
             conn, events_path(tmp_path), RUN_ID, tmp_path, "/bin/sh",
             "docker is unavailable in this environment", now=NOW,
@@ -501,7 +523,7 @@ def test_the_memory_index_reaches_the_delegate_executors_stdin(tmp_path):
         state="running",
         verify_commands=("test -f out.txt",),
         blocked=(),
-        memory_index="- docker: ABSENT   (probe: `command -v docker`, exit 1)",
+        memory_index=f"- docker: ABSENT   (probe: `{PROBE_CMD}`, exit 1)",
     )
     payload = assemble_payload("EXECUTE", pinned, carry="note")
     executor = DelegateExecutor(claude_bin=str(script))

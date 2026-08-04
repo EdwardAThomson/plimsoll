@@ -426,7 +426,7 @@ class TestParseAndExecuteAgree:
             (ITEM_ID, NOW),
         )
         conn.commit()
-        _, exit_code = verify.run_verify(
+        _, exit_code, _ = verify.run_verify(
             conn,
             tmp_path / ".plimsoll" / "events.jsonl",
             RUN_ID,

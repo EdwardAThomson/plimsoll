@@ -194,20 +194,26 @@ def test_pass_writes_receipt_and_ticks(repo, db):
 
 
 def test_stale_tree_sha_does_not_tick(repo, db, monkeypatch):
+    """The tree moved after the verify ran, so the verify proves nothing.
+
+    The mutation is injected where the subject of this test actually lives:
+    after `loop.run_verify` has returned, which is after the last command, its
+    control and the discard — the moment the verify window closes (SCHEMA.md
+    §1, 2026-08-04). It used to be injected one measurement earlier, inside the
+    sequence, where the harness's own bytecode is indistinguishable from it and
+    where the gate deliberately no longer looks.
+    """
     conn, path = db
     _mk_item(conn)
 
-    real = receipts.worktree_sha
-    calls = {"n": 0}
+    real = loop.run_verify
 
-    def mutate_after_first(root, scope=None):
-        sha = real(root, scope)
-        calls["n"] += 1
-        if calls["n"] == 1:  # right after the verify's receipt is bound
-            (repo / "surprise.txt").write_text("mutated\n", encoding="utf-8")
-        return sha
+    def mutate_after_the_verify(*args, **kwargs):
+        result = real(*args, **kwargs)
+        (repo / "surprise.txt").write_text("mutated\n", encoding="utf-8")
+        return result
 
-    monkeypatch.setattr(receipts, "worktree_sha", mutate_after_first)
+    monkeypatch.setattr(loop, "run_verify", mutate_after_the_verify)
 
     state = loop.run_item(conn, path, ITEM, _writes_out_txt(), repo, now=NOW)
 
@@ -220,6 +226,48 @@ def test_stale_tree_sha_does_not_tick(repo, db, monkeypatch):
     assert outcome == "failed"
     assert "tick refused (stale)" in error
     assert not [e for e in read_events(path) if e["type"] == "commit.made"]
+
+
+def test_stale_control_a_receipt_from_another_attempt_cannot_tick(repo, db):
+    """The half of the old clause that got stronger, not weaker.
+
+    The rule the verify window replaces compared each receipt to the current
+    tree, and that comparison had one hole: an attempt that changes nothing
+    leaves the tree exactly where the last one did, so a receipt earned by an
+    earlier attempt matched and could carry a tick it never earned in this one.
+    Named by identity now — a receipt is evidence for the verify that wrote it
+    and for no other — so the tree agreeing is not enough.
+
+    Driven straight at `check_gate` because the loop cannot reach this state on
+    purpose: `run_verify` re-runs every live command on every attempt.
+    """
+    conn, _ = db
+    _mk_item(conn)
+    tree = receipts.worktree_sha(repo)
+    with conn:
+        conn.execute(
+            "INSERT INTO attempt (id, item_id, seq, started_at, ended_at, outcome)"
+            " VALUES ('a_earlier00000', ?, 0, ?, ?, 'failed')",
+            (ITEM, NOW - 100, NOW - 90),
+        )
+        conn.execute(
+            "INSERT INTO receipt (id, item_id, verify_cmd_id, attempt_id, command,"
+            " exit_code, duration_ms, output_sha256, tree_sha, assertion_count,"
+            " negative_control_exit, ran_at)"
+            " VALUES ('r_earlier00000', ?, ?, 'a_earlier00000', 'test -f out.txt',"
+            " 0, 1, 'x', ?, NULL, NULL, ?)",
+            (ITEM, VID, tree, NOW - 90),
+        )
+
+    this_verify = receipts.VerifyWindow(attempt_id="a_thisone00000", closed_on=tree)
+    verdict = receipts.check_gate(conn, ITEM, tree_sha=tree, window=this_verify)
+    assert verdict.status == "stale"
+    assert "a_earlier00000" in verdict.detail
+
+    # The same row, judged with no window named: the old clause, which sees a
+    # receipt whose tree matches and admits it. Kept as the contrast, and
+    # because a caller that cannot say when its verify ran gets that reading.
+    assert receipts.check_gate(conn, ITEM, tree_sha=tree).status == "ok"
 
 
 # --- exit 2 -----------------------------------------------------------------

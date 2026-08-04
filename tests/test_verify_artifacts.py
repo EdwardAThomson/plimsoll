@@ -296,7 +296,14 @@ def test_an_item_that_declared_no_scope_is_left_exactly_as_it_was(
 # that there is no `.gitignore` to catch it.
 
 
-def _mk_multi(conn, patterns: tuple[str, ...], commands: tuple[str, ...]) -> None:
+def _mk_multi(
+    conn,
+    patterns: tuple[str, ...],
+    commands: tuple[str, ...],
+    *,
+    controls: tuple[str | None, ...] = (),
+    assertion_regex: str | None = None,
+) -> None:
     """An item with more than one verify command — the shape the gate broke on."""
     with conn:
         conn.execute(
@@ -308,9 +315,15 @@ def _mk_multi(conn, patterns: tuple[str, ...], commands: tuple[str, ...]) -> Non
         )
         for n, command in enumerate(commands):
             conn.execute(
-                "INSERT INTO verify_cmd (id, item_id, command, timeout_s)"
-                " VALUES (?, ?, ?, 60)",
-                (f"v_{n}", ITEM, command),
+                "INSERT INTO verify_cmd (id, item_id, command, timeout_s,"
+                " negative_control, assertion_regex) VALUES (?, ?, ?, 60, ?, ?)",
+                (
+                    f"v_{n}",
+                    ITEM,
+                    command,
+                    controls[n] if n < len(controls) else None,
+                    assertion_regex,
+                ),
             )
         for pattern in patterns:
             conn.execute(
@@ -413,3 +426,334 @@ def test_bytecode_control_a_tree_that_moved_for_another_reason_is_refused(
 
     assert state != "done"
     assert "tick refused (stale)" in (error or "")
+
+
+# --- the directory-scope case, which the fix above could not reach -----------
+#
+# `fix/land-phase-2` closed the case where a verify's bytecode falls *outside*
+# the item's declared scope: it is then the harness's own dropping and the
+# discard takes it out of every tree the gate reasons about. It said plainly
+# what it could not close — an item whose scope is a *directory grant* keeps
+# its own bytecode in scope, so it is not a dropping, and the tree still moves
+# between its verify commands — and left that reasoned rather than observed.
+#
+# Run `r_bb72cd6e0801` observed it. Item 10 of 11, scope `filters/` and
+# `tests/`, the last item in the queue: two verify commands, both exit 0, both
+# negative controls failing as they should, `tick refused (stale): receipt ...
+# is bound to tree 398c44226496, worktree is now def406e7852e`, twice, then
+# parked at the retry limit and `run.exhausted`. The two trees differ by nine
+# files and every one of them is a `.pyc` under `tests/__pycache__/`.
+#
+# Reconstructed below from that item's own verify strings. Two substitutions,
+# both mechanical and both named in the code: the `cd` goes to the test's repo
+# instead of the run root, and `$P` is the interpreter running this suite. One
+# omission, named for what it is: the first command's differential section,
+# which runs each filter and the coreutils binary of the same name over four
+# generated inputs and compares them byte for byte, is dropped, because
+# reproducing it would mean shipping six byte-exact coreutils reimplementations
+# in a fixture. What is kept of that command is its exit-status section,
+# verbatim, and that is the part that matters here: it runs `python -m
+# filters.<mod>` for all six modules, which is what writes `filters/__pycache__`
+# and moves the tree under the receipt that command is about to be given.
+
+
+# One line of the second command is 356 characters wide. It is reassembled
+# here instead of being wrapped in the string, because wrapping it there would
+# change the command and quoting it whole would put a line in this file that
+# no rule here allows. The bytes it produces are the run's own.
+_REQ_FILES = (
+    "filters/__init__.py",
+    "filters/__main__.py",
+    "filters/cli.py",
+    "filters/wc.py",
+    "filters/cut.py",
+    "filters/uniq.py",
+    "filters/tr.py",
+    "filters/head.py",
+    "filters/tail.py",
+    "tests/differential.py",
+    "tests/test_wc.py",
+    "tests/test_cut.py",
+    "tests/test_uniq.py",
+    "tests/test_tr.py",
+    "tests/test_head.py",
+    "tests/test_tail.py",
+    "tests/test_control.py",
+)
+_REQ_LINE = "req = [" + ", ".join(f"'{path}'" for path in _REQ_FILES) + "]"
+
+
+def _real_first_verify(root: Path, py: str) -> str:
+    """`v_317075c501db` of item `i_c58606812628`, exit-status section.
+
+    Verbatim from the run's database but for `__ROOT__` and `__PY__`, and but
+    for the differential section that stood between `P=` and `n=0`.
+    """
+    return (
+        r"""cd __ROOT__ || exit 1
+export LC_ALL=C
+P=__PY__
+n=0
+fail=0
+for m in wc cut uniq tr head tail; do
+printf 'a\n' | $P -m filters.$m > /dev/null 2>&1
+test $? -eq 0 || { echo "nonzero success exit for $m"; fail=1; }
+printf 'a\n' | $P -m filters.$m --definitely-not-a-flag > /dev/null 2>&1
+test $? -ne 0 || { echo "bad flag accepted by $m"; fail=1; }
+n=$((n+2))
+done
+echo "CHECKS $n"
+exit $fail"""
+    ).replace("__ROOT__", str(root)).replace("__PY__", py).replace("__REQ__", _REQ_LINE)
+
+
+def _real_second_verify(root: Path, py: str) -> str:
+    """`v_32a292f33eb7` of the same item, whole. Two substitutions, no cuts."""
+    return (
+        r"""cd __ROOT__ || exit 1
+P=__PY__
+$P -m compileall -q filters tests || { echo 'compileall failed'; exit 1; }
+$P - <<'PY'
+import ast
+import pathlib
+import sys
+stdlib = set(sys.stdlib_module_names)
+bad = []
+for p in list(pathlib.Path('filters').rglob('*.py')) + list(pathlib.Path('tests').rglob('*.py')):
+    tree = ast.parse(p.read_text())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split('.')[0]
+                if root not in stdlib and root not in ('filters', 'tests'):
+                    bad.append((str(p), alias.name))
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            root = node.module.split('.')[0]
+            if root not in stdlib and root not in ('filters', 'tests'):
+                bad.append((str(p), node.module))
+__REQ__
+missing = [r for r in req if not pathlib.Path(r).is_file()]
+print('NON-STDLIB:', bad)
+print('MISSING:', missing)
+print('CHECKS', len(req) + 1)
+sys.exit(1 if bad or missing else 0)
+PY"""
+    ).replace("__ROOT__", str(root)).replace("__PY__", py).replace("__REQ__", _REQ_LINE)
+
+
+def _real_second_control(root: Path, py: str) -> str:
+    """That command's negative control, verbatim but for the same two tokens.
+
+    Kept, rather than dropped as noise, because the control is a command the
+    harness runs inside the same window: a design that closed the window before
+    the last control ran would refuse the tick over the control's own bytecode,
+    which is this defect one step to the right.
+    """
+    return (
+        r"""cd __ROOT__ || exit 1
+__PY__ - <<'PY'
+import ast
+import pathlib
+import sys
+stdlib = set(sys.stdlib_module_names)
+bad = []
+for p in list(pathlib.Path('filters').rglob('*.py')) + list(pathlib.Path('tests').rglob('*.py')):
+    tree = ast.parse(p.read_text())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split('.')[0]
+                if root not in stdlib and root not in ('filters', 'tests'):
+                    bad.append((str(p), alias.name))
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            root = node.module.split('.')[0]
+            if root not in stdlib and root not in ('filters', 'tests'):
+                bad.append((str(p), node.module))
+__REQ__
+missing = [r for r in req if not pathlib.Path(r).is_file()]
+sys.exit(0 if bad or missing else 1)
+PY"""
+    ).replace("__ROOT__", str(root)).replace("__PY__", py).replace("__REQ__", _REQ_LINE)
+
+
+# The item's deliverable, as much of it as its own verify commands ask about:
+# the seventeen files the second command's `req` list requires to exist, none
+# importing anything outside the standard library. Each filter is the shape the
+# run's checklist asked for — `main(argv, stdin, stdout)` and a `__main__`
+# guard — reduced to what the kept section of the first command exercises: a
+# clean exit on a valid call, a non-zero exit on an unknown flag.
+_FILTERS = ("wc", "cut", "uniq", "tr", "head", "tail")
+
+
+def _filter_module(name: str) -> str:
+    return (
+        f'"""The {name} filter."""\n\n'
+        "import sys\n\n\n"
+        "def main(argv, stdin, stdout):\n"
+        "    for arg in argv:\n"
+        '        if arg.startswith("-"):\n'
+        f'            sys.stderr.write("{name}: unrecognized option " + arg + "\\n")\n'
+        "            return 2\n"
+        "    stdout.write(stdin.read())\n"
+        "    return 0\n\n\n"
+        'if __name__ == "__main__":\n'
+        "    sys.exit(main(sys.argv[1:], sys.stdin, sys.stdout))\n"
+    )
+
+
+def _test_module(name: str) -> str:
+    return (
+        "import io\n"
+        "import unittest\n\n"
+        f"from filters import {name}\n\n\n"
+        f"class {name.capitalize()}Test(unittest.TestCase):\n"
+        "    def test_it_copies_its_input(self):\n"
+        "        out = io.StringIO()\n"
+        f'        self.assertEqual({name}.main([], io.StringIO("a\\n"), out), 0)\n'
+        '        self.assertEqual(out.getvalue(), "a\\n")\n'
+    )
+
+
+PACKAGE_SOURCES = {
+    "filters/__init__.py": '"""Six small text filters."""\n',
+    "filters/__main__.py": (
+        "import sys\n\n"
+        "from filters.cli import main\n\n"
+        'if __name__ == "__main__":\n'
+        "    sys.exit(main(sys.argv[1:]))\n"
+    ),
+    "filters/cli.py": (
+        "import importlib\n"
+        "import sys\n\n\n"
+        "def main(argv):\n"
+        "    if not argv:\n"
+        "        return 2\n"
+        '    module = importlib.import_module("filters." + argv[0])\n'
+        "    return module.main(argv[1:], sys.stdin, sys.stdout)\n"
+    ),
+    "tests/__init__.py": "",
+    "tests/differential.py": (
+        "import io\n\n\n"
+        "def run(filter_main, text):\n"
+        '    """Run a filter over text and hand back what it wrote."""\n'
+        "    out = io.StringIO()\n"
+        "    filter_main([], io.StringIO(text), out)\n"
+        "    return out.getvalue()\n"
+    ),
+    "tests/test_control.py": (
+        "import unittest\n\n"
+        "from tests.differential import run\n\n\n"
+        "class ControlTest(unittest.TestCase):\n"
+        "    def test_a_wrong_filter_is_detected(self):\n"
+        '        wrong = lambda a, i, o: o.write("wrong")  # noqa: E731\n'
+        '        self.assertNotEqual(run(wrong, "a\\n"), "a\\n")\n'
+    ),
+    **{f"filters/{name}.py": _filter_module(name) for name in _FILTERS},
+    **{f"tests/test_{name}.py": _test_module(name) for name in _FILTERS},
+}
+
+
+def _drive_package(conn, tmp_path, repo):
+    """Item 10's shape end to end: directory scope, two of its real verifies."""
+    py = sys.executable
+    _mk_multi(
+        conn,
+        ("filters/", "tests/"),
+        (_real_first_verify(repo, py), _real_second_verify(repo, py)),
+        controls=(None, _real_second_control(repo, py)),
+        assertion_regex=r"CHECKS ([0-9]+)",
+    )
+    state = loop.run_item(
+        conn,
+        events_path(tmp_path / "state"),
+        ITEM,
+        backend=None,
+        root=repo,
+        now=NOW,
+        executor=ScriptedExecutor(writes=dict(PACKAGE_SOURCES)),
+    )
+    error = conn.execute(
+        "SELECT error FROM attempt WHERE item_id = ? ORDER BY seq DESC LIMIT 1",
+        (ITEM,),
+    ).fetchone()[0]
+    return state, error
+
+
+def _receipt_trees(conn) -> list[tuple[int, str]]:
+    return conn.execute(
+        "SELECT exit_code, tree_sha FROM receipt WHERE item_id = ? ORDER BY rowid",
+        (ITEM,),
+    ).fetchall()
+
+
+def test_a_directory_scoped_item_ticks_though_its_own_verify_moved_the_tree(
+    conn, repo, tmp_path
+):
+    """Run `r_bb72cd6e0801` item 10, which never got to be `done`.
+
+    Two verify commands out of the run's own database. The first runs
+    ``python -m filters.<mod>`` six times and leaves ``filters/__pycache__``;
+    the second runs ``compileall -q filters tests`` and leaves
+    ``tests/__pycache__`` as well. Both exit 0, and the second's negative
+    control fails as a control must. Both directories are inside the item's
+    declared scope, so neither pile is a dropping and neither is discarded, and
+    the tree the first receipt was bound to is therefore not the tree the
+    second one saw.
+
+    Before this fix the gate compared every receipt to the tree at gate time
+    and refused the first one ``stale``, and the item spent both its attempts
+    on a verify that had passed twice. The receipts still record two different
+    trees afterwards, and the assertion below insists on it: a reconstruction
+    in which the tree happened not to move would prove nothing at all.
+    """
+    state, error = _drive_package(conn, tmp_path, repo)
+
+    assert state == "done", error
+    trees = _receipt_trees(conn)
+    assert [exit_code for exit_code, _ in trees] == [0, 0]
+    assert len({tree for _, tree in trees}) == 2, "the tree held still; nothing tested"
+    # And the bytecode is in the commit, because a directory grant says it is
+    # the item's own. That is the discard rule's consequence, not this fix's,
+    # and it is pinned here so that changing it stays a decision:
+    # `test_an_item_that_declared_no_scope_is_left_exactly_as_it_was` is the
+    # same sentence read from the other end.
+    committed = _git(repo, "show", "--name-only", "--format=", "HEAD").split()
+    assert "filters/wc.py" in committed
+    assert [p for p in committed if p.endswith(".pyc")]
+
+
+def test_stale_control_an_agent_edit_after_the_verify_is_refused(
+    conn, repo, tmp_path, monkeypatch
+):
+    """The control the new rule is worth nothing without.
+
+    The same item and the same two real verify commands, with one addition: a
+    file the item genuinely owns is rewritten after `loop.run_verify` has
+    returned — after the last command, its negative control and the last
+    discard, which is the moment the verify window closes. That is what
+    SCHEMA.md §1's clause exists for: what was verified is not what is about to
+    be committed.
+
+    A change that simply stopped comparing trees would pass the test above and
+    fail this one. So would one that took the window's closing SHA at gate time
+    instead of at the close of the sequence: the edit below lands between those
+    two moments, and a gate that only ever compares a tree with itself cannot
+    see it.
+    """
+    real = loop.run_verify
+
+    def verify_then_meddle(*args, **kwargs):
+        result = real(*args, **kwargs)
+        (repo / "filters" / "wc.py").write_text(
+            "import sys\n\n\ndef main(argv, stdin, stdout):\n    return 0\n",
+            encoding="utf-8",
+        )
+        return result
+
+    monkeypatch.setattr(loop, "run_verify", verify_then_meddle)
+
+    state, error = _drive_package(conn, tmp_path, repo)
+
+    assert state != "done"
+    assert "tick refused (stale)" in (error or "")
+    assert "the verify sequence closed on tree" in (error or "")
