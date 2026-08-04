@@ -561,6 +561,46 @@ approval or a separate agent that did not do the work, since that is the only
 change that moves who is judging. That is a change to the autonomy model rather
 than to this door, which is why it is not filed here as a fix to it.
 
+## What the acceptance door still cannot tell (2026-08-04, schema v24)
+
+`plimsoll amend-acceptance` closes the correction path for a wrong acceptance
+criterion, and it inherits the half `amend-verify` left open along with the half
+it closed. The finding gate is still a substring test, the finding is still
+written by the same agent whose run the criterion is failing, and `false` is
+still a negative control that exits non-zero and proves nothing. The one thing
+this gate has that the verify gate does not is that the criterion must have
+executed at the run's ending and failed, which is a fact about the stream that
+no agent can compose out of prose. That is a real narrowing and it is not the
+judgement: it stops the door being used on a criterion nobody has evidence
+against, and it does not stop a bad correction to a criterion that genuinely did
+fail. Discrimination between a wrong check and an unmet goal is still the
+operator's, exercised by reading amendments after the fact.
+
+Narrower and still open: the recheck is all-or-nothing. `recheck_acceptance`
+executes every criterion, which is right (a verdict assembled from one fresh
+answer and fifteen remembered ones describes no moment) and which means a run
+whose criteria are a full test suite pays for the whole suite to correct one
+line. There is no per-criterion recheck and there should not be one until
+something needs it.
+
+Also outside what it can change: the criterion's text, deliberately and
+permanently; the timeout (`ACCEPTANCE_TIMEOUT_S` for both sides, not exposed);
+adding or removing a criterion; and `run.end_reason`, which is the point rather
+than a gap.
+
+The freeze baseline shipped alongside catches a different defect, and only on
+`create` runs: a criterion that was already true before the work started. On
+`adopt` and `extend` it says nothing, because passing at freeze there is the
+ordinary case, and no code distinguishes the two beyond the line `cmd_run`
+prints. A criterion that is vacuous on an adopt run is still invisible.
+
+What occasioned it, for a reader who wants the case: `r_43aca2c63ab3` built
+what it was asked for, eight of eight items and its own suite green, and was
+recorded `goal_unverified` by one criterion of sixteen whose second AST loop
+omitted the `ast.Import` branch its first loop had, so it found no imports to
+compare and reported the four modules it had failed to find. The mechanism's
+first real firing was its own defect.
+
 ## A parallel item's own DEVLOG and FINDINGS writes leave its part directory
 
 Found 2026-08-02 by the agent that fixed the surrounding defect, and left
@@ -643,6 +683,63 @@ root. What remains open is a delegate committing in the *run root* itself,
 which stage 1 makes rarer, since no executor step runs there any more, without
 making it impossible.
 
+> **2026-08-04: detected and refused, still not excluded.** `loop._foreign_commit`
+> reads HEAD at the first instruction of the land phase and compares it before
+> `commit_item`. The span is the landing, not "before PREPARE" as proposed
+> above, and there is no path scope: for the whole of that span the run root
+> belongs to one item, serially by construction and in a batch because
+> `LandingOrder` is holding it while siblings work in detached worktrees whose
+> commits move their own HEAD. Asked only when `item_scope is None`, which is
+> exactly when the commit is a whole-tree `git add -A`. Two things this section
+> has wrong: a soft reset would not have absorbed unreviewed *content*
+> (`commit_item` stages `-A` and the receipt reads the working tree, so it
+> moves work in history, not into the commit), and stage 1's "rarer without
+> being impossible" understates it, since `_land_phase` hands the COMMIT step
+> the run root on every item and on the delegate path that step owns a full
+> tool loop there.
+>
+> **Same day, second pass.** A moved HEAD is now two findings, not one.
+> Additive (the old HEAD is still an ancestor) is an attribution problem: the
+> tree is what the verify passed and the receipt is honest, but `commit_item`
+> stages what the intruder left, so the record under-reports.
+> `run.on_foreign_commit` (v25) chooses between failing the item and correcting
+> the record, and defaults to correcting it, because the only measurement of
+> how often this happens is six of six on pre-stage-1 code with a COMMIT step
+> nobody meant to give tools. An ancestry break is not a setting: a commit an
+> already-earned receipt cites can stop being reachable, so it halts on every
+> value, and `repo.head_still_reaches` asks git rather than inferring it from
+> `commits_after` being empty, which it is both for a HEAD that moved backwards
+> and one that did not move.
+>
+> Still open, and the reason this section is not closed: this detects, it does
+> not exclude, and it sees nothing a step *wrote* in the run root without
+> committing it. See "COMMIT has no tools on one path and every tool on the
+> other" below.
+
+## COMMIT has no tools on one path and every tool on the other
+
+Found 2026-08-04, while building the detection above. Not fixed.
+
+`step_tools.STEP_TOOLS["COMMIT"]` is the empty tuple, and it is consulted only
+by `step.py`, the harness-owned loop. `executor.DelegateExecutor.run_step`
+builds one argv for all three steps, with `--permission-mode` set to bypass and
+no tool restriction of any kind, so `step_tools` is not consulted on that path
+at all. A delegate's COMMIT session has the whole filesystem in the run root,
+after the gate has already been earned.
+
+`loop.py`'s comment at that call site says "It has no tools today, so nothing
+was being lost", which is true of the path that was not observed failing and
+false of the one that was: every observation in the section above came from a
+delegate run. The comment is the load-bearing assumption in the paragraph that
+argues COMMIT is safe to hand the run root, so correcting it in place is worth
+more than a wording fix.
+
+Two consequences, and only the first is detected. It can commit, which
+`loop._foreign_commit` now sees. It can also **write**, and no receipt covers
+those writes, because `receipts.check_gate` ran before the session started: the
+tick attests to the tree as it stood at the gate, and `commit_item` stages
+whatever the tree holds afterwards. The quiet half of the same hole.
+
 ## A parallel item's verify droppings are still reported as escapes
 
 `loop._verify_artifacts` (2026-08-02) discards a verify's out-of-scope
@@ -675,6 +772,15 @@ all if the item parks instead of retrying.
 
 Cheap to fix and worth doing before the next long serial run: the operation
 already exists and the only question is where it is called.
+
+> **Closed 2026-08-03 at `3f35ee6`, before this section was next read.** The
+> rollback moved to `loop._roll_back_landing` and is called from `run_item`'s
+> `finally` on the serial path and from `_deferred_landing`'s on the gated one,
+> so it is one function on both. `tests/test_commit_integrity.py` reconstructs
+> the corruption and its control removes the rollback to watch it arrive,
+> because a regression test whose subject cannot be made to fail has stopped
+> watching. Noted 2026-08-04: the paragraph above was already stale when
+> `ROADMAP.md` item 2 was written the same day it was fixed.
 
 ## `verify.suspect` can fire on two landing conflicts and blame a verify that never ran
 

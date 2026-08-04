@@ -73,6 +73,31 @@ attribute one item's work to another without saying so.
   `LATER.md`, "The delegate commits, and nothing can stop it", for what would
   close it and why the obvious check is unsafe under concurrency.
 
+> **Done, 2026-08-04, with one item split out.** The first bullet was already
+> closed when this was written: `3f35ee6` moved the rollback to
+> `loop._roll_back_landing` and calls it from the serial path's `finally` as
+> well as the gated one, on 2026-08-03, the same day this file was written.
+> `tests/test_commit_integrity.py` now measures it rather than assuming it.
+>
+> The second is detected, not excluded. `loop._foreign_commit` compares HEAD
+> across the landing, an interval over which the run root belongs to one item
+> on both paths, which is why it needs no path scope. A moved HEAD turned out
+> to be two findings: an additive commit leaves the tree the verify passed, so
+> the receipt is honest and only the record under-reports, and
+> `run.on_foreign_commit` (schema v25) chooses between failing the item and
+> correcting the record. It defaults to correcting, because the only
+> measurement of the rate is six of six on pre-stage-1 code. An ancestry break
+> is not a setting: a commit an earned receipt cites can stop being reachable,
+> so it halts on every value.
+>
+> Split out and open, and the reason the second bullet is not closed:
+> `step_tools` gives COMMIT no tools and is consulted only by the loop
+> executor, while the delegate's argv carries no tool restriction at all, so a
+> delegate COMMIT session holds every tool in the run root after the gate has
+> been earned. It can commit, which is now seen, and it can write, which no
+> receipt covers. Filed in `LATER.md` as "COMMIT has no tools on one path and
+> every tool on the other".
+
 ## 3. A run ends for a reason that is true
 
 > **Done, 2026-08-03.** All three closed. `interpret.run_acceptance` executes
