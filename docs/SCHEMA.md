@@ -456,6 +456,55 @@ the receipt is stale, so the tick is not carried. This and the negative control
 are the two things `[Goose]`'s `SuccessCheck::Shell` does not do (§15), and they
 are the whole of what is new here.
 
+> **Amendment, 2026-08-04 (the verify window).** The two paragraphs above stand
+> except for four words. "`tree_sha` equal to the current worktree SHA" is now
+> **`tree_sha` earned in the verify window that the gate is closing, and that
+> window's closing SHA equal to the current worktree SHA**. No column changes
+> and no migration is needed; `receipt.attempt_id` already names the window,
+> because one attempt runs the item's verify sequence exactly once.
+>
+> The window opens when the first `verify_cmd` of an attempt starts and closes
+> when the last one's output has been measured and the harness's own droppings
+> discarded. Its closing SHA is the `tree_sha` of the last receipt written in
+> it. Two things are then asked at the gate: every command's latest receipt
+> carries this attempt's id, and the closing SHA equals the tree now.
+>
+> **What was wrong with the old clause.** It required a verify *sequence* to
+> leave the tree exactly as it found it, and no multi-command sequence can
+> promise that — the first command moves the tree and the second one measures
+> the result. Run `r_bb72cd6e0801` item 10, scope `filters/` and `tests/`:
+> command 1 ran `python -m filters.<mod>` over six modules and left
+> `filters/__pycache__/*.pyc`; command 2 ran `compileall -q filters tests` and
+> added `tests/__pycache__/*.pyc`. Every command exited 0, every negative
+> control failed as it should, the two trees differ by nine bytecode blobs and
+> nothing else (`398c44226496` → `def406e7852e`), and the item was refused
+> `stale` twice and parked at its retry limit with the run's last item unbuilt.
+> `r_b03a05f4933d` lost six of six items the same way, and the discard added
+> for it (SPEC.md §16's amendment of 2026-08-02) cannot reach this case: the
+> bytecode is *inside* the item's declared scope, where the harness's only rule
+> for telling a dropping from a deliverable says to leave it alone.
+>
+> **What the clause protects, restated.** Not that nothing changed while the
+> verify ran — that the verify ran against the tree that is about to be
+> committed. Everything that moves inside the window was written by a command
+> the harness itself ran, the item's diff being already applied and its agent's
+> session over, so it is either a deliverable the commit carries or a dropping
+> already swept. Everything that moves after the window closed was written by
+> something else, and is refused exactly as before. The harness never asks
+> *what* a verify wrote, which would be the filename blacklist §1's discard
+> rule refuses; it asks *when* its own commands were running.
+>
+> **What this gives up.** An earlier command's receipt is no longer compared to
+> any tree. A change made during the window by something that is not a verify
+> command — an agent's background process outliving its EXECUTE step — is
+> therefore no longer caught here. It was only ever caught by accident, it is
+> indistinguishable from bytecode by anything the harness can measure, and the
+> price of catching it was refusing every honest multi-command verify.
+>
+> **What it gains.** A receipt from an *earlier* attempt can no longer tick an
+> item, which the old clause permitted whenever the tree happened to be back
+> where that receipt left it.
+
 **Assertion-count drop is an anomaly, not a pass.** If the latest receipt's
 `assertion_count` is lower than the previous receipt for the same
 `verify_cmd_id`, halt the item. Fractal's `npm test` ran 8 of 21 and stayed
@@ -534,6 +583,78 @@ CREATE TABLE assumption (                -- ASSUMPTIONS.md is a rendering
 > checklist tables and none fires on `devlog`, and a foreign key into the frozen
 > `item` table is a read of it, not a write to it, so an entry is recorded
 > against a frozen item exactly as `finding` and `assumption` rows already are.
+
+> **Amendment, 2026-08-04 (`probe` / `observation` / `memo`, schema v22).** The
+> two tables above and `devlog` are joined by three more, `SPEC.md` §6's
+> memory store, per `notes/memory-design.md`.
+>
+> ```sql
+> CREATE TABLE probe (                    -- volatile: the re-derivation
+>   id       TEXT PRIMARY KEY,
+>   scope    TEXT NOT NULL CHECK (scope IN ('global','project','run')),
+>   name     TEXT NOT NULL,
+>   command  TEXT NOT NULL,               -- re-derives the fact
+>   UNIQUE (scope, name)
+> );
+>
+> CREATE TABLE observation (              -- append-only, one per probe per run
+>   id          TEXT PRIMARY KEY,
+>   probe_id    TEXT NOT NULL REFERENCES probe(id),
+>   run_id      TEXT NOT NULL REFERENCES run(id),
+>   value       TEXT,                     -- NULL = absent, which is a fact
+>   exit_code   INTEGER NOT NULL,
+>   observed_at INTEGER NOT NULL
+> );
+>
+> CREATE TABLE memo (                     -- durable: decisions, conventions
+>   id          TEXT PRIMARY KEY,
+>   scope       TEXT NOT NULL CHECK (scope IN ('global','project','run')),
+>   kind        TEXT NOT NULL CHECK (kind IN ('decision','convention','architecture')),
+>   key         TEXT NOT NULL,
+>   body        TEXT NOT NULL,
+>   evidence    TEXT NOT NULL,            -- no claim without one (finding's pattern)
+>   obtained_by TEXT NOT NULL,            -- the route; what established this
+>   rejected    TEXT,                     -- NOT NULL in practice on kind='decision'
+>   run_id      TEXT NOT NULL REFERENCES run(id),
+>   item_id     TEXT REFERENCES item(id),
+>   recorded_at INTEGER NOT NULL,
+>   UNIQUE (scope, key)
+> );
+> ```
+>
+> `probe` is the durable object and `observation` its append-only readings —
+> the same ownership inversion `capacity.Capacity.pinned` and
+> `interpret.run_acceptance` already ship, generalised to a third fact class.
+> `evidence`/`obtained_by` on `memo` are not in the design note's original
+> DDL; they were added deliberately (operator decision,
+> `notes/memory-design.md` §9.3), matching `finding`'s pattern exactly, so
+> that no step can write free text into a memory it will later be handed
+> without the same route to its evidence a finding requires.
+>
+> The columns are disjoint by construction, which is the whole defence
+> against the shape that cost fractal $77: `probe` has `command` and no
+> `body`; `memo` has `body` and no `command`. A claim needing both — *"docker
+> is absent, so do not try to install it"* — cannot be stored as one row.
+>
+> Neither table is a checklist table, so this follows `devlog`'s freeze
+> argument above rather than `item_assembly`'s: every freeze trigger fires on
+> `item`, `item_dep`, `item_scope`, `verify_cmd` or `attempt`, none of them
+> names `probe`, `observation` or `memo`, and a foreign key from
+> `observation`/`memo` into `run` or `item` is a read of an already-frozen (or,
+> for `memo.item_id`, optionally absent) row rather than a write to it. So no
+> freeze trigger guards these three tables, by the same construction `devlog`
+> and `plan.refused` argue from, not by omission.
+>
+> The event registry gains `memory.contradicted` in the same migration (§3's
+> own amendment), which does need the event-table rebuild these three
+> `CREATE TABLE`s alone do not.
+>
+> `memo` is reachable through `plimsoll memo` only (`plimsoll/cli.py`),
+> mirroring `finding`'s delegate-path-only reachability: a loop-executor step
+> holds `read_file`/`write_file` and nothing that writes a memo
+> (`plimsoll/step_tools.py`). `probe`/`observation` are written by the harness
+> itself — `plimsoll/environment.py`'s facts at run start, and the re-probe
+> call sites `SPEC.md` §6's amendment names — never by a step directly.
 
 `finding.evidence` and `obtained_by` are `NOT NULL` on purpose. An inquiry item
 verifies that the work happened, so a claim with no recorded route to its
@@ -890,6 +1011,7 @@ from "I stopped receiving" is the failure P6 names.
 | `watcher.heartbeat` | pid | watcher liveness; its absence is an alert |
 | `verify.suspect` | reason, error | every attempt failed identically — the *verify* may be the culprit, not the work |
 | `acceptance.ran` | criterion, command, exit_code, ran, shell, ran_at, output_tail, output_truncated | one of the run's acceptance criteria executed at its ending, pass or fail |
+| `memory.contradicted` | probe, was, now | this run's observation of a probe differs from the newest prior observation of it |
 
 > **Amendment, 2026-08-03 (the run's ending is earned).** Three rows change
 > together, and the rows above are left as they stood.
@@ -929,6 +1051,49 @@ from "I stopped receiving" is the failure P6 names.
 > already has one `acceptance.ran` for each. The key is absent from an ending
 > that is not a verdict on the goal: an operator's `stop` executes no criteria
 > and claims nothing about them.
+
+> **Amendment, 2026-08-04 (the memory store, schema v22).** `memory.contradicted`
+> is new and is the row above the previous amendment; §1 gains three tables in
+> the same migration (`probe`, `observation`, `memo` — see §1's own amendment).
+> Fired by `plimsoll.memory.observe` whenever an `observation` it is about to
+> write differs from the newest `observation` of the same `probe` already
+> recorded in this database, which may belong to an earlier `run` row:
+> `state.db` is rooted in the target repository, and a second `plimsoll run`
+> invoked against the same directory shares it rather than starting a fresh
+> one. An unchanged reading emits nothing — the event is a difference, not a
+> heartbeat — which is the negative control notes/memory-design.md's own
+> 2026-08-04 re-grounding flagged as the one thing its worked-up proof list
+> left unwritten.
+>
+> Two call sites feed it (SPEC.md §6's re-probe-at-consequence rule, operator
+> decision on notes/memory-design.md §9.5/9.7, narrowed from the design note's
+> original three to the two the tree can actually reach): the toolchain
+> preflight's park decision (`plimsoll/loop.py`, before an item is parked on a
+> missing binary) and the `plimsoll finding` CLI path's `ruled_out` gate
+> (`plimsoll/cli.py`, before an environmental obstruction is recorded — refused
+> outright rather than merely flagged, if the re-probe finds the named
+> capability present). Both, and the mandatory first-step-of-every-run probe of
+> `plimsoll/environment.py`'s facts (`plimsoll/cli.py`'s `cmd_run`, alongside
+> `_commit_preamble`), run under `run.verify_shell` (schema v20) — the same
+> resolved-once-per-run shell a step's verify commands execute under, per the
+> operator's resolution of notes/memory-design.md §9.9.
+>
+> Rides no existing type. The alternative — a key on `plan.frozen` the way
+> open-run growth rides it, or on `item.state_changed` the way a landing
+> failure does — was rejected: unlike those two, a contradiction is not a
+> variant reading of an event that already exists for another reason, it is
+> its own alerting condition with no natural host, and §3 rule 1 below is what
+> a design without one would violate.
+>
+> **Deliberately not done, both recorded as open questions rather than silent
+> gaps** (notes/memory-design.md's 2026-08-04 amendment to its own §9.10/9.11).
+> No `finding` is auto-minted when this fires — `amend.py`'s door exists now,
+> but a contradicted probe is not by itself an established finding, and which
+> `assumption`/`memo` rows cited the contradicted probe is not tracked, so
+> there is nothing yet to *point* a repair at even if one were wanted. And
+> nothing renders this event under `progress` yet — an operator sees it in
+> `.plimsoll/events.jsonl` and nowhere else, which is a gap this build leaves
+> open rather than one it closes silently.
 
 > **Amendment, 2026-08-02 (open-run growth).** `plan.frozen` also carries
 > `growth` on an open run: `{round, added, statements, ledger_size}`, written by

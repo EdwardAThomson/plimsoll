@@ -160,6 +160,31 @@ cached negative capability is the expensive kind: it does not stop a run, it
 quietly redirects it into workarounds, and every workaround looks like diligence
 in the log.
 
+> **Amendment, 2026-08-04.** Built (schema v22; see `docs/DIVERGENCES.md` D12 and
+> `notes/memory-design.md`'s dated amendment for the full account), uncommitted
+> at the time of writing. `SPEC.md` §6's four mechanisms all exist: the
+> durable/volatile split (`probe`/`observation`/`memo`, `plimsoll/memory.py`),
+> the probe carried by every volatile entry, re-probe at the first step of
+> every run (`cli.cmd_run`, alongside `_commit_preamble`) plus at two of the
+> design note's three consequence points (the toolchain preflight's park
+> decision and `plimsoll finding`'s `ruled_out` gate — the third, a mid-run
+> `assumption` writer, does not exist to attach to), and the `[Gemini CLI]`
+> hierarchy with an index in `plimsoll/payload.py`'s pinned set reaching both
+> executors.
+>
+> What this item does **not** close, so a future reader does not have to
+> rediscover it by reading code: `memory.contradicted` fires and is not
+> rendered anywhere under `progress`; nothing auto-repairs work built on a
+> contradicted probe, by design ("flag, do not repair," and there is not yet a
+> citation edge from `assumption`/`memo` to the `probe` that justified them to
+> repair *from*); `safety.py`'s masked-secret rules are not applied to probe
+> output (a judged trade-off, not an oversight — see the build's own report);
+> and the store's reach across separate `plimsoll run` invocations depends on
+> them sharing one `state.db`, which is true today because both live under the
+> same `.plimsoll/` but is not a documented guarantee anywhere else in the
+> tree. Each of those is now a candidate roadmap item in its own right rather
+> than folded into this one's "done".
+
 ---
 
 ## Dispatching

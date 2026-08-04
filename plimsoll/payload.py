@@ -20,7 +20,7 @@ import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
-from plimsoll import assembly, isolation, receipts
+from plimsoll import assembly, isolation, memory, receipts
 from plimsoll.db import LIVE_VERIFY_SQL
 from plimsoll.findings import fence_for
 from plimsoll.loop_errors import UnknownStep
@@ -153,6 +153,17 @@ class PinnedContext:
     # here so `_dispatch_tool` can refuse a write the item's commit would
     # silently drop.
     part_scope: str = ""
+    # SPEC.md §6's index (schema v22, notes/memory-design.md §4.3/§9.13):
+    # durable memos in scope plus this run's probe observations, rendered by
+    # `memory.render_index_body`. Pinned rather than condensable — the design
+    # note's §9.13 open question, resolved by the operator: an unobserved
+    # probe must never quietly age out of what a step sees and re-render as
+    # "no answer", because that is R1 (the record went stale) reopened one
+    # layer up. Reaches the delegate path through the same route every other
+    # pinned field does: `StepPayload.render()` is the whole of what
+    # `DelegateExecutor` sends on stdin (`plimsoll/executor.py`), so a field
+    # rendered here needs no second route to reach it.
+    memory_index: str = ""
     # ``(document, fragment path)`` for every document this item declared it
     # contributes to (schema v19, PARALLEL-BUILD.md stage 4).
     #
@@ -205,6 +216,7 @@ class StepPayload:
             f"## Current item\n{self.pinned.item_id} "
             f"[{self.pinned.state}] — {self.pinned.statement}\n\n"
             f"## Verify\n{verify}\n\n"
+            f"{self._memory_block()}"
             f"{self._assembles_block()}"
             f"{self._prior_attempt_block()}"
             f"## Open blocked items (do not re-attempt)\n{blocked}\n\n"
@@ -257,6 +269,20 @@ class StepPayload:
             "gets committed. Reading git — `git status`, `git log`, `git "
             "diff` — is fine and often useful.\n\n"
         )
+
+    def _memory_block(self) -> str:
+        """SPEC.md §6's index: what this run knows, and what it has re-checked.
+
+        Empty when nothing is pinned (``memory_index == ""``, the default
+        every pre-v22 construction site keeps), so a payload built without a
+        database read — a unit test's hand-built `PinnedContext`, or a step
+        payload assembled before the memory store existed — renders exactly
+        as it always did. `memory.render_index_body` is what fills this in
+        `_pinned` below.
+        """
+        if not self.pinned.memory_index:
+            return ""
+        return f"## Memory\n{self.pinned.memory_index}\n\n"
 
     def _assembles_block(self) -> str:
         """Where this item's contribution to a shared document actually goes.
@@ -650,6 +676,7 @@ def _pinned(
         mode=mode,
         run_root=str(root) if root is not None else "",
         prior_attempt=prior_attempt,
+        memory_index=memory.render_index_body(conn, run_id),
         # The write door for a parallel item (see `PinnedContext.part_scope`).
         # Read per step rather than passed down from `run_item` so every
         # payload constructed here carries it, including the COMMIT payload,

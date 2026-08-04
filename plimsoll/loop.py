@@ -42,8 +42,8 @@ safety envelope, not model garbage.
 
 Ticks are receipt-gated (core-plan #12): every verify execution writes a
 receipt (``plimsoll.receipts``), and ``_tick`` runs only behind a
-``check_gate`` verdict of ``ok`` — exit 0 with a current ``tree_sha`` and,
-where defined, a failing negative control. Exit 2 routes to
+``check_gate`` verdict of ``ok`` — exit 0 against the tree the verify sequence
+closed on and, where defined, a failing negative control. Exit 2 routes to
 ``blocked(sticky)`` without failing (SPEC.md §3 on-verify rule 1); an
 assertion-count drop or a passing control halts the item sticky, because a
 retry would just re-run the same lying verify.
@@ -97,6 +97,7 @@ from plimsoll import (
     blocked,  # noqa: F401 — re-export
     bounds,
     isolation,
+    memory,
     queue,
     receipts,
     repo,
@@ -180,6 +181,7 @@ from plimsoll.verify import (
     _run_shell,  # noqa: F401 — re-export
     _text,  # noqa: F401 — re-export
     run_verify,
+    shell_for_run,
 )
 
 if TYPE_CHECKING:
@@ -320,10 +322,20 @@ def _verify_artifacts(
     six items of that run exited 0 on every command and were refused ``stale``.
     Neither placement of a single call can fix that; what fixes it is calling
     this *before* each measurement (`verify.run_verify` takes it as ``tidy``)
-    and once more before the gate. Then every SHA in play is the same tree —
-    the one without the harness's droppings — and this can no longer expire
-    anything, because nothing it removes was ever inside a SHA that was
-    recorded.
+    and once more before the gate. Then every SHA in play is a tree without
+    the harness's droppings in it, and this can no longer expire anything,
+    because nothing it removes was ever inside a SHA that was recorded.
+
+    **What this cannot reach, and where that is now handled** (2026-08-04).
+    A dropping *inside* the declared scope is not a dropping — a directory
+    grant such as ``filters/`` covers the item's own bytecode — so the two
+    SHAs above are still two different trees whenever the scope is a
+    directory and the verify imports what it tests. Run ``r_bb72cd6e0801``
+    item 10 is that shape, and it was refused ``stale`` with every command at
+    exit 0, which is the same defect this docstring describes surviving the
+    fix that was written for it. Nothing here changed to close it: the gate
+    stopped requiring the tree to hold still *during* a verify sequence and
+    now measures the tree the sequence closed on (`receipts.check_gate`).
 
     Idempotent by construction and safe to call repeatedly: it names the files
     that are on disk now and are not in ``before``, so a second call over a
@@ -584,6 +596,29 @@ def run_item(
         )
     ]
     absent = toolchain.missing_binaries(verify_commands, root)
+    if absent:
+        # SPEC.md §6's re-probe-at-consequence rule, first site (operator
+        # decision, notes/memory-design.md §9.5): before an absence is spent
+        # on a park, re-check every name that has a registered probe through
+        # the memory store's registry and this run's own verify shell, rather
+        # than trusting the `shutil.which` reading above unrecorded.
+        # `missing_binaries` was already fresh (no cache, so R1 is not the bug
+        # here); what this adds is that a capability which appeared since run
+        # start is caught here rather than parking the item anyway, and the
+        # reading is recorded either way — an `observation`, and a
+        # `memory.contradicted` event if it flipped since this probe was last
+        # read. A name with no registered probe is left exactly as
+        # `missing_binaries` found it, since there is nothing more
+        # authoritative here to ask.
+        absent = memory.recheck_absent(
+            conn,
+            path,
+            run_id,
+            root,
+            shell_for_run(conn, run_id),
+            absent,
+            now=beat_now(),
+        )
     if absent:
         queue.start_verifying(
             conn,
@@ -1150,7 +1185,7 @@ def _land_phase(
     # ran at", and under the frozen run-level ``now`` every receipt in a run
     # carried the instant the run started. The orderings that read this column
     # already tie-break on rowid, so a real clock can only sharpen them.
-    command, exit_code = run_verify(
+    command, exit_code, window = run_verify(
         conn, path, att.run_id, item_id, att.attempt, root, now=att.beat_now(),
         item_scope=item_scope, tidy=tidy,
     )
@@ -1195,8 +1230,19 @@ def _land_phase(
     # taken under the same rule as every SHA it is compared against, rather
     # than relying on the last thing `run_verify` happened to do.
     tidy()
+    # ``window`` is the verify sequence that just closed: the receipts
+    # `run_verify` wrote above and no others, and the tree it left. Without it
+    # the gate compares every receipt to the tree it happened to see, which
+    # refuses any sequence whose own first command moved the tree — the whole
+    # of `r_bb72cd6e0801` item 10. With it, the comparison is between the tree
+    # the sequence ended on and the tree about to be committed, and the span
+    # between those two is where an edit by anything other than a verify
+    # command shows up. See `receipts.check_gate`.
     verdict = receipts.check_gate(
-        conn, item_id, tree_sha=receipts.worktree_sha(root, item_scope)
+        conn,
+        item_id,
+        tree_sha=receipts.worktree_sha(root, item_scope),
+        window=window,
     )
     if verdict.status in ("drop", "control_passed"):
         # The verify itself is lying; a retry re-runs the same lie. Halt.
