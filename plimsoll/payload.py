@@ -344,7 +344,8 @@ class StepPayload:
         """What the last attempt of this item did, for the attempt repeating it.
 
         Empty on a first attempt (``prior_attempt is None``) and empty for
-        COMMIT. COMMIT has no tools, runs only after the verify has passed,
+        COMMIT. COMMIT is declared with no tools on both executor paths
+        (`step_tools.delegate_tool_argv`), runs only after the verify has passed,
         and summarizes work that is about to be committed: a failure it can
         neither act on nor undo would only invite the commit body to
         editorialise about the item's history, and every line here is

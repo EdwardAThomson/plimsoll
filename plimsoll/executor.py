@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from plimsoll import bounds, loop, safety
+from plimsoll import bounds, loop, safety, step_tools
 from plimsoll.loop import StepPayload, StepResult
 from plimsoll.turn import Backend, Usage
 
@@ -190,6 +190,15 @@ class DelegateExecutor:
             "--model",
             self.model,
         ]
+        # The one thing the per-step tool table says that survives the crossing
+        # into the CLI's vocabulary: a step declaring no tools gets none
+        # (`step_tools.delegate_tool_argv`, which carries the whole argument).
+        # This is a tool *set*, not a permission rule, so the bypass above does
+        # not reach past it. Until this line the table two modules away was
+        # consulted only by the harness-owned loop, and COMMIT (the step
+        # `loop._land_phase` runs in the run root, after the receipt gate has
+        # passed) arrived here holding every tool the CLI has.
+        argv += step_tools.delegate_tool_argv(payload.step)
         session = self.sessions.get(item_id)
         if session is not None:
             argv += ["--resume", session]
