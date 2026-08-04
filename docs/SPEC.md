@@ -855,6 +855,85 @@ eleven hours.
   semantic / importance weighting is a research project; a build loop needs
   correctness, not recall tuning.
 
+> **Amendment, 2026-08-04 (schema v22; the memory store is built).** This
+> section stood untouched from 2026-07-28 until now, on a deliberate recorded
+> decision (`docs/DIVERGENCES.md` D12): the spec was right and the code was
+> behind, so nothing here was amended while nothing existed to describe.
+> `notes/memory-design.md` worked the design up against this section on
+> 2026-07-29 and re-grounded it on 2026-08-04; what follows is that note's
+> proposed §5 amendments, filed as written, plus the read-time placement its
+> own re-grounding left open and the operator then resolved.
+>
+> **No fact is served from an observation this run did not take.**
+> Observations are kept append-only, as evidence: the history of what a probe
+> read across runs is worth keeping, and the contradiction check below needs
+> the previous value. But a probe with no observation *this run* renders
+> `UNOBSERVED — run: <command>`, never its last known value. This is what
+> closes the frozen-document failure mode the assessment traced: the document
+> a step reads stops being a place a fact can go stale in, because it is
+> re-rendered from an observation taken this run rather than carried over from
+> whichever run last wrote it.
+>
+> **`memo` and `probe` have disjoint columns.** A `probe` row carries a
+> `command` and no `body`; a `memo` row carries a `body` and no `command`. A
+> capability claim welded to an instruction — *"docker is absent, so do not
+> try to install it,"* the exact shape of fractal's $77 mistake — cannot be
+> stored as one row. It has to be split into a probe and a memo, and the
+> volatile half then falls under the re-probe rule automatically. Enforced at
+> the schema (neither table has the other's column) and, in `plimsoll/memory.py`,
+> at the writer functions themselves: `register_probe` takes no `body`
+> argument and `record_memo` takes no `command` argument, so passing one
+> raises before either function's body runs.
+>
+> **Probes re-run at the first step of every run, and before the loop parks an
+> item on a missing capability.** The design note's original third bullet
+> named three consequence points (a park, a mid-run assumption, a `ruled_out`
+> finding); building against the tree found only two of the three reachable.
+> There is no mid-run writer of an `assumption` row to attach a re-probe to —
+> `record_assumption` has exactly one caller, INTERPRET, which runs before any
+> item exists — so that bullet is dropped rather than built against nothing.
+> The two that shipped: `plimsoll/loop.py`'s toolchain preflight re-probes
+> every name it is about to park on, through the probe registry and the run's
+> own `verify_shell`, before spending the park; and `plimsoll finding`'s
+> `--ruled-out` path re-probes every registered capability its
+> claim/evidence/obstruction names, refusing the write outright if a named
+> capability now probes present, rather than recording the claim and flagging
+> it afterwards. Both are exercised end to end, including the negative
+> control that matters most — a capability still absent at the park decision
+> must still park — in `tests/test_memory_wiring.py`.
+>
+> **TTL is declined, explicitly rather than by omission.** A TTL is a bet on
+> how fast the world changes; fractal's world changed in eleven hours against
+> an implicit bet of "never," and any TTL short enough to have caught that
+> would be short enough to be noise on everything else. No column, constant or
+> policy anywhere in schema v22 expires an observation by age. An observation
+> is not trusted because it re-derives at the moment of consequence, not
+> because it is young.
+>
+> **Where the index lives, resolved.** The index — durable memos in scope plus
+> this run's probe observations — is in `plimsoll/payload.py`'s **pinned**
+> set, not the condensable one: `PinnedContext.memory_index`, re-billed on
+> every step exactly as the goal and the verify commands are, because a step
+> that cannot see whether a capability is present is a step re-litigating
+> fractal's mistake from inside the harness rather than outside it. It renders
+> into `MEMORY.md`, a new file under the same provenance-stamp discipline
+> `FINDINGS.md` and `DEVLOG.md` already use (`plimsoll/memory.py`,
+> `write_memory_index`) — never into this document's own `## Environment`,
+> which stays exactly as written, historical and unfrozen-vs-frozen in the
+> opposite sense: it is what INTERPRET and PLAN were told at minute zero, and
+> the memory index is what every step is told from then on. Both executor
+> paths receive it identically, because it reaches a step through
+> `StepPayload.render()`, the one rendered text both `LoopExecutor` and
+> `DelegateExecutor` send — there is no second route to build or forget.
+>
+> **What is deliberately not built.** `memory.contradicted` (schema v22, see
+> `docs/SCHEMA.md` §3) flags a changed observation; it does not mint a
+> `finding` or repair anything built on the old value, per the note's original
+> "flag, do not repair" recommendation. Which `assumption`/`memo` rows cited a
+> given probe is not tracked, so there is nothing yet to point a repair at
+> even were one wanted. Neither gap is silent: both are open items in
+> `docs/ROADMAP.md` and in `notes/memory-design.md`'s dated amendment.
+
 ---
 
 ## 7. Observability — build it first, not last

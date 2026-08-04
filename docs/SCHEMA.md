@@ -535,6 +535,78 @@ CREATE TABLE assumption (                -- ASSUMPTIONS.md is a rendering
 > `item` table is a read of it, not a write to it, so an entry is recorded
 > against a frozen item exactly as `finding` and `assumption` rows already are.
 
+> **Amendment, 2026-08-04 (`probe` / `observation` / `memo`, schema v22).** The
+> two tables above and `devlog` are joined by three more, `SPEC.md` §6's
+> memory store, per `notes/memory-design.md`.
+>
+> ```sql
+> CREATE TABLE probe (                    -- volatile: the re-derivation
+>   id       TEXT PRIMARY KEY,
+>   scope    TEXT NOT NULL CHECK (scope IN ('global','project','run')),
+>   name     TEXT NOT NULL,
+>   command  TEXT NOT NULL,               -- re-derives the fact
+>   UNIQUE (scope, name)
+> );
+>
+> CREATE TABLE observation (              -- append-only, one per probe per run
+>   id          TEXT PRIMARY KEY,
+>   probe_id    TEXT NOT NULL REFERENCES probe(id),
+>   run_id      TEXT NOT NULL REFERENCES run(id),
+>   value       TEXT,                     -- NULL = absent, which is a fact
+>   exit_code   INTEGER NOT NULL,
+>   observed_at INTEGER NOT NULL
+> );
+>
+> CREATE TABLE memo (                     -- durable: decisions, conventions
+>   id          TEXT PRIMARY KEY,
+>   scope       TEXT NOT NULL CHECK (scope IN ('global','project','run')),
+>   kind        TEXT NOT NULL CHECK (kind IN ('decision','convention','architecture')),
+>   key         TEXT NOT NULL,
+>   body        TEXT NOT NULL,
+>   evidence    TEXT NOT NULL,            -- no claim without one (finding's pattern)
+>   obtained_by TEXT NOT NULL,            -- the route; what established this
+>   rejected    TEXT,                     -- NOT NULL in practice on kind='decision'
+>   run_id      TEXT NOT NULL REFERENCES run(id),
+>   item_id     TEXT REFERENCES item(id),
+>   recorded_at INTEGER NOT NULL,
+>   UNIQUE (scope, key)
+> );
+> ```
+>
+> `probe` is the durable object and `observation` its append-only readings —
+> the same ownership inversion `capacity.Capacity.pinned` and
+> `interpret.run_acceptance` already ship, generalised to a third fact class.
+> `evidence`/`obtained_by` on `memo` are not in the design note's original
+> DDL; they were added deliberately (operator decision,
+> `notes/memory-design.md` §9.3), matching `finding`'s pattern exactly, so
+> that no step can write free text into a memory it will later be handed
+> without the same route to its evidence a finding requires.
+>
+> The columns are disjoint by construction, which is the whole defence
+> against the shape that cost fractal $77: `probe` has `command` and no
+> `body`; `memo` has `body` and no `command`. A claim needing both — *"docker
+> is absent, so do not try to install it"* — cannot be stored as one row.
+>
+> Neither table is a checklist table, so this follows `devlog`'s freeze
+> argument above rather than `item_assembly`'s: every freeze trigger fires on
+> `item`, `item_dep`, `item_scope`, `verify_cmd` or `attempt`, none of them
+> names `probe`, `observation` or `memo`, and a foreign key from
+> `observation`/`memo` into `run` or `item` is a read of an already-frozen (or,
+> for `memo.item_id`, optionally absent) row rather than a write to it. So no
+> freeze trigger guards these three tables, by the same construction `devlog`
+> and `plan.refused` argue from, not by omission.
+>
+> The event registry gains `memory.contradicted` in the same migration (§3's
+> own amendment), which does need the event-table rebuild these three
+> `CREATE TABLE`s alone do not.
+>
+> `memo` is reachable through `plimsoll memo` only (`plimsoll/cli.py`),
+> mirroring `finding`'s delegate-path-only reachability: a loop-executor step
+> holds `read_file`/`write_file` and nothing that writes a memo
+> (`plimsoll/step_tools.py`). `probe`/`observation` are written by the harness
+> itself — `plimsoll/environment.py`'s facts at run start, and the re-probe
+> call sites `SPEC.md` §6's amendment names — never by a step directly.
+
 `finding.evidence` and `obtained_by` are `NOT NULL` on purpose. An inquiry item
 verifies that the work happened, so a claim with no recorded route to its
 evidence is precisely the thing the schema should refuse to store.
@@ -890,6 +962,7 @@ from "I stopped receiving" is the failure P6 names.
 | `watcher.heartbeat` | pid | watcher liveness; its absence is an alert |
 | `verify.suspect` | reason, error | every attempt failed identically — the *verify* may be the culprit, not the work |
 | `acceptance.ran` | criterion, command, exit_code, ran, shell, ran_at, output_tail, output_truncated | one of the run's acceptance criteria executed at its ending, pass or fail |
+| `memory.contradicted` | probe, was, now | this run's observation of a probe differs from the newest prior observation of it |
 
 > **Amendment, 2026-08-03 (the run's ending is earned).** Three rows change
 > together, and the rows above are left as they stood.
@@ -929,6 +1002,49 @@ from "I stopped receiving" is the failure P6 names.
 > already has one `acceptance.ran` for each. The key is absent from an ending
 > that is not a verdict on the goal: an operator's `stop` executes no criteria
 > and claims nothing about them.
+
+> **Amendment, 2026-08-04 (the memory store, schema v22).** `memory.contradicted`
+> is new and is the row above the previous amendment; §1 gains three tables in
+> the same migration (`probe`, `observation`, `memo` — see §1's own amendment).
+> Fired by `plimsoll.memory.observe` whenever an `observation` it is about to
+> write differs from the newest `observation` of the same `probe` already
+> recorded in this database, which may belong to an earlier `run` row:
+> `state.db` is rooted in the target repository, and a second `plimsoll run`
+> invoked against the same directory shares it rather than starting a fresh
+> one. An unchanged reading emits nothing — the event is a difference, not a
+> heartbeat — which is the negative control notes/memory-design.md's own
+> 2026-08-04 re-grounding flagged as the one thing its worked-up proof list
+> left unwritten.
+>
+> Two call sites feed it (SPEC.md §6's re-probe-at-consequence rule, operator
+> decision on notes/memory-design.md §9.5/9.7, narrowed from the design note's
+> original three to the two the tree can actually reach): the toolchain
+> preflight's park decision (`plimsoll/loop.py`, before an item is parked on a
+> missing binary) and the `plimsoll finding` CLI path's `ruled_out` gate
+> (`plimsoll/cli.py`, before an environmental obstruction is recorded — refused
+> outright rather than merely flagged, if the re-probe finds the named
+> capability present). Both, and the mandatory first-step-of-every-run probe of
+> `plimsoll/environment.py`'s facts (`plimsoll/cli.py`'s `cmd_run`, alongside
+> `_commit_preamble`), run under `run.verify_shell` (schema v20) — the same
+> resolved-once-per-run shell a step's verify commands execute under, per the
+> operator's resolution of notes/memory-design.md §9.9.
+>
+> Rides no existing type. The alternative — a key on `plan.frozen` the way
+> open-run growth rides it, or on `item.state_changed` the way a landing
+> failure does — was rejected: unlike those two, a contradiction is not a
+> variant reading of an event that already exists for another reason, it is
+> its own alerting condition with no natural host, and §3 rule 1 below is what
+> a design without one would violate.
+>
+> **Deliberately not done, both recorded as open questions rather than silent
+> gaps** (notes/memory-design.md's 2026-08-04 amendment to its own §9.10/9.11).
+> No `finding` is auto-minted when this fires — `amend.py`'s door exists now,
+> but a contradicted probe is not by itself an established finding, and which
+> `assumption`/`memo` rows cited the contradicted probe is not tracked, so
+> there is nothing yet to *point* a repair at even if one were wanted. And
+> nothing renders this event under `progress` yet — an operator sees it in
+> `.plimsoll/events.jsonl` and nowhere else, which is a gap this build leaves
+> open rather than one it closes silently.
 
 > **Amendment, 2026-08-02 (open-run growth).** `plan.frozen` also carries
 > `growth` on an open run: `{round, added, statements, ledger_size}`, written by

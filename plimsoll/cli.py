@@ -37,7 +37,18 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from plimsoll import amend, bounds, detached, lifecycle, loop, presets, queue, safety, watcher
+from plimsoll import (
+    amend,
+    bounds,
+    detached,
+    lifecycle,
+    loop,
+    memory,
+    presets,
+    queue,
+    safety,
+    watcher,
+)
 from plimsoll import environment as env_probe
 from plimsoll import verify as verify_shell
 from plimsoll.db import open_db
@@ -464,6 +475,19 @@ def cmd_run(args: argparse.Namespace) -> int:
         ).fetchone()[0]
         print(f"plan: {count} item(s), frozen", flush=True)
 
+        # SPEC.md §6's mandatory first-step-of-every-run re-probe (operator
+        # decision, notes/memory-design.md §9's resolution): every
+        # environment.py fact becomes a `probe` row and this run's reading of
+        # it becomes an `observation`, before anything is committed. Alongside
+        # `_commit_preamble` rather than inside `interpret`/`plan` above,
+        # because those two ask INTERPRET and PLAN what the environment says,
+        # while this is the harness's own durable record of it — and it runs
+        # under `shell`, the same recorded `run.verify_shell` PLAN was told
+        # about, per the operator's resolution that probe commands share it.
+        memory.observe_environment(conn, events_path(root), run_id, root, shell, now=now)
+        memory.write_memory_index(conn, run_id, root=root, generated_at=generated_at)
+        print(f"memory: environment probed and recorded; {memory.MEMORY_FILENAME} written", flush=True)
+
         _commit_preamble(root, run_id)
         print("Read SPEC.md and ASSUMPTIONS.md now — a misread prompt is the one", flush=True)
         print("failure the rest of the machinery cannot catch.\n", flush=True)
@@ -763,6 +787,33 @@ def cmd_finding(args: argparse.Namespace) -> int:
                     f"no item {args.item!r} in run {run['id']}; --item must name"
                     " an item this run planned"
                 )
+        if args.status == "ruled_out":
+            # SPEC.md §6's re-probe-at-consequence rule, second site (operator
+            # decision, notes/memory-design.md §9.7): before an environmental
+            # obstruction is recorded as a dead end, re-probe every registered
+            # capability the claim/evidence/obstruction names. This is the
+            # exact write fractal's $77 was spent building around — an
+            # absence believed after the world had already changed — caught
+            # at the CLI boundary an agent actually reaches, not merely
+            # flagged after the row exists.
+            contradicted = memory.probes_contradicting_absence(
+                conn,
+                events_path(root),
+                run["id"],
+                root,
+                verify_shell.shell_for_run(conn, run["id"]),
+                f"{args.claim}\n{args.evidence}\n{args.obstruction or ''}",
+                now=int(time.time()),
+            )
+            if contradicted:
+                raise CliError(
+                    f"refused: {', '.join(contradicted)} re-probed present just"
+                    " now, so ruling this out on an environmental obstruction"
+                    " would record exactly the belief SPEC.md §6 exists to keep"
+                    " out of durable storage. Re-check before ruling out — the"
+                    " capability this claim names is here now, even if it was"
+                    " not when the obstruction was first hit"
+                )
         try:
             fid = record_finding(
                 conn,
@@ -789,6 +840,69 @@ def cmd_finding(args: argparse.Namespace) -> int:
 
     print(f"recorded {fid} ({args.status}) against run {run_id}")
     print(f"{root / FINDINGS_FILENAME} regenerated; see: plimsoll progress {root}")
+    return 0
+
+
+def cmd_memo(args: argparse.Namespace) -> int:
+    """Record one durable memo against the latest run: `memory`'s way in.
+
+    Mirrors `cmd_finding` for the reason `plimsoll finding` and
+    `plimsoll amend-verify` are subcommands at all: the delegate executor owns
+    its own tool loop and gets no tool definitions from us, so a shell command
+    is the one channel both executors can reach. Operator decision
+    (notes/memory-design.md §9.3/9.4): this is the *only* write surface for
+    `memo` in this version — `step_tools.py` grows no write tool, so a
+    harness-owned loop step cannot write a memo at all, the same asymmetry
+    `finding` already has against the delegate path.
+
+    Validation is `memory.record_memo`'s, not repeated here: it already
+    refuses an unknown scope/kind and an empty key/body/evidence/obtained_by,
+    and a duplicate `(scope, key)`. Those refusals are caught and re-raised as
+    `CliError`, so the agent reads the same sentence the library raises.
+    """
+    root = Path(args.directory).expanduser().resolve()
+    _require_state(root)
+    conn = open_db(root)
+    try:
+        run = _latest_open_run(conn)
+        if args.item is not None:
+            owner = conn.execute(
+                "SELECT run_id FROM item WHERE id = ?", (args.item,)
+            ).fetchone()
+            if owner is None or owner["run_id"] != run["id"]:
+                raise CliError(
+                    f"no item {args.item!r} in run {run['id']}; --item must name"
+                    " an item this run planned"
+                )
+        try:
+            mid = memory.record_memo(
+                conn,
+                events_path(root),
+                run["id"],
+                scope=args.scope,
+                kind=args.kind,
+                key=args.key,
+                body=args.body,
+                evidence=args.evidence,
+                obtained_by=args.obtained_by,
+                rejected=args.rejected,
+                item_id=args.item,
+                recorded_at=int(time.time()),
+            )
+            memory.write_memory_index(
+                conn,
+                run["id"],
+                root=root,
+                generated_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            )
+        except (memory.MemoryError, RefusingHumanOverwrite) as exc:
+            raise CliError(str(exc)) from exc
+        run_id = run["id"]
+    finally:
+        conn.close()
+
+    print(f"recorded {mid} ({args.scope}:{args.key}) against run {run_id}")
+    print(f"{root / memory.MEMORY_FILENAME} regenerated; see: plimsoll progress {root}")
     return 0
 
 
@@ -1121,6 +1235,56 @@ def build_parser() -> argparse.ArgumentParser:
         " without this, a correction reads as a second, contradictory result",
     )
     find.set_defaults(func=cmd_finding)
+
+    memo = sub.add_parser(
+        "memo",
+        help="record a durable decision, convention or architecture note",
+        description="Record one memo against this directory's latest run"
+        " (SPEC.md §6, notes/memory-design.md). A memo is the durable half of"
+        " the memory store — decisions, conventions, architecture, cited"
+        " rather than re-derived — and it carries the same evidence"
+        " discipline `plimsoll finding` does: no memo without a route to its"
+        " evidence, because a step that could write free text into a memory"
+        " it will later be handed could talk itself into a false belief and"
+        " then cite it. A memo must NOT carry a probe command — that is what"
+        " `probe`/`observation` are for, and the two are deliberately"
+        " unmixable: a capability claim welded to an instruction is exactly"
+        " what cost fractal $77.",
+    )
+    memo.add_argument("directory", help="the run's root")
+    memo.add_argument(
+        "--scope",
+        required=True,
+        choices=("global", "project", "run"),
+        help="SPEC.md §6's hierarchy; most specific wins at read time",
+    )
+    memo.add_argument(
+        "--kind",
+        required=True,
+        choices=("decision", "convention", "architecture"),
+    )
+    memo.add_argument("--key", required=True, help="unique within (scope, key)")
+    memo.add_argument("--body", required=True, help="what is being remembered")
+    memo.add_argument(
+        "--evidence",
+        required=True,
+        help="what makes the memo true (command output, a receipt, a finding id)",
+    )
+    memo.add_argument(
+        "--obtained-by",
+        required=True,
+        help="the route: which item, command or verification produced it",
+    )
+    memo.add_argument(
+        "--rejected",
+        default=None,
+        help="kind=decision: what was chosen against. Not required, but a"
+        " decision without one is a weaker record",
+    )
+    memo.add_argument(
+        "--item", default=None, help="optional: the item id this came out of"
+    )
+    memo.set_defaults(func=cmd_memo)
 
     amd = sub.add_parser(
         "amend-verify",

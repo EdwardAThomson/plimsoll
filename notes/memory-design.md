@@ -976,3 +976,138 @@ Each says which claim above it comes from.
     that survives an `adopt` run, costs no schema version, and is the smallest
     thing that makes §3's finding actionable. It is not a memory store and does
     not close D12. It may be the right first commit anyway.
+
+---
+
+## 10. Built, 2026-08-04
+
+D12 was built the same day as the re-grounding above, against the operator's
+resolution of §9's open questions. This section records what actually landed,
+where it deviates from §4's DDL and from the operator's brief, and which of
+§9's questions are still genuinely open — following this note's own
+convention of a dated, appended record rather than an edit to what came
+before. Nothing above this line was changed to make it agree with what
+follows.
+
+**What shipped.** Schema v22: `probe`, `observation`, `memo`
+(`plimsoll/db.py`), `memory.contradicted` added to `EVENT_TYPES` with its own
+event-table rebuild. `plimsoll/environment.py`'s facts become `probe` rows and
+this run's `observation` of them, at the mandatory first-step-of-every-run
+point (`cli.cmd_run`, alongside `_commit_preamble`). Two re-probe call sites:
+the toolchain preflight's park decision (`plimsoll/loop.py`'s `run_item`) and
+`plimsoll finding`'s `--ruled-out` gate (`plimsoll/cli.py`'s `cmd_finding`,
+which *refuses the write outright* rather than merely flagging it afterwards
+when a named capability re-probes present — narrower and stronger than "flag,
+do not repair," and deliberately so, since this is a write that has not
+happened yet rather than a stored claim being corrected). `plimsoll memo`, a
+new CLI subcommand mirroring `plimsoll finding`'s reachability exactly, the
+only write surface for `memo` in this version. The index
+(`plimsoll/memory.py`'s `render_index_body`) in `plimsoll/payload.py`'s pinned
+set, reaching both `LoopExecutor` and `DelegateExecutor` through the one
+`StepPayload.render()` route, and rendered into a new stamped `MEMORY.md`
+under the same provenance discipline `FINDINGS.md`/`DEVLOG.md` use.
+`memory.contradicted` fires with `{probe, was, now}` when this run's
+observation differs from the newest prior observation of the same probe
+recorded in the database, and stays silent on an unchanged value.
+
+**Deviations from §4's DDL, and why.**
+
+1. **`memo` gained `evidence TEXT NOT NULL` and `obtained_by TEXT NOT NULL`.**
+   This was already flagged as likely in §2's amendment and resolved by the
+   operator per §9.3 before the build started, so it is a deviation from the
+   note's original DDL and not from the operator's brief.
+2. **The disjoint-columns rule (§4.2) is enforced twice, not once.** The
+   schema still makes `probe`/`memo` unable to hold each other's field, exactly
+   as designed. What is new is that `plimsoll/memory.py`'s two writer
+   functions, `register_probe` and `record_memo`, do not accept the other
+   table's field as a parameter at all — passing one raises `TypeError` from
+   the call itself, before either function's body runs, rather than from a
+   validation branch inside it. This was a judgement call, not a request: the
+   operator's brief asked for the DB-level trigger/CHECK "ideally," conceded
+   "use your judgement on cost/benefit," and the schema's own column
+   disjointness already *is* the DB-level gate — SQLite refuses an INSERT
+   naming a column that does not exist. Mirroring it in the function
+   signatures was judged cheap and in-keeping (`docs/PARALLEL-BUILD.md`'s
+   testing standard wants a control that is *executed*, and a `TypeError` from
+   a real call is exactly that) against inventing a second, generic writer API
+   this codebase does not otherwise have (`finding`/`assumption`/`devlog` all
+   have their own typed `record_*` functions, never a shared one taking
+   arbitrary kwargs). No new SQL trigger was written; the schema comment in
+   `plimsoll/db.py`'s v22 migration says so and says why.
+3. **No `state.db`-external store.** §9.1/9.2 asked whether the scope axis
+   should be per-repository instead of global/project/run, and whether — if
+   per-repository — such a store needs a new location outside any one run
+   root. The operator's brief resolved the first question (global/project/run,
+   not per-repository) but the build surfaced something neither §9 nor the
+   brief stated explicitly: `state.db` already lives under the target
+   repository's `.plimsoll/`, and nothing stops a second `plimsoll run`
+   invocation against the same directory from sharing it — `cmd_run` inserts a
+   fresh `run` row into whatever database `open_db(root)` finds, and does not
+   require the directory to be new. So `scope='global'`/`scope='project'`
+   memos and probes already persist across repeated invocations of `plimsoll
+   run` against one directory, for free, with no second store built — a
+   'run'-scoped row is filtered to the current `run_id` at read time
+   (`render_index_body`), the other two are not filtered by run at all. This
+   is real cross-run persistence, and it is also narrower than "per
+   repository" sounds: it depends on the operator re-using the same run root
+   rather than on any registry keyed by the repository's identity (a path, a
+   remote URL, anything), and nothing in the tree documents this as a
+   guarantee rather than an accident of where `state.db` happens to sit. Worth
+   a naming pass and a documented guarantee in a future pass, not a rebuild.
+
+**§9 questions, resolved during the build beyond what the operator's brief
+already settled.**
+
+- **§9.5/9.6/9.7 (which re-probe sites).** The operator's brief already
+  narrowed this to "the toolchain preflight generalised" plus a
+  `plimsoll finding` gate, and dropped the assumption-writer bullet outright.
+  Built exactly that; nothing further to resolve.
+- **§9.9 (which shell).** Resolved as specified: every probe command executes
+  under `run.verify_shell`, read back through `verify.shell_for_run` exactly
+  as an item's own verify commands are, never re-resolved. `safety.py`'s
+  masked-secret rules are **not** applied to probe output — this was flagged
+  in the brief as a real fork ("if it would require real new plumbing, leave
+  it as a noted gap"), and it does: `safety.is_masked_path`/`sandboxed_argv`
+  are keyed to a worktree path and a tool call's `path` argument, and a probe
+  command is neither — it is an arbitrary shell string (`command -v docker`,
+  `uname -sr`) with no file path to mask relative to. Applying the mechanism
+  would mean either masking the whole probe output blind (defeating the
+  point of an observation, which is to be read) or writing new plumbing to
+  detect when a probe command touches `.env`, which the brief explicitly
+  said to leave as a gap rather than invent. **Left as a gap, recorded rather
+  than silently skipped**, and it is a real one: a probe command an agent
+  writes into `probe.command` (there is no such write path today, since
+  `probe` rows come only from `environment.py` and the harness itself, but
+  nothing in the schema prevents one from being added later) could in
+  principle read a masked secret's contents into an `observation.value`,
+  which is then rendered into every subsequent step's pinned context. Not
+  reachable today; worth closing before any future change adds a
+  probe-writing surface.
+
+**§9 questions still genuinely open**, unresolved by the operator's brief and
+not resolved by anything the build needed to decide:
+
+- **§9.11.** May a contradicted probe mint a `finding` through `amend.py`'s
+  door? Still open — the build shipped "flag, do not repair" per the
+  operator's instruction, and the door's existence still does not answer
+  whether it *should* be walked automatically.
+- **§9.12.** Where should a contradiction surface for an operator? Still
+  open and now sharper: `memory.contradicted` is in the event stream and
+  nowhere else. Neither of `progress`'s two renderings reads it.
+- **§9.8.** What does a re-probe cost per park decision, and is there a
+  retention policy? Still open. The build's two re-probe sites each run at
+  most one shell command per named capability (bounded by how many binaries
+  a verify names, or how many registered probe names appear in a finding's
+  text), so the cost is small at today's scale — but nothing bounds how many
+  `probe` rows can accumulate in one `state.db` over many runs, and
+  `render_index_body` reads every one of them on every payload assembly.
+- **A question the build itself surfaces, not in §9.** Multiple `plimsoll
+  run` invocations sharing one `state.db` (see deviation 3 above) means a
+  `probe` row registered by one run's environment scan can be *updated* by a
+  later run's scan of a different machine, if the same directory is ever
+  driven from two different hosts — `register_probe`'s upsert has no host
+  identity in it. Nothing in this build's test suite exercises that case, and
+  nothing in the schema records which host or process wrote a `probe` row's
+  current `command`. Whether that matters depends entirely on whether
+  `plimsoll run` is ever pointed at the same directory from two machines,
+  which nothing today prevents and nothing today expects.

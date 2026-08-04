@@ -97,6 +97,7 @@ from plimsoll import (
     blocked,  # noqa: F401 — re-export
     bounds,
     isolation,
+    memory,
     queue,
     receipts,
     repo,
@@ -180,6 +181,7 @@ from plimsoll.verify import (
     _run_shell,  # noqa: F401 — re-export
     _text,  # noqa: F401 — re-export
     run_verify,
+    shell_for_run,
 )
 
 if TYPE_CHECKING:
@@ -584,6 +586,29 @@ def run_item(
         )
     ]
     absent = toolchain.missing_binaries(verify_commands, root)
+    if absent:
+        # SPEC.md §6's re-probe-at-consequence rule, first site (operator
+        # decision, notes/memory-design.md §9.5): before an absence is spent
+        # on a park, re-check every name that has a registered probe through
+        # the memory store's registry and this run's own verify shell, rather
+        # than trusting the `shutil.which` reading above unrecorded.
+        # `missing_binaries` was already fresh (no cache, so R1 is not the bug
+        # here); what this adds is that a capability which appeared since run
+        # start is caught here rather than parking the item anyway, and the
+        # reading is recorded either way — an `observation`, and a
+        # `memory.contradicted` event if it flipped since this probe was last
+        # read. A name with no registered probe is left exactly as
+        # `missing_binaries` found it, since there is nothing more
+        # authoritative here to ask.
+        absent = memory.recheck_absent(
+            conn,
+            path,
+            run_id,
+            root,
+            shell_for_run(conn, run_id),
+            absent,
+            now=beat_now(),
+        )
     if absent:
         queue.start_verifying(
             conn,

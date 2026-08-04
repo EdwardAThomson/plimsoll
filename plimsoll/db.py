@@ -28,7 +28,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 21
+SCHEMA_VERSION = 22
 
 STATE_DIR = ".plimsoll"
 # Run roots created before the tool was named carry `.harness/`. They are read
@@ -247,6 +247,24 @@ EVENT_TYPES: tuple[str, ...] = (
     # can be read back, and an aggregate in the ending would lose which
     # criterion failed and what it printed.
     "acceptance.ran",
+    # v22. SPEC.md §6's memory store (notes/memory-design.md §4.5). Fired when
+    # this run's observation of a probe differs from the newest prior
+    # observation of it recorded in this database — which may belong to an
+    # earlier `run` row, since `state.db` is rooted in the target repository
+    # and a second `plimsoll run` against the same directory shares it. Not
+    # folded onto an existing type: the alternative (a key on `verify.ran` or
+    # `run.started`, the way `plan.frozen` absorbed open-run growth) has no
+    # host that is not already read as meaning something else, and
+    # `docs/SCHEMA.md`'s §3 rule 1 — "every alerting condition has an event" —
+    # makes this the one condition in the whole design that exists to be seen:
+    # it is the 12:38Z moment fractal's belief went false, wearing this
+    # project's own serial numbers. Payload is ``{probe, was, now}`` per the
+    # design note; an unchanged value emits nothing, so the event is not
+    # merely always-on. Flag only — no `finding` is auto-minted from this, per
+    # the note's "flag, do not repair" recommendation (see the v22 migration
+    # comment below for why that still holds now that `amend.py`'s door
+    # exists).
+    "memory.contradicted",
 )
 
 _EVENT_TYPE_SQL = ", ".join(f"'{t}'" for t in EVENT_TYPES)
@@ -851,6 +869,113 @@ PRAGMA foreign_keys = ON;
 """
 )
 
+# Schema v22: SPEC.md §6's memory store, notes/memory-design.md's design,
+# staged per DESIGN-DEBT.md's "the probe pass before retrieval" recommendation
+# — this migration is the probe pass's tables; payload/retrieval wiring is
+# code, not schema, and lands in `plimsoll/payload.py` and `plimsoll/memory.py`.
+#
+# Three tables, and the durable/volatile split is enforced by construction
+# rather than by validation (§4.2, "make the wrong thing unrepresentable
+# rather than detected" — the same move `finding.evidence NOT NULL` and
+# `emit_spec`'s `required: ["fact", "probe"]` already make, and the reason
+# fractal's failure is unrepresentable here): `probe` carries `command` and no
+# `body`; `memo` carries `body` and no `command`. A statement needing both —
+# "docker is absent, so do not try to install it", the $77 fractal spent —
+# cannot be stored as one row; it has to be split into a probe and a memo, and
+# the volatile half then falls under the re-probe rule automatically.
+#
+# `probe` is the durable object (§4.1's ownership inversion): the *command* is
+# what stays true, because a command that re-derives a fact keeps working when
+# the fact changes. `observation` is a dated reading of one, append-only —
+# valid for the run that took it and never promoted to a belief about now.
+# This is the third instance of that inversion in the tree, not the first:
+# `capacity.Capacity.pinned` (memory/CPU, `run.started`) and
+# `interpret.run_acceptance` (the goal's own criteria, `acceptance.ran`) both
+# already ship "the probe travels with the value, and the value is not read as
+# an input" — see notes/memory-design.md's 2026-08-04 amendment to its own §2.
+#
+# `memo` carries `evidence TEXT NOT NULL` and `obtained_by TEXT NOT NULL`,
+# which the design note's original §4.1 DDL did not have. Operator decision
+# (notes/memory-design.md §9.3): a step that can append free text to a memory
+# it will later be handed can talk itself into a false belief and then cite
+# it, so a memo needs the same route to its evidence `finding` already has.
+# `memo` is written through `plimsoll memo` only (`plimsoll/cli.py`), mirroring
+# `finding`'s delegate-path-only reachability (`plimsoll/step_tools.py` grows
+# no write tool in this version) — the same asymmetry `finding` already has,
+# recorded rather than closed.
+#
+# Neither table is a checklist table, so this follows `devlog`'s freeze
+# argument (v18) rather than `item_assembly`'s (v19), and the argument is
+# structural rather than empirical, the same way v17 and v18 both had to make
+# it: every freeze trigger fires on `item`, `item_dep`, `item_scope`,
+# `verify_cmd` or `attempt` and none of them names `probe`, `observation` or
+# `memo`. A foreign key from `observation`/`memo` into `run` or `item` is a
+# read of a row that is either frozen already or, for `memo.item_id`,
+# optionally absent — never a write that could unfreeze anything. So no freeze
+# trigger is added for these three tables, by the same construction v18 and
+# v17 argue from, not by omission. (`item_assembly` needed its own three
+# triggers because it *is* part of the frozen checklist, declared by PLAN;
+# none of these three tables are.)
+#
+# The registry admits ``memory.contradicted``, so the event table needs v5's
+# rebuild for the CHECK to accept it (same shape as v8, v9, v12, v17 and v21):
+# the three tables above need no such rebuild themselves — a pure
+# ``CREATE TABLE``, v18's pattern — but the event type their existence makes
+# possible does, because SQLite cannot ALTER a CHECK. Reused as ``_DDL_V8``
+# below for the same reason v12/v17 reused it: ``_EVENT_TYPE_SQL`` is
+# interpolated from the current ``EVENT_TYPES`` tuple at module load, which by
+# then already carries ``memory.contradicted``.
+#
+# Two things this migration deliberately does not do, both operator decisions
+# recorded in notes/memory-design.md's 2026-08-04 amendments rather than
+# silently declined: no `finding` is auto-minted when `memory.contradicted`
+# fires (§4.5's "flag, do not repair" still holds — `amend.py`'s door exists
+# now, but a contradicted probe still is not a finding, and which of a run's
+# `assumption`/`memo` rows cited the contradicted probe is not tracked, so
+# there is nothing here yet to *point* an automatic repair at even if one were
+# wanted); and no TTL column exists anywhere in this schema (§4.4, declined
+# explicitly — "a TTL is a bet on how fast the world changes", and fractal's
+# world changed in eleven hours against an implicit bet of "never").
+_DDL_V22 = (
+    """
+CREATE TABLE probe (                    -- volatile: the re-derivation
+  id       TEXT PRIMARY KEY,
+  scope    TEXT NOT NULL CHECK (scope IN ('global','project','run')),
+  name     TEXT NOT NULL,
+  command  TEXT NOT NULL,               -- re-derives the fact
+  UNIQUE (scope, name)
+);
+
+CREATE TABLE observation (              -- append-only, one per probe per run
+  id          TEXT PRIMARY KEY,
+  probe_id    TEXT NOT NULL REFERENCES probe(id),
+  run_id      TEXT NOT NULL REFERENCES run(id),
+  value       TEXT,                     -- NULL = absent, which is a fact
+  exit_code   INTEGER NOT NULL,
+  observed_at INTEGER NOT NULL
+);
+CREATE INDEX idx_observation_probe_id ON observation(probe_id);
+CREATE INDEX idx_observation_run_id ON observation(run_id);
+
+CREATE TABLE memo (                     -- durable: decisions, conventions
+  id          TEXT PRIMARY KEY,
+  scope       TEXT NOT NULL CHECK (scope IN ('global','project','run')),
+  kind        TEXT NOT NULL CHECK (kind IN ('decision','convention','architecture')),
+  key         TEXT NOT NULL,
+  body        TEXT NOT NULL,
+  evidence    TEXT NOT NULL,            -- no claim without one (finding's pattern)
+  obtained_by TEXT NOT NULL,            -- the route; what established this
+  rejected    TEXT,                     -- NOT NULL in practice on kind='decision'
+  run_id      TEXT NOT NULL REFERENCES run(id),
+  item_id     TEXT REFERENCES item(id),
+  recorded_at INTEGER NOT NULL,
+  UNIQUE (scope, key)
+);
+CREATE INDEX idx_memo_run_id ON memo(run_id);
+"""
+    + _DDL_V8
+)
+
 _MIGRATIONS: dict[int, str] = {
     1: _DDL_V1,
     2: _DDL_V2,
@@ -873,6 +998,7 @@ _MIGRATIONS: dict[int, str] = {
     19: _DDL_V19,
     20: _DDL_V20,
     21: _DDL_V21,
+    22: _DDL_V22,
 }
 
 TABLES = (
