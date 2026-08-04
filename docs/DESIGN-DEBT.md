@@ -1194,6 +1194,9 @@ undocumented database edit.
 **What plimsoll does today**
 
 Nothing. There is no memory module among the thirty-nine files in `plimsoll/`,
+*(Correction, 2026-08-04: 47 files now, and `db.py` creates twelve tables since
+`devlog` at v18 and `item_assembly` at v19. Neither holds memory, so the claim
+stands and only its counts had decayed.)*
 and no memory table in the schema — `plimsoll/db.py:3` enumerates what the
 data model holds:
 
@@ -1290,7 +1293,7 @@ need — which is why it belongs in the same piece of work rather than after it.
 > failure §6 was written for, and neither of those two does.
 >
 > Re-checked against this tree today rather than carried over: `plimsoll/db.py`
-> creates ten tables and none of them holds memory, and
+> creates ten tables and none of them holds memory, and *(see the correction above for the count)*
 > `plimsoll/environment.py:16` says in the module's own words that it "holds no
 > cache at all" and that "The durable/volatile *store* is still unbuilt", which
 > is the volatile half of §6 satisfied by remembering nothing.
