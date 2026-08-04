@@ -163,6 +163,17 @@ and it is the only automated evidence this project has.
 - **A growth turn's cost is recorded nowhere**, so `bounds.ceiling_observed`
   cannot see it. Not new: INTERPRET's and PLAN's usage go nowhere either.
   Needs a column.
+
+  > **Closed, 2026-08-04 (schema v23).** Turned out to need an event, not a
+  > column: `plan.consider_growth`'s billed `Turn.send()` call is recorded by
+  > a new `growth.turn` event on every path that reaches it (grown or
+  > declined), never on the refusals that precede it (nothing spent, nothing
+  > to record). `bounds.run_spend_usd` now sums it alongside
+  > `attempt.cost_usd`, so the ceiling sees it. `docs/SCHEMA.md` §3 carries
+  > the row and the design reasoning (why not `plan.frozen`: most of what
+  > this records is a call that did not grow the frontier, and that event's
+  > name asserts a freeze happened). INTERPRET's and PLAN's own usage is
+  > still nowhere, unchanged, and still not this bullet's problem to close.
 - **`WORKER_MEMORY_MB` is still a guess.** It now says so in the data
   (`worker_memory_measured: false` rides in every run's pinned capacity), which
   is honest but not closed. Closing it means sampling a delegate step's whole

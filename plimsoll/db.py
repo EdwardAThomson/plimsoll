@@ -28,7 +28,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 22
+SCHEMA_VERSION = 23
 
 STATE_DIR = ".plimsoll"
 # Run roots created before the tool was named carry `.harness/`. They are read
@@ -265,6 +265,21 @@ EVENT_TYPES: tuple[str, ...] = (
     # comment below for why that still holds now that `amend.py`'s door
     # exists).
     "memory.contradicted",
+    # v23. `plan.consider_growth` makes a real, billed model call
+    # (`Turn.send()`) every growth round, and until now the cost went nowhere:
+    # `bounds.run_spend_usd` sums `attempt.cost_usd` only, so a growth turn's
+    # spend was invisible to SPEC.md §5's own dollar ceiling. Not folded onto
+    # `plan.frozen`, on the same ground `memory.contradicted` gave for
+    # declining a host on an existing type: most of what this needs to record
+    # is a call that did *not* grow the frontier (no `emit_growth` call,
+    # `goal_reached`, a restated item, `grow_frontier` refusing the proposal),
+    # and `plan.frozen` asserts a freeze happened, which none of those did.
+    # Riding it there would mean emitting an event whose name is false on most
+    # of the paths that spend money. Fired once per model call `consider_growth`
+    # makes (never for the refusals that precede the call, which spend
+    # nothing), carrying ``{round, cost_usd, model, grew, reason}``.
+    # `bounds.run_spend_usd` sums this alongside `attempt.cost_usd`.
+    "growth.turn",
 )
 
 _EVENT_TYPE_SQL = ", ".join(f"'{t}'" for t in EVENT_TYPES)
@@ -976,6 +991,14 @@ CREATE INDEX idx_memo_run_id ON memo(run_id);
     + _DDL_V8
 )
 
+# Schema v23: the registry admits `growth.turn`, so the event table needs the
+# same rebuild v8, v9, v12, v17, v21 and v22 each paid for a new type. No new
+# table and no column on any existing one, so this is the plain case: the
+# CHECK is interpolated from `EVENT_TYPES` at module load, which by now
+# carries `growth.turn`, so reusing `_DDL_V8` verbatim is sufficient, exactly
+# as v9, v12 and v17 did before anything else needed adding alongside it.
+_DDL_V23 = _DDL_V8
+
 _MIGRATIONS: dict[int, str] = {
     1: _DDL_V1,
     2: _DDL_V2,
@@ -999,6 +1022,7 @@ _MIGRATIONS: dict[int, str] = {
     20: _DDL_V20,
     21: _DDL_V21,
     22: _DDL_V22,
+    23: _DDL_V23,
 }
 
 TABLES = (

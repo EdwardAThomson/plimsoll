@@ -31,7 +31,7 @@ import subprocess
 
 import pytest
 
-from plimsoll import lifecycle, plan, presets, progress
+from plimsoll import bounds, lifecycle, plan, presets, progress
 from plimsoll.db import open_db
 from plimsoll.events import events_path, read_events
 from plimsoll.faux_backend import FauxBackend, text_response, tool_call_response
@@ -227,6 +227,10 @@ def _growth_events(path) -> list[dict]:
         for event in read_events(path)
         if event["type"] == "plan.frozen" and "growth" in event["data"]
     ]
+
+
+def _growth_turn_events(path) -> list[dict]:
+    return [e["data"] for e in read_events(path) if e["type"] == "growth.turn"]
 
 
 def _run_ended(path) -> dict:
@@ -610,6 +614,176 @@ class TestBounds:
         assert "no emit_growth call" in _run_ended(path)["growth"]["declined"]
 
 
+# --- growth.turn metering (schema v23) ---------------------------------------
+
+
+class TestGrowthTurnMetering:
+    """`plan.consider_growth` calls a real, billed backend every round; until
+    schema v23 that cost went nowhere, per ROADMAP item 6. `growth.turn` is
+    the record, and it must fire for every path that reaches `turn.send()`
+    (grown or declined) and never for the refusals that precede it (nothing
+    was spent to record)."""
+
+    def test_a_successful_grow_is_metered(self, repo, state):
+        conn, path = _open_run(state)
+        _seed_item(conn)
+        _write_spec(repo)
+        _record(conn, path, repo)
+
+        status = lifecycle.run_loop(
+            conn,
+            path,
+            RUN_ID,
+            FauxBackend(
+                script=_item_script(1)
+                + _grow_reply("probe the second route")
+                + _item_script(2)
+                + _done_reply()
+                + _audit_ok()
+            ),
+            repo,
+            now=NOW,
+            control_root=state,
+        )
+        assert status == "goal_unverified"  # no INTERPRET-recorded acceptance
+        turns = _growth_turn_events(path)
+        assert [t["grew"] for t in turns] == [True, False]
+        assert turns[0]["round"] == 1
+        assert turns[0]["reason"] is None
+        assert turns[0]["model"] == "faux-1"
+        # FauxBackend's default: `tool_call_response`'s `cost_usd=0.0`, not
+        # None, so this is a metered $0 call, not an unmetered one: the
+        # distinction `bounds.run_spend_usd` itself is built to preserve.
+        assert turns[0]["cost_usd"] == 0.0
+
+    def test_a_decline_after_the_call_is_still_metered(self, repo, state):
+        """The restated-item refusal: the model was asked, answered, and paid
+        for, even though `grow_frontier` never ran. Same shape covers the
+        dead-end-ledger refusal and the no-tool-call refusal above: all three
+        reach `turn.send()` before declining."""
+        conn, path = _open_run(state)
+        _seed_item(conn)
+        _write_spec(repo)
+        _record(conn, path, repo)
+
+        status = lifecycle.run_loop(
+            conn,
+            path,
+            RUN_ID,
+            FauxBackend(
+                script=_item_script(1)
+                + _grow_reply("probe the first route", deps=[])
+                + _audit_ok()
+            ),
+            repo,
+            now=NOW,
+            control_root=state,
+        )
+        assert status == "goal_unverified"
+        turns = _growth_turn_events(path)
+        assert len(turns) == 1
+        assert turns[0]["grew"] is False
+        assert "already holds" in turns[0]["reason"]
+
+    def test_a_refusal_before_the_call_is_not_metered_preset_control(
+        self, repo, state
+    ):
+        """Negative control: the preset gate fires before `turn.send()`, so no
+        model call happened and `growth.turn` must not appear. A backend with
+        no growth reply scripted would raise `FauxScriptExhausted` if this
+        boundary called it anyway (the same guarantee the existing preset
+        test above already leans on), checked here from the event side."""
+        conn, path = _open_run(state, preset="supervised")
+        _seed_item(conn)
+        _write_spec(repo)
+        _record(conn, path, repo)
+
+        status = lifecycle.run_loop(
+            conn,
+            path,
+            RUN_ID,
+            FauxBackend(script=_item_script(1) + _audit_ok()),
+            repo,
+            now=NOW,
+            control_root=state,
+        )
+        assert status == "goal_unverified"
+        assert "withholds auto_grow" in _run_ended(path)["growth"]["declined"]
+        assert _growth_turn_events(path) == []
+
+    def test_a_refusal_before_the_call_is_not_metered_no_findings_control(
+        self, repo, state
+    ):
+        """The other before-the-call refusal: nothing established or ruled
+        out, so the question is not worth asking. Same negative control."""
+        conn, path = _open_run(state)
+        _seed_item(conn)
+        _write_spec(repo)
+
+        status = lifecycle.run_loop(
+            conn,
+            path,
+            RUN_ID,
+            FauxBackend(script=_item_script(1) + _audit_ok()),
+            repo,
+            now=NOW,
+            control_root=state,
+        )
+        assert status == "goal_unverified"
+        assert "nothing to grow from" in _run_ended(path)["growth"]["declined"]
+        assert _growth_turn_events(path) == []
+
+    def test_a_priced_growth_round_reaches_the_dollar_ceiling(self, repo, state):
+        """End to end: a growth round's real cost, read back through
+        `bounds.run_spend_usd`, the function SPEC.md §5's ceiling actually
+        calls. This is the gap ROADMAP item 6 named directly."""
+        conn, path = _open_run(state)
+        _seed_item(conn)
+        _write_spec(repo)
+        _record(conn, path, repo)
+
+        priced_grow = [
+            tool_call_response(
+                [
+                    (
+                        "emit_growth",
+                        {
+                            "reason": "the first result opens exactly this question",
+                            "items": [
+                                {
+                                    "statement": "probe the second route",
+                                    "kind": "inquiry",
+                                    "owner": "agent",
+                                    "bears_on": "narrows the goal",
+                                    "deps": [SEED],
+                                    "verify": [{"command": "test -f out2.txt"}],
+                                }
+                            ],
+                        },
+                    )
+                ],
+                cost_usd=0.42,
+            )
+        ]
+        status = lifecycle.run_loop(
+            conn,
+            path,
+            RUN_ID,
+            FauxBackend(
+                script=_item_script(1)
+                + priced_grow
+                + _item_script(2)
+                + _done_reply()
+                + _audit_ok()
+            ),
+            repo,
+            now=NOW,
+            control_root=state,
+        )
+        assert status == "goal_unverified"  # no INTERPRET-recorded acceptance
+        assert bounds.run_spend_usd(conn, RUN_ID) >= 0.42
+
+
 # --- what growth is given ----------------------------------------------------
 
 
@@ -788,11 +962,19 @@ def test_grow_frontier_is_reachable_from_the_run_driver():
     fails the day someone deletes the call site while the unit tests over
     `grow_frontier` keep passing, which is precisely the state this branch
     found the code in.
+
+    Schema v23 split `consider_growth` in two, so the call to `grow_frontier`
+    now lives in `_decide_growth` rather than in `consider_growth` itself (see
+    that function's own docstring for why: one exit point for the
+    `growth.turn` cost event to sit outside of). The chain this test protects
+    is `run_loop -> consider_growth -> _decide_growth -> grow_frontier`, so it
+    now checks each link rather than the whole chain in one function's source.
     """
     source = inspect.getsource(lifecycle.run_loop)
     assert "plan.consider_growth" in source
     assert "consider_growth" in dir(plan)
-    assert inspect.getsource(plan.consider_growth).count("grow_frontier") >= 1
+    assert "_decide_growth" in inspect.getsource(plan.consider_growth)
+    assert "grow_frontier" in inspect.getsource(plan._decide_growth)
 
 
 def test_the_delegate_path_still_has_a_planner_to_ask(repo, state):

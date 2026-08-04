@@ -51,6 +51,7 @@ quietly become the weaker of the two.
 
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 from dataclasses import dataclass
@@ -368,13 +369,35 @@ def run_spend_usd(conn: sqlite3.Connection, run_id: str) -> float | None:
     point: SUM over an all-NULL column is NULL, and a subscription run's
     attempts are exactly that. Returning zero there would make a $50 ceiling
     read as "spent nothing" on a run that has spent all day.
+
+    Two sources, added together. Item attempts are `attempt.cost_usd`, summed
+    in SQL as before. `plan.consider_growth`'s billed model calls (schema
+    v23's `growth.turn` event) are not an attempt and never were, so they
+    live in the event stream rather than a column; each is read back and
+    summed here in Python, the same way `progress.growth_so_far` already
+    reads `plan.frozen`'s growth block. `None` still means "nothing metered
+    anywhere," not "no attempts": a subscription run with a growth round
+    that itself reported no cost is still all-NULL, and a metered run with
+    zero attempts but one costed growth round is not "nothing spent."
     """
-    (total,) = conn.execute(
+    (attempt_total,) = conn.execute(
         "SELECT SUM(a.cost_usd) FROM attempt a JOIN item i ON i.id = a.item_id"
         " WHERE i.run_id = ? AND a.cost_usd IS NOT NULL",
         (run_id,),
     ).fetchone()
-    return None if total is None else float(total)
+    growth_total = 0.0
+    growth_metered = False
+    for (data,) in conn.execute(
+        "SELECT data FROM event WHERE run_id = ? AND type = 'growth.turn'",
+        (run_id,),
+    ):
+        cost = json.loads(data).get("cost_usd")
+        if cost is not None:
+            growth_metered = True
+            growth_total += cost
+    if attempt_total is None and not growth_metered:
+        return None
+    return (attempt_total or 0.0) + growth_total
 
 
 def run_elapsed_hours(
