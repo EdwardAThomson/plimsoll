@@ -1022,6 +1022,44 @@ from "I stopped receiving" is the failure P6 names.
 | `verify.suspect` | reason, error | every attempt failed identically — the *verify* may be the culprit, not the work |
 | `acceptance.ran` | criterion, command, exit_code, ran, shell, ran_at, output_tail, output_truncated | one of the run's acceptance criteria executed at its ending, pass or fail |
 | `memory.contradicted` | probe, was, now | this run's observation of a probe differs from the newest prior observation of it |
+| `growth.turn` | round, cost_usd, model, grew, reason | one billed call to `plan.consider_growth`'s backend, whether or not it grew the frontier |
+
+> **Amendment, 2026-08-04 (schema v23, ROADMAP item 6).** `growth.turn` is
+> new and is the row directly above. `plan.consider_growth` makes a real
+> model call (`Turn.send()`) every growth round, and until this migration the
+> cost went nowhere: `bounds.run_spend_usd` summed `attempt.cost_usd` only, so
+> SPEC.md §5's own dollar ceiling could not see what growth spent, and
+> neither could an operator reading `progress`.
+>
+> Fired once per call, after `turn.send()` returns, whichever of the six ways
+> `_decide_growth` resolves it: no `emit_growth` call, `goal_reached`, a
+> restated item, `grow_frontier` refusing the proposal (a ruled-out
+> statement, or any of the five §2 validations), or a real grow. `grew` is
+> `false` on the first four and `true` on the last; `reason` carries the same
+> sentence `GrowthDecision.declined` does, or is `null` when it grew.
+>
+> Never fired for the refusals that precede `turn.send()` in
+> `consider_growth`: a preset withholding `auto_grow`, no planner backend
+> configured, the round cap already reached, or nothing established/ruled out
+> to grow from. None of those cost anything, so none of them have anything to
+> record, the same discipline `memory.contradicted` follows for an
+> unchanged observation.
+>
+> Not folded onto `plan.frozen`, on the ground `memory.contradicted` already
+> established for declining a host on an existing type: most of what this
+> records is a call that did *not* grow the frontier, and `plan.frozen`
+> asserts a freeze happened, which four of the five outcomes here did not.
+> Riding it would mean an event whose own name is false on most of the paths
+> that spend money.
+>
+> `bounds.run_spend_usd` reads `attempt.cost_usd` by `SUM` in SQL as before,
+> and now also reads every `growth.turn` event for the run and sums their
+> `cost_usd` in Python (there is no per-run index on event `type` narrow
+> enough to make a second SQL aggregate worth the query planner's attention
+> at today's event volumes), added together. The `None`-means-nothing-metered
+> rule is preserved across both sources: the result is `None` only when
+> neither an attempt nor a growth turn recorded a real cost, never when one
+> source has data and the other does not.
 
 > **Amendment, 2026-08-03 (the run's ending is earned).** Three rows change
 > together, and the rows above are left as they stood.

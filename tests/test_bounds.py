@@ -15,7 +15,7 @@ import pytest
 
 from plimsoll import bounds, loop, queue
 from plimsoll.db import open_db
-from plimsoll.events import events_path, read_events
+from plimsoll.events import append_event, events_path, read_events
 from plimsoll.faux_backend import FauxBackend, text_response, tool_call_response
 from plimsoll.loop import PathEscapesRoot, PinnedContext, assemble_payload
 from plimsoll.turn import TransientBackendError
@@ -700,6 +700,25 @@ def _attempt(conn, seq: int, cost_usd: float | None):
         )
 
 
+def _growth_turn(conn, round_: int, cost_usd: float | None, *, grew: bool = False):
+    """A `growth.turn` event (schema v23) the way `plan.consider_growth`
+    writes one, without going through the whole loop: `bounds.run_spend_usd`
+    reads the event stream directly and does not care who wrote to it."""
+    append_event(
+        conn,
+        events_path(":memory:"),  # unused: the table write is what counts
+        RUN_ID,
+        "growth.turn",
+        data={
+            "round": round_,
+            "cost_usd": cost_usd,
+            "model": "faux-1",
+            "grew": grew,
+            "reason": None if grew else "the planner declined",
+        },
+    )
+
+
 def test_run_ceiling_unit_is_usd_on_a_metered_backend(tmp_path):
     """SPEC.md §5's table, read through the one authority on the currency."""
     assert bounds.ceiling_units_for("api") == ("usd",)
@@ -777,6 +796,62 @@ def test_usd_ceiling_multiple_is_zero_when_every_recorded_cost_is_null(tmp_path)
         assert ceiling.multiple_reached(bounds.ceiling_observed(
             conn, RUN_ID, "usd", now=NOW
         )) == 0
+    finally:
+        conn.close()
+
+
+def test_growth_turn_cost_is_added_to_attempt_spend(tmp_path):
+    """A billed growth round used to vanish from `bounds.run_spend_usd`
+    entirely (schema v23, `plimsoll/plan.py::consider_growth`). It is now
+    read back from the `growth.turn` event stream and summed alongside
+    `attempt.cost_usd`, not kept apart in a second number."""
+    conn = _ceiling_db(tmp_path, unit="usd", value=10.0)
+    _mk_item(conn)
+    _attempt(conn, 0, 1.25)
+    try:
+        _growth_turn(conn, 1, 0.30)
+        assert bounds.run_spend_usd(conn, RUN_ID) == pytest.approx(1.55)
+    finally:
+        conn.close()
+
+
+def test_growth_turn_cost_counts_even_with_no_attempts_at_all(tmp_path):
+    """Not "nothing spent": a run can grow before any item ships an attempt,
+    e.g. a preamble-adjacent growth round, and that spend must still surface."""
+    conn = _ceiling_db(tmp_path, unit="usd", value=10.0)
+    try:
+        _growth_turn(conn, 1, 0.40)
+        assert bounds.run_spend_usd(conn, RUN_ID) == pytest.approx(0.40)
+    finally:
+        conn.close()
+
+
+def test_an_unmetered_growth_turn_does_not_turn_null_into_zero(tmp_path):
+    """Negative control for the test above: `None` still means "nothing
+    metered anywhere," not "zero, because a growth round happened."""
+    conn = _ceiling_db(tmp_path, unit="usd", value=10.0)
+    _mk_item(conn)
+    _attempt(conn, 0, None)
+    try:
+        _growth_turn(conn, 1, None)
+        assert bounds.run_spend_usd(conn, RUN_ID) is None
+    finally:
+        conn.close()
+
+
+def test_the_dollar_ceiling_sees_growth_spend_too(tmp_path):
+    """The whole point of schema v23: SPEC.md §5's ceiling used to be silent
+    about growth-turn spend. `ceiling_observed` is the read `lifecycle`'s
+    `check_run_ceiling` actually uses."""
+    conn = _ceiling_db(tmp_path, unit="usd", value=1.0)
+    _mk_item(conn)
+    _attempt(conn, 0, 0.60)
+    try:
+        _growth_turn(conn, 1, 0.60)
+        observed = bounds.ceiling_observed(conn, RUN_ID, "usd", now=NOW)
+        assert observed == pytest.approx(1.20)
+        ceiling = bounds.run_ceiling(conn, RUN_ID)
+        assert ceiling.multiple_reached(observed) == 1
     finally:
         conn.close()
 

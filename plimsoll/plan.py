@@ -87,7 +87,7 @@ from plimsoll.interpret import (
 from plimsoll.presets import AutonomyRefused, Preset
 from plimsoll.scope import in_scope
 from plimsoll.survey import parse_stamp
-from plimsoll.turn import Backend, Turn, Usage
+from plimsoll.turn import Backend, Response, Turn, Usage
 
 CHECKLIST_FILENAME = "checklist.yaml"
 
@@ -2579,6 +2579,67 @@ def consider_growth(
         )
     )
     response = turn.send()
+    decision = _decide_growth(
+        conn,
+        path,
+        run_id,
+        response,
+        rounds,
+        root=root,
+        generated_at=generated_at,
+        created_at=created_at,
+        preset=preset,
+    )
+    # `growth.turn` (schema v23): the call above is real and billed the
+    # moment `turn.send()` returned, whatever `_decide_growth` makes of the
+    # reply, so the event fires here rather than inside it: every path
+    # through `_decide_growth` spent the same money, and only some of them
+    # also grew the frontier. Never emitted for the refusals earlier in this
+    # function (a withheld preset, no backend, the round cap, nothing to grow
+    # from): none of those reached `turn.send()`, so none of them cost
+    # anything to record. `bounds.run_spend_usd` sums this alongside
+    # `attempt.cost_usd` so SPEC.md §5's dollar ceiling can see it.
+    append_event(
+        conn,
+        path,
+        run_id,
+        "growth.turn",
+        data={
+            # The round this turn attempted, not `decision.round`: a decline
+            # leaves `growth_rounds` unchanged (`GrowthDecision.round == rounds`
+            # in that branch) while a grow reports `rounds + 1`, and both are
+            # the same round from the model's own point of view, since it was
+            # asked "round `rounds + 1` of `max_rounds`" either way.
+            "round": rounds + 1,
+            "cost_usd": response.usage.cost_usd,
+            "model": response.usage.model,
+            "grew": decision.grew,
+            "reason": decision.declined,
+        },
+    )
+    return decision
+
+
+def _decide_growth(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    run_id: str,
+    response: Response,
+    rounds: int,
+    *,
+    root: Path,
+    generated_at: str,
+    created_at: int,
+    preset: Preset | None,
+) -> GrowthDecision:
+    """What one growth reply decides, once the model has already been paid for.
+
+    Split out of ``consider_growth`` so every return path here shares one
+    place the cost gets recorded, rather than repeating an event emission at
+    each of the six ways this can end. Callers other than ``consider_growth``
+    should not exist: this is not a public boundary, it is the part of one
+    function that needed a single exit for the event above it to sit outside.
+    """
     call = next((c for c in response.tool_calls if c.name == "emit_growth"), None)
     if call is None:
         return GrowthDecision(
