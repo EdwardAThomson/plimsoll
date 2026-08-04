@@ -27,10 +27,9 @@ import pytest
 
 from plimsoll import cli, memory, safety
 from plimsoll.db import open_db
-from plimsoll.events import events_path, read_events
+from plimsoll.events import events_path
 from plimsoll.faux_backend import FauxBackend, text_response, tool_call_response
-from plimsoll.loop import run_item
-from plimsoll.loop import StepResult
+from plimsoll.loop import StepResult, run_item
 
 RUN_ID = "r_1234567890ab"
 ITEM = "i_aaaaaaaaaaaa"
@@ -94,7 +93,16 @@ def _mk_item(conn, *, verify):
         conn.execute("UPDATE item SET frozen = 1")
 
 
-def _bindir(tmp_path, name: str) -> "Path":  # noqa: F821 - typing only
+# See tests/test_memory.py: the probe's binary is a name no machine can carry,
+# and PATH is the real one with the fixture in front. A PATH holding only the
+# fixture cannot find `unshare`, which verify._run_shell needs when the sandbox
+# is available, so the probe returned 127 and every absence was the sandbox
+# failing rather than the capability missing.
+PROBE_BIN = "plimsoll-probe-9f3c1d"
+PROBE_CMD = f"command -v {PROBE_BIN}"
+
+
+def _bindir(tmp_path, name: str) -> Path:  # noqa: F821 - typing only
     d = tmp_path / "bin"
     d.mkdir(exist_ok=True)
     exe = d / name
@@ -245,12 +253,16 @@ class TestFindingRuledOutReprobe:
         try:
             bindir = tmp_path / "bin"
             bindir.mkdir()
-            (bindir / "docker").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            (bindir / "docker").chmod(0o755)
-            memory.register_probe(conn, scope="run", name="docker", command="command -v docker")
+            (bindir / PROBE_BIN).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (bindir / PROBE_BIN).chmod(0o755)
+            memory.register_probe(conn, scope="run", name="docker", command=PROBE_CMD)
         finally:
             conn.close()
-        monkeypatch.setattr(safety, "agent_env", lambda base=None: {"PATH": str(bindir)})
+        monkeypatch.setattr(
+            safety,
+            "agent_env",
+            lambda base=None: {"PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}"},
+        )
 
         code = cli.main(
             [
@@ -312,10 +324,12 @@ class TestFindingRuledOutReprobe:
         _mk_run(tmp_path)
         conn = open_db(tmp_path)
         try:
-            memory.register_probe(conn, scope="run", name="docker", command="command -v docker")
+            memory.register_probe(conn, scope="run", name="docker", command=PROBE_CMD)
         finally:
             conn.close()
-        monkeypatch.setattr(safety, "agent_env", lambda base=None: {"PATH": "/nonexistent-9f3c1d"})
+        monkeypatch.setattr(
+            safety, "agent_env", lambda base=None: {"PATH": os.environ["PATH"]}
+        )
 
         code = cli.main(
             [
