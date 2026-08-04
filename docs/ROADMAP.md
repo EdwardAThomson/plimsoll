@@ -161,8 +161,8 @@ quietly redirects it into workarounds, and every workaround looks like diligence
 in the log.
 
 > **Amendment, 2026-08-04.** Built (schema v22; see `docs/DIVERGENCES.md` D12 and
-> `notes/memory-design.md`'s dated amendment for the full account), uncommitted
-> at the time of writing. `SPEC.md` §6's four mechanisms all exist: the
+> `notes/memory-design.md`'s dated amendment for the full account), merged to
+> `main` at `ac34d86` and pushed. `SPEC.md` §6's four mechanisms all exist: the
 > durable/volatile split (`probe`/`observation`/`memo`, `plimsoll/memory.py`),
 > the probe carried by every volatile entry, re-probe at the first step of
 > every run (`cli.cmd_run`, alongside `_commit_preamble`) plus at two of the
@@ -184,6 +184,23 @@ in the log.
 > same `.plimsoll/` but is not a documented guarantee anywhere else in the
 > tree. Each of those is now a candidate roadmap item in its own right rather
 > than folded into this one's "done".
+>
+> **Correction, 2026-08-04, on review.** Two of the four are narrower than
+> stated above. The `safety.py` claim was a category error: its masking
+> (`is_masked_path`, `sandboxed_argv`) refuses reads and writes against named
+> *paths* (`.env`); it has no content-scanning or secret-redaction mechanism at
+> all, so there was nothing to "apply" to a probe's stdout. Not a deferred
+> item — there was never a matching mechanism to extend. The `state.db`
+> sharing fact is now documented, just not where a reader looks first: it is
+> stated as fact in `docs/SCHEMA.md` §3's `memory.contradicted` amendment
+> ("`state.db` is rooted in the target repository, and a second `plimsoll run`
+> invoked against the same directory shares it rather than starting a fresh
+> one"), which is a true sentence in the wrong section — §1's data model is
+> where a reader checking "does this persist across invocations" would look,
+> and it says nothing there. The other two candidate items — `progress`
+> rendering `memory.contradicted`, and the missing `probe_id` citation edge —
+> are unchanged and are filed in `docs/LATER.md`, alongside a fifth this
+> review surfaced: `register_probe`'s upsert carries no host identity.
 
 ---
 

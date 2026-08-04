@@ -65,6 +65,77 @@ A cached *negative* capability is the expensive kind: it does not stop the
 build, it silently redirects it into workarounds, and every workaround looks
 like diligence in the log. Nothing reads as wrong.
 
+> **Built, 2026-08-04.** Schema v22 adds `plimsoll/memory.py`: the
+> durable/volatile split (`probe`/`observation`/`memo`), a probe command
+> carried by every volatile entry, and re-probe at the first step of every run
+> plus at the two consequence points a running loop can actually reach (the
+> toolchain preflight's park decision, `plimsoll finding`'s `ruled_out` gate).
+> Full account in `notes/memory-design.md`'s dated amendment and
+> `docs/ROADMAP.md` §7; merged to `main` at `ac34d86`. Left open by this build,
+> each now filed below in its own right rather than under this heading:
+> `memory.contradicted` renders nowhere under `progress`; neither `memo` nor
+> `assumption` carries a citation edge back to the `probe` that justified it;
+> and `register_probe`'s upsert has no host identity, so two hosts sharing one
+> `state.db` (see "The harness does not know what machine it is on" — a
+> different gap, RAM/CPU rather than identity) could silently overwrite each
+> other's probe command.
+
+## `memory.contradicted` fires and is rendered nowhere
+
+Noticed 2026-08-04, on review of the just-built memory store (schema v22).
+`plimsoll.memory.observe` emits `memory.contradicted` with `{probe, was, now}`
+when this run's reading differs from the newest prior observation of the same
+probe — the event the whole design exists to make legible, per SCHEMA.md §3's
+own rule that an alerting condition not visible in a rendering cannot be acted
+on. Nothing reads it back. `progress._alarms` (`plimsoll/progress.py:356`) is
+where the two existing alarms of this shape already live — `run.exhausted` and
+`stall.detected`, each a `SELECT ... type = '...' ORDER BY seq DESC LIMIT 1`
+plus a rendered line — and is the obvious site for a third. Small: no schema
+change, no new call site, one query and a few lines of rendering.
+
+## Neither `memo` nor `assumption` can say which `probe` justified them
+
+Noticed 2026-08-04, on review of the memory store (schema v22).
+`notes/memory-design.md` §4.5 named this the unresolved half of contradiction
+handling: when a probe's value changes, nothing can find the memos or
+assumptions that were written on the strength of the old value, because
+finding those dependents means knowing which rows cited which probe, and
+neither table has the column. Confirmed against the actual DDL
+(`plimsoll/db.py`): `memo` has `evidence`/`obtained_by` (free text) and no
+`probe_id`; `assumption` predates this build entirely and has no citation
+column of any kind, to a probe or to anything else.
+
+Without it, `memory.contradicted` can only ever flag that *a* probe changed,
+never which decisions downstream of it are now suspect — the "flag, do not
+repair" recommendation the build shipped with is the honest ceiling given
+this gap, not a separate conservatism. Closing it needs a schema decision
+(v23): a nullable `probe_id` column on `memo` at minimum, written at record
+time by whatever call site knows it consulted the index; `assumption` is the
+harder case, since it is written only by INTERPRET in the preamble, before
+most probes have consequences yet to cite.
+
+## `register_probe`'s upsert has no host identity
+
+Noticed 2026-08-04, while building the memory store (schema v22). `state.db`
+is rooted in the target repository and shared by every `plimsoll run`
+invoked against it (SCHEMA.md §1's 2026-08-04 amendment), which is what lets
+a `global`/`project`-scoped `probe` or `memo` outlive one run. `probe_id` is
+deterministic on `(scope, name)` alone, so `register_probe`'s
+`ON CONFLICT ... DO UPDATE SET command = excluded.command` has no way to tell
+"the same host re-registering the same probe" from "a different host with a
+different command for the same-named capability" — the second silently wins.
+
+Judged low priority, not fixed: the scenario requires two machines pointed at
+one `state.db`, which nothing today does or documents as a supported
+deployment, and `environment.py` already normalizes volatile paths to bare
+command names specifically to make the recorded command portable across
+hosts, so the two writers would usually agree even if it happened. Distinct
+from "The harness does not know what machine it is on" below, which is about
+RAM/CPU capacity facts, not row identity. If `plimsoll run` is ever pointed
+at a shared filesystem from more than one host, `probe_id` is where to add a
+host component — which changes its determinism/idempotency contract and is a
+schema decision, not a patch.
+
 ## INTERPRET and PLAN need a `Backend`, which §16 got wrong
 
 Recorded 2026-07-29 while building the entry point. §16 claimed INTERPRET and
