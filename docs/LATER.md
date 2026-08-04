@@ -734,3 +734,27 @@ spec change and was not that fix's to make.
 > caught for free and this one cannot: a change made mid-window by something
 > that is not a verify command, indistinguishable from bytecode by anything
 > the harness can measure. Judged the right trade in the same commit.
+
+## `scope.exceeded` fires on almost every item, for a file the harness wrote
+
+Found 2026-08-04 while watching run `r_43aca2c63ab3`, and visible in every
+parallel run before it.
+
+`isolation.out_of_part_changes` excludes `HARNESS_DOCUMENTS` by name
+(`plimsoll/isolation.py:197`), and the agent that added that exclusion said why:
+without it every well-behaved parallel item fires the escape report and the
+signal is worthless. The post-commit scope diff never got the same treatment.
+`loop.py:1463` calls `scope.out_of_scope(staged_paths, patterns)` over the whole
+staged footprint, and the harness's own `DEVLOG.md` entry is in that footprint
+and in no item's declared scope, so the event fires.
+
+Measured: run `r_bb72cd6e0801` raised eight `scope.exceeded`, seven of them
+`DEVLOG.md` and nothing else. `r_43aca2c63ab3` raised one on its first item for
+the same reason.
+
+An advisory signal that fires on nearly every item is one an operator learns to
+skip, which is this project's recorded failure mode for instruments, and it
+would hide the case the event exists for: an item whose *own* work strayed
+outside what it declared. The fix is the exclusion `isolation` already applies,
+carried across. What needs deciding first is whether the two call sites should
+share one predicate rather than two lists that drifted apart once already.
