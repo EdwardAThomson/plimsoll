@@ -254,6 +254,19 @@ class StepPayload:
         ``isolation.COMMIT_LOCK`` is a ``threading.RLock`` and the delegate is
         another process, so nothing in the harness can currently exclude it
         from git; what closes that is enforcement, and it is not here.
+
+        **2026-08-04 (ROADMAP.md #2): it is now also a consequence.** Nothing
+        here excludes anyone from git, and nothing added since does. What the
+        harness gained is the ability to *notice*: `loop._foreign_commit`
+        reads HEAD at the start of the item's landing and compares it before
+        the mechanical commit, and a movement it did not make refuses the tick
+        and rewinds the branch. So the last sentence of the block below is no
+        longer an appeal to good manners, and saying so is the point of
+        writing it down: an instruction whose only backing is politeness is
+        one a model may reasonably weigh against the task in front of it,
+        while a stated consequence is a fact about the run. The detection is
+        still not exclusion, and a step determined to commit can still commit;
+        what it can no longer do is have that commit pass for the harness's.
         """
         return (
             "## The commit is the harness's, not yours\n"
@@ -267,7 +280,12 @@ class StepPayload:
             "harness's commit, which then records the item as having changed "
             "almost nothing. Leave your work in the worktree; that is what "
             "gets committed. Reading git — `git status`, `git log`, `git "
-            "diff` — is fine and often useful.\n\n"
+            "diff` — is fine and often useful.\n"
+            "This is checked, not merely asked. If the run root's history "
+            "moves during this item's landing and the harness did not move "
+            "it, the item's tick is refused, the branch is put back where it "
+            "was, and the attempt is recorded as failed no matter how well "
+            "the work itself went.\n\n"
         )
 
     def _memory_block(self) -> str:

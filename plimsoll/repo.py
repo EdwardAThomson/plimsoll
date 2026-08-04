@@ -22,6 +22,15 @@ checkout the work phase runs in, and ``transfer`` is the single operation that
 moves an item's work out of it into the real tree. Everything git does on
 either side of that hand-off is in this module, so the mechanic every later
 stage depends on reads in one sitting.
+
+**When somebody else commits here** (ROADMAP.md #2, 2026-08-04).
+``commits_after`` and ``rewind_head`` are the two operations
+`loop._foreign_commit` needs and neither belongs there: one describes what
+appeared in the run root's history during an item's landing and the other puts
+the branch back on the commit the harness left it on. They are here for the
+reason the first line of this docstring gives, which is that git the harness
+does itself lives in one place, and the refusal that uses them is a decision
+about an item, which does not.
 """
 
 from __future__ import annotations
@@ -164,6 +173,104 @@ def head_sha(root: Path) -> str | None:
         env=safety.agent_env(dict(os.environ)),
     )
     return proc.stdout.strip() or None if proc.returncode == 0 else None
+
+
+@dataclass(frozen=True)
+class Commit:
+    """One commit, described well enough for an operator to go and find it."""
+
+    sha: str
+    author: str
+    subject: str
+
+    def __str__(self) -> str:
+        return f"{self.sha[:12]} {self.subject!r} by {self.author}"
+
+
+# ``%H`` sha, ``%an <%ae>`` author, ``%s`` subject, NUL-separated so a subject
+# containing a newline cannot fake a second record.
+_LOG_FORMAT = "%H%x00%an <%ae>%x00%s"
+
+
+def commits_after(root: Path, since: str | None) -> tuple[Commit, ...]:
+    """The commits reachable from ``HEAD`` and not from ``since``.
+
+    ``since`` of ``None`` means the repository had no commits at all, so every
+    commit HEAD now reaches is one of these; that is the first item of a run
+    against a freshly ``git init``-ed tree, where a commit made by anything
+    other than the harness is still a commit the harness did not make.
+
+    Empty is a real answer and not only the no-change case: HEAD can move
+    *backwards*, to an ancestor of ``since``, and then nothing is reachable
+    here that was not reachable before. The caller compares the two shas and
+    uses this for the description, never as the detector, so an empty tuple
+    from a HEAD that moved is a commit set nobody can name rather than a
+    movement nobody noticed.
+    """
+    root = Path(root)
+    span = "HEAD" if since is None else f"{since}..HEAD"
+    proc = subprocess.run(
+        ["git", "-C", str(root), "log", f"--format={_LOG_FORMAT}", span],
+        capture_output=True,
+        text=True,
+        env=safety.agent_env(dict(os.environ)),
+    )
+    if proc.returncode != 0:
+        return ()
+    found: list[Commit] = []
+    for line in proc.stdout.splitlines():
+        sha, _, rest = line.partition("\0")
+        author, _, subject = rest.partition("\0")
+        if sha:
+            found.append(Commit(sha=sha, author=author, subject=subject))
+    return tuple(found)
+
+
+def rewind_head(root: Path, to: str | None) -> None:
+    """Put the branch back on ``to``, leaving the working files alone.
+
+    The history half of a refused landing. ``git reset`` without ``--hard``:
+    the branch and the index go back, every file on disk stays exactly where
+    it is, and what happens to those files is the working-tree rollback's
+    business (`loop._roll_back_landing`), which knows what this item put there
+    and this does not.
+
+    ``to`` of ``None`` is the unborn branch. ``git reset`` cannot express it,
+    so the ref HEAD points at is deleted and the index emptied, which is what
+    ``git init`` leaves behind and therefore what "back where it was" means
+    there.
+
+    Nothing is destroyed that ``git`` cannot still reach: the rewound commits
+    remain in the object database and in the reflog until a ``gc``, which is
+    why the caller names their shas in what it records. That is the whole
+    difference between this and a repair: this leaves a run whose history is
+    where the harness left it and whose evidence of the interference is in the
+    attempt row, rather than a run that looks as though nothing happened.
+    """
+    root = Path(root)
+    if to is not None:
+        _git(root, "reset", "-q", to)
+        return
+    # Not `_git`: ``symbolic-ref -q`` exits 1 on a detached HEAD, and a
+    # `CalledProcessError` raised from the refusal path would replace the
+    # item's recorded failure with a crash. An unborn HEAD is always a symref,
+    # so the empty answer is the one that cannot happen and is handled anyway.
+    found = subprocess.run(
+        ["git", "-C", str(root), "symbolic-ref", "-q", "HEAD"],
+        capture_output=True,
+        text=True,
+        env=safety.agent_env(dict(os.environ)),
+    )
+    ref = found.stdout.strip() if found.returncode == 0 else ""
+    if ref:
+        subprocess.run(
+            ["git", "-C", str(root), "-c", "core.hooksPath=/dev/null",
+             "update-ref", "-d", ref],
+            capture_output=True,
+            text=True,
+            env=safety.agent_env(dict(os.environ)),
+        )
+    _git(root, "read-tree", "--empty")
 
 
 def content_tree(root: Path) -> str:
