@@ -172,6 +172,34 @@ HARNESS_DOCUMENTS = frozenset(
 )
 
 
+def is_harness_document(path: str) -> bool:
+    """Is this repo-relative path one of the four the harness writes itself?
+
+    The one predicate both escape reports ask, rather than the membership test
+    each was written with. `part_escapes` below had the exclusion from the day
+    it was written and `loop.run_item`'s post-commit scope diff never got it,
+    which is the drift a shared list invites and a shared *question* does not:
+    a list can be consulted by one caller and forgotten by another, and the
+    only way to notice is to read both. Run ``r_bb72cd6e0801`` raised eight
+    ``scope.exceeded`` events and seven of them named ``DEVLOG.md`` and nothing
+    else; ``r_43aca2c63ab3`` raised five, all of them ``DEVLOG.md`` alone.
+
+    What makes the answer the same on both paths: whatever put one of these
+    files in an item's footprint, its *committed* content is the harness's.
+    `loop.run_item` re-renders DEVLOG.md whole from the ``devlog`` table after
+    the footprint is captured and before the commit is made, and the other
+    three render from their own tables the same way. An agent that keeps the
+    log by hand (which agents do, in the worktree they are handed, and which is
+    how the file reaches the run root at all) has its text replaced before
+    anything is committed. So the file named in the report is never the work
+    the report claims it is, on either path.
+
+    A path an item's declared scope covers never reaches this question: the
+    matcher has already accepted it. This only ever drops a *reported* name.
+    """
+    return path in HARNESS_DOCUMENTS
+
+
 def part_escapes(paths: Iterable[str]) -> tuple[str, ...]:
     """Of ``paths`` (repo-relative, POSIX), the ones no item's commit will take.
 
@@ -194,7 +222,7 @@ def part_escapes(paths: Iterable[str]) -> tuple[str, ...]:
     return tuple(
         path
         for path in paths
-        if not path.startswith(prefix) and path not in HARNESS_DOCUMENTS
+        if not path.startswith(prefix) and not is_harness_document(path)
     )
 
 

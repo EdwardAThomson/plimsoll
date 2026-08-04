@@ -758,3 +758,24 @@ would hide the case the event exists for: an item whose *own* work strayed
 outside what it declared. The fix is the exclusion `isolation` already applies,
 carried across. What needs deciding first is whether the two call sites should
 share one predicate rather than two lists that drifted apart once already.
+
+> **Closed, 2026-08-04. One predicate, and it is a question rather than a
+> list.** `isolation.is_harness_document` is now what both escape reports ask:
+> `part_escapes` (which had the exclusion from the day it was written) and the
+> post-commit scope diff in `loop.run_item` (which never got it). Sharing the
+> *list* would have left the same defect available, because a list can be
+> consulted by one caller and forgotten by another and the only way to notice is
+> to read both call sites; a named predicate carrying the argument is a thing a
+> third caller finds. The argument it carries is the one that makes the answer
+> the same on both paths: whatever put one of these four files in an item's
+> footprint, its committed content is the harness's own render from the harness's
+> own table, made after the footprint is captured and before the commit. So the
+> file named in the report was never the item's work.
+>
+> How it reaches the footprint at all, which this entry did not know: the agent
+> is handed a worktree containing the log and keeps the log in it, its diff lands
+> in the run root, and `audit.record_devlog` then replaces its text. Reproduced
+> in `tests/test_scope_diff.py`, which also holds the direction that must not
+> move: an item that really strayed is still reported, and reported alone.
+> Re-measured on `r_43aca2c63ab3`, which raised five of these and every one of
+> them was `DEVLOG.md` by itself, not the one this entry recorded.
