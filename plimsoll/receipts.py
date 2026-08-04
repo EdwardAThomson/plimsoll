@@ -46,6 +46,7 @@ __all__ = [
     "check_gate",
     "parse_assertion_count",
     "receipt_id",
+    "tree_diff",
     "worktree_sha",
     "write_receipt",
 ]
@@ -85,6 +86,42 @@ def worktree_sha(root: str | Path, scope: str | Path | None = None) -> str:
             text=True,
         )
     return proc.stdout.strip()
+
+
+def tree_diff(root: str | Path, before: str, after: str) -> tuple[str, ...]:
+    """The repo-relative paths that differ between two trees ``worktree_sha`` wrote.
+
+    A tree SHA on its own answers *did anything move*. When something did, the
+    next question is *what*, and it has to be answered against the same two
+    objects the first question was asked of, not by taking a second reading of
+    the working tree at a later instant and hoping nothing moved in between.
+    ``write-tree`` leaves real objects in the repository's object database, so
+    git can be asked directly.
+
+    ``-z`` for `repo.footprint`'s reason: ``core.quotepath`` would octal-escape
+    a non-ASCII path into a name no caller could match against its own lists.
+    ``--no-renames`` because a rename is two paths moving and both of them have
+    to be accounted for by whoever is doing the accounting.
+    """
+    proc = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            "--name-only",
+            before,
+            after,
+        ],
+        env=safety.agent_env(dict(os.environ)),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return tuple(name for name in proc.stdout.split("\0") if name)
 
 
 _PASSED = re.compile(r"(\d+) passed")

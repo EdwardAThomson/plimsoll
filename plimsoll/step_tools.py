@@ -12,8 +12,11 @@ asks for a secret that is unreachable, and a file an agent cannot read but can
 overwrite is not unreachable. See ``_masked_refusal``.
 
 The delegate path (SPEC.md §16) owns its own tool loop and reaches none of
-this; its walls are the worktree, ``safety.delegate_env`` and the harness-side
-verify.
+``_dispatch_tool``; its walls are the worktree, ``safety.delegate_env`` and the
+harness-side verify. It does read the *table*, through
+``delegate_tool_argv``, so ``STEP_TOOLS`` is a fact about a step rather than a
+fact about this module. See that function for how much of the table survives
+the crossing and how much does not.
 """
 
 from __future__ import annotations
@@ -53,6 +56,67 @@ STEP_TOOLS: dict[str, tuple[dict[str, Any], ...]] = {
     "EXECUTE": (READ_FILE_TOOL, WRITE_FILE_TOOL),
     "COMMIT": (),
 }
+
+# ``claude --help`` on the installed CLI (2.1.221):
+#
+#     --tools <tools...>   Specify the list of available tools from the
+#                          built-in set. Use "" to disable all tools,
+#                          "default" to use all tools, or specify tool names
+#                          (e.g. "Bash,Edit,Read").
+#
+# Read from the binary rather than assumed, and it matters which flag this is.
+# ``--allowedTools`` / ``--disallowedTools`` are permission rules, and the
+# delegate runs under ``--permission-mode bypassPermissions`` because a
+# headless ``-p`` session has nobody to grant a permission to (see
+# `executor.DelegateExecutor.run_step`); a rule the same invocation is telling
+# the CLI to stop consulting is not a wall. ``--tools`` is the session's tool
+# *set*: a tool that is not in it is not offered to the model at all, so there
+# is no permission decision left for the bypass to reach.
+DELEGATE_NO_TOOLS = ""
+
+
+def delegate_tool_argv(step: str) -> tuple[str, ...]:
+    """``STEP_TOOLS[step]``, as argv for a ``claude -p`` delegate (SPEC.md §16).
+
+    The table above was consulted by exactly one of the two executors. `step.py`
+    reads it and hands the model that step's tools; `executor.DelegateExecutor`
+    built one argv for all three steps and never asked, so COMMIT's empty tuple
+    was a fact about the harness-owned loop and false of the path every
+    observation in LATER.md came from. This is the crossing, so that a step's
+    tool set is declared once and both loops read the declaration.
+
+    **How much of the table crosses, and how much cannot.** The two vocabularies
+    are not the same vocabulary. ``read_file`` and ``write_file`` are this
+    module's two doors; the delegate's built-in set is Read, Write, Edit, Bash,
+    Glob and the rest, and Bash alone spans both of ours and neither. So a
+    translation of ``PREPARE`` into ``--tools Read,Glob,Grep`` would be the
+    harness inventing an equivalence it cannot check, and it would take Bash
+    away from a step that today uses it to look around a repository. §16
+    concedes per-step tool granularity to the delegate, and that concession
+    stands for every step whose declared set is non-empty.
+
+    What crosses is the one statement the table makes that means the same thing
+    in both vocabularies: **a step that declares no tools gets none.** There is
+    nothing to translate and no judgement to make. That is COMMIT, and COMMIT is
+    the step the harness hands the run root, after the receipt gate has already
+    passed, which is why the empty tuple was the load-bearing part of the table
+    and the part that was not being carried.
+
+    Returns argv fragments, so the assertion a test can make is against the
+    constructed invocation rather than against a constant: give COMMIT a tool in
+    ``STEP_TOOLS`` and this stops restricting it, which is what a copy of the
+    table living in the executor would not do.
+
+    A CLI too old to know ``--tools`` rejects the whole invocation and exits
+    non-zero, which `DelegateExecutor` turns into a recorded step failure. That
+    is the right way round: an unknown flag must not degrade quietly into an
+    unrestricted session, because a restriction that can be absent without
+    saying so is the shape of instrument this project has already shipped five
+    of.
+    """
+    if STEP_TOOLS.get(step):
+        return ()
+    return ("--tools", DELEGATE_NO_TOOLS)
 
 
 def _masked_refusal(rel: str, tool: str) -> str:

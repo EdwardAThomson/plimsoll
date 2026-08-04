@@ -103,6 +103,7 @@ from plimsoll import (
     repo,
     safety,  # noqa: F401 — re-export
     scope,
+    survey,
     toolchain,
 )
 from plimsoll.attempt import (
@@ -1062,6 +1063,152 @@ def _history_moved(root: Path, head_before: str | None) -> tuple[bool, str] | No
     )
 
 
+def _unaccounted_writes(
+    conn: sqlite3.Connection,
+    root: Path,
+    run_id: str,
+    *,
+    gate_tree: str,
+    item_scope: Path | None,
+) -> tuple[str, ...]:
+    """Paths that moved between the gate and here that the harness did not write.
+
+    The other half of `_history_moved`, and the quieter one. That check asks
+    whether anything *committed* in the run root during the landing. This asks
+    whether anything *wrote* there, which no commit has to have happened for
+    and which nothing in the run was watching. LATER.md, "COMMIT has no tools
+    on one path and every tool on the other": `receipts.check_gate` runs
+    before the COMMIT step, `repo.commit_item` stages whatever the tree holds
+    after it, and a delegate's COMMIT session sits between the two with
+    ``cwd`` set to the run root. What that costs is the project's central
+    claim, that a tick means a verify exited 0 against this exact tree.
+
+    **Why this is not the tool restriction.** `step_tools.delegate_tool_argv`
+    now carries the empty tool set across to the delegate's invocation, which
+    is exclusion rather than detection and is the better fix where it reaches.
+    It reaches exactly as far as one flag on one CLI. This does not ask who
+    ran the step or what they were allowed to do; it compares two trees. A
+    backend that ignores its flags, a CLI that renames one, a hook, or the
+    next executor somebody writes all arrive here the same way.
+
+    **What the harness itself legitimately writes in this span**, worked out
+    from the code rather than guessed, because a check that fires on every
+    item is worse than no check at all and gets turned off:
+
+    - ``DEVLOG.md``, re-rendered whole from the ``devlog`` table by
+      `audit.record_devlog`, which `_land_phase` calls after the COMMIT step
+      and before the commit, deliberately.
+    - The documents this run assembles from ``parts/`` fragments, rendered by
+      `assembly.assemble_for_item` at the same point and for the same reason
+      (PARALLEL-BUILD.md stage 4). Asked run-wide (`assembly.run_documents`),
+      not per item: the question is whether this path is one the harness
+      renders, and an item that declared no contribution does not make the
+      path anybody else's.
+    - The other three of `isolation.HARNESS_DOCUMENTS`. ``FINDINGS.md``,
+      ``ASSUMPTIONS.md`` and ``BLOCKED.md`` are re-rendered whole from their
+      own tables by recorders reachable from the CLI and, during a gated
+      landing, from a sibling still working in a detached worktree. None of
+      them is written by the item under the gate.
+
+    Nothing else in the span touches the tree. The event stream, the database
+    and the work worktrees are all under the state dir, which ignores itself
+    (`db.ensure_state_dir` writes a ``.gitignore`` of ``*``) and so is outside
+    every SHA `receipts.worktree_sha` takes; `isolation.log` goes to stderr;
+    `repo.stage_all` moves the index and not the tree; and the verify's own
+    droppings were swept before the gate's SHA was taken, not after it.
+
+    **A path is not enough, so the concession is a path and a stamp.** Every
+    writer in that list is a whole-file render under SCHEMA.md §2's stamp
+    discipline, and every one of them leaves the provenance stamp
+    `survey.parse_stamp` reads. So "the harness wrote this" is a question with
+    an answer already in the file, and conceding by filename alone would
+    concede more than the harness ever asked for: a COMMIT session that
+    rewrote ``FINDINGS.md`` would go through, and the damage there is not the
+    lost text but that the file then reads as human-authored and *every later
+    render refuses it* (`findings.write_findings`), so the record's rendering
+    is stuck for the rest of the run.
+
+    Asking for the stamp costs one file read per moved document and makes the
+    two cases separate as they should be: a sibling's stamped render passes,
+    an unstamped rewrite does not, and a *deleted* harness document does not
+    either, which is right and would otherwise have been conceded by a
+    membership test.
+
+    Which paths may be asked the question at all is
+    `isolation.is_harness_document`, asked as that predicate rather than
+    reimplemented as a list, which is the drift it exists to refuse.
+
+    Scoped items get this nearly for free. `receipts.worktree_sha` hashes only
+    ``parts/<item_id>`` for them, and every harness write above lands at the
+    run root and outside that subtree, so the comparison for a parallel item
+    concedes nothing at all.
+    """
+    now_tree = receipts.worktree_sha(root, item_scope)
+    if now_tree == gate_tree:
+        return ()
+    assembled = assembly.run_documents(conn, run_id)
+
+    def rendered_by_the_harness(path: str) -> bool:
+        if not (isolation.is_harness_document(path) or path in assembled):
+            return False
+        try:
+            text = (root / path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            # Gone, or no longer text. Either way there is no stamp to read
+            # and no render that could have left it in this state.
+            return False
+        return survey.parse_stamp(text) is not None
+
+    return tuple(
+        path
+        for path in receipts.tree_diff(root, gate_tree, now_tree)
+        if not rendered_by_the_harness(path)
+    )
+
+
+def _stale_after_gate(paths: tuple[str, ...], gate_tree: str) -> str:
+    """What a landing says when the tree stopped being the tree that verified.
+
+    Recorded as ``stale``, which is `receipts.GateVerdict`'s word for a tree
+    that moved under a passing verify, and reused because this is that
+    condition and not merely something the label fits. The gate says it when
+    the tree at gate time is not the tree the verify sequence closed on; this
+    says it when the tree at commit time is not the tree the gate passed on.
+    Same fact (the receipt names a tree that is not the one being committed),
+    same measurement (`receipts.worktree_sha` over the same scope), and the
+    same remedy, which is what settles it: a retry resets the run root to the
+    last commit, redoes the work and re-earns the receipt against whatever
+    tree it then produces. Inventing a second word for it would put two names
+    on one condition and make an operator learn which of them meant the tick
+    was refused for a reason a retry can clear.
+
+    So it rides `attempt.ItemAttempt.record_failure` onto the §3 breaker, like
+    every other ``stale``, and not `record_gate_halt`, which is for a verify
+    that is lying and will lie again.
+
+    It is *not* offered to ``on_foreign_commit``, and the difference from
+    `_history_moved` is worth saying. An additive foreign commit leaves the
+    tree exactly as the verify passed it, so the tick stays true and only the
+    attribution is wrong, and an operator may reasonably choose to correct the
+    record and carry on. Here the tree itself is not what was verified. There
+    is no honest setting under which the harness grants a tick to a tree
+    nothing checked, so there is nothing to configure.
+    """
+    named = ", ".join(paths[:8]) + ("..." if len(paths) > 8 else "")
+    return (
+        f"tick refused (stale): the run root changed after the receipt gate"
+        f" passed on tree {gate_tree[:12]}, and the harness did not write"
+        f" {named}. The only writes this span makes are the harness's own"
+        " whole-file renders (the DEVLOG entry, the assembled documents, the"
+        " recorders' documents), and each leaves the SCHEMA.md §2 provenance"
+        " stamp these do not carry. No receipt covers a write made here, so"
+        " the tick would attest to a tree no verify ever ran against."
+        " SPEC.md §9 makes the commit mechanically from the tree the verify"
+        " passed. If a step wrote this, it must not: the work belongs in"
+        " EXECUTE, where a verify still gets to see it."
+    )
+
+
 # What was *done* about a moved HEAD, kept apart from what was found about it.
 # `_history_moved` reports the finding and nothing else, because the same
 # finding produces three different endings and a sentence claiming a rewind
@@ -1512,10 +1659,17 @@ def _land_phase(
     # the sequence ended on and the tree about to be committed, and the span
     # between those two is where an edit by anything other than a verify
     # command shows up. See `receipts.check_gate`.
+    # Named rather than passed inline, because it is compared twice: once here,
+    # against the window the verify closed on, and once at the end of the
+    # landing, against the tree `commit_item` is about to stage. This is the
+    # tree the tick will be granted for, and everything between here and there
+    # has to be accounted for or the tick attests to something else
+    # (`_unaccounted_writes`).
+    gate_tree = receipts.worktree_sha(root, item_scope)
     verdict = receipts.check_gate(
         conn,
         item_id,
-        tree_sha=receipts.worktree_sha(root, item_scope),
+        tree_sha=gate_tree,
         window=window,
     )
     if verdict.status in ("drop", "control_passed"):
@@ -1564,18 +1718,19 @@ def _land_phase(
     # The other half of that scope: what the item wrote *outside* its part
     # directory, which the line above cannot see and no commit will take.
     # Captured at the same moment as the footprint, for the same reason (the
-    # tree is this item's own writing and COMMIT has no tools to change it)
-    # and reported after the commit, below. Serial items are not scanned at
-    # all: `stage_all` above already took the whole tree, so there is nothing
-    # outside it to lose.
+    # tree at this instant is this item's own writing) and reported after the
+    # commit, below. Serial items are not scanned at all: `stage_all` above
+    # already took the whole tree, so there is nothing outside it to lose.
     escaped_paths = () if item_scope is None else out_of_part_changes(root)
     # The item's whole footprint (1b-4): the worktree was reset to the last
     # commit at attempt start (or resumed from a transport-abandoned attempt's
     # tree — still this item's own writing), so the staged name-list at this
-    # moment is exactly what this item touched. Captured here — COMMIT has no
-    # tools and cannot change the tree. -z: raw NUL-separated names, so
-    # core.quotepath never octal-escapes a non-ASCII path into a spurious
-    # mismatch.
+    # moment is exactly what this item touched. Captured before the COMMIT step
+    # rather than after it, which is what keeps it a record of the item's work:
+    # the delegate path gave that step a whole tool loop in this tree, and
+    # `_unaccounted_writes` below is what now refuses anything it wrote there.
+    # -z: raw NUL-separated names, so core.quotepath never octal-escapes a
+    # non-ASCII path into a spurious mismatch.
 
     commit_payload = assemble_payload(
         "COMMIT",
@@ -1592,10 +1747,28 @@ def _land_phase(
         # written in is about to be given back, and a delegate runs its step
         # with ``cwd=`` whatever this argument says (SPEC.md §16). Anything it
         # wrote in the worktree would land after the transfer and be discarded
-        # without a word. It has no tools today, so nothing was being lost;
-        # what was wrong was that the only thing keeping it harmless was a fact
-        # about the tool table two modules away. Safe under stage 2 for the
-        # same reason the verify above it is: this runs inside the barrier.
+        # without a word. Safe under stage 2 for the same reason the verify
+        # above it is: this runs inside the barrier.
+        #
+        # **Corrected 2026-08-04.** This comment used to say "It has no tools
+        # today, so nothing was being lost", and that was the load-bearing
+        # sentence in the argument for handing this step the run root. It was
+        # true of `LoopExecutor`, which reads `step_tools.STEP_TOOLS` and finds
+        # COMMIT's empty tuple, and false of `DelegateExecutor`, which built
+        # one argv for all three steps with the permission gate conceded and no
+        # tool restriction at all. Every observation in LATER.md's two entries
+        # on this came from the delegate path, so the fact the safety argument
+        # rested on was false wherever the failures were being seen.
+        #
+        # Two things now hold it up instead, and neither is a fact about
+        # another module's table being remembered. The delegate's invocation
+        # carries the empty set itself (`step_tools.delegate_tool_argv`,
+        # exclusion), and the landing compares the tree the gate passed on with
+        # the tree about to be committed (`_unaccounted_writes`, a backstop
+        # that does not care which executor ran or whether its flags worked).
+        # ``cwd`` is deliberately not the wall: an absolute path reaches the
+        # run root from anywhere, so moving this step to a scratch directory
+        # would buy the appearance of a boundary and not a boundary.
         commit_step = executor.run_step(item_id, root, commit_payload)
     except TransientBackendError as exc:
         # Still in 'verifying' — release accepts that too (the COMMIT step
@@ -1708,6 +1881,20 @@ def _land_phase(
             # below carries the numbers; this carries the fact.
             isolation.log(f"{item_id}: {found}{_RECORDED_TAIL.format(where=where)}")
             spanned = True
+
+    # The tree half of the same span, asked after the history half because an
+    # unmade history is the worse finding and should be the one reported when
+    # both are true. Last, because the harness's own writes above it (the
+    # DEVLOG render, the assembled documents) are part of what has to be
+    # accounted for, and a check taken before them would have to predict them
+    # instead of reading them. `_unaccounted_writes` carries the accounting;
+    # `_stale_after_gate` carries why the answer is ``stale`` and why no
+    # setting reaches it.
+    strayed = _unaccounted_writes(
+        conn, root, att.run_id, gate_tree=gate_tree, item_scope=item_scope
+    )
+    if strayed:
+        return att.record_failure(_stale_after_gate(strayed, gate_tree))
 
     att.tick()
     info = commit_item(
