@@ -1191,7 +1191,52 @@ def _render_closed(
     ).fetchone()
     if amendments:
         lines.append(f"verifies amended: {amendments} (superseded ones kept)")
+    lines.extend(_acceptance_correction_lines(conn, run_id))
     return "\n".join(lines) + "\n"
+
+
+def _acceptance_correction_lines(
+    conn: sqlite3.Connection, run_id: str
+) -> list[str]:
+    """A corrected criterion, and what the corrected set says now.
+
+    SCHEMA.md §3's rule that an alerting condition invisible in a rendering
+    cannot be acted on, applied to the opposite case: a run recorded
+    `goal_unverified` whose criteria have since been corrected is a run whose
+    row and whose truth have come apart, and the row is what every reader
+    meets first. The recheck is deliberately not written into `end_reason`, so
+    this is where the two are shown together, never one without the other,
+    because the recheck alone would read as the run's own claim.
+    """
+    (corrections,) = conn.execute(
+        "SELECT COUNT(*) FROM event WHERE run_id = ? AND type = 'acceptance.amended'",
+        (run_id,),
+    ).fetchone()
+    if not corrections:
+        return []
+    lines = [
+        f"acceptance criteria amended: {corrections} (superseded ones kept;"
+        " the criterion text is unchanged)"
+    ]
+    row = conn.execute(
+        "SELECT data FROM event WHERE run_id = ? AND type = 'acceptance.rechecked'"
+        " ORDER BY seq DESC LIMIT 1",
+        (run_id,),
+    ).fetchone()
+    if row is not None:
+        data = json.loads(row[0])
+        reason = conn.execute(
+            "SELECT end_reason FROM run WHERE id = ?", (run_id,)
+        ).fetchone()[0]
+        lines.append(
+            f"rechecked on the corrected criteria: {data['passed']} of"
+            f" {data['criteria']} passed, which would be {data['would_be']}"
+        )
+        lines.append(
+            f"  the run row still says {reason}, and that stays true of the"
+            " moment it stopped"
+        )
+    return lines
 
 
 def _render_open(

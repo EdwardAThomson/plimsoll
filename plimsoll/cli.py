@@ -55,6 +55,7 @@ from plimsoll.db import open_db
 from plimsoll.events import events_path
 from plimsoll.executor import DelegateExecutor
 from plimsoll.findings import FINDINGS_FILENAME, FindingError, record_finding
+from plimsoll import interpret as interpret_acceptance
 from plimsoll.interpret import RefusingHumanOverwrite, interpret
 from plimsoll.lifecycle import run_loop
 from plimsoll.plan import (
@@ -297,12 +298,35 @@ def _report_unverified(conn, run_id: str) -> None:
     for entry in acceptance.get("failed", ()):
         print(f"  failed (exit {entry['exit_code']}): {entry['criterion']}")
         print(f"    {entry['command']}")
+        _print_criterion_id(entry)
     for entry in acceptance.get("unrunnable", ()):
         # Never called failed: it did not run, and saying otherwise points the
         # operator at their own work for a defect in ours.
         print(f"  could not run: {entry['criterion']}")
         print(f"    {entry['command']}")
         print(f"    {entry['complaint']}")
+        _print_criterion_id(entry)
+    if acceptance.get("passed_at_freeze"):
+        # The freeze baseline's one output. A criterion that was already true
+        # before any item ran is not evidence that the run did anything, and
+        # this is the only place a reader of the ending would meet that.
+        print(
+            f"  {len(acceptance['passed_at_freeze'])} criteria also passed at"
+            " freeze, before any item ran, so they attest to nothing this run"
+            " built."
+        )
+
+
+def _print_criterion_id(entry: dict) -> None:
+    """Name the criterion, so a wrong one can be corrected without grepping.
+
+    Absent from every run frozen before schema v24, which had no ids to print.
+    """
+    if entry.get("criterion_id"):
+        print(
+            f"    {entry['criterion_id']} : if this criterion is itself wrong:"
+            " plimsoll amend-acceptance"
+        )
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -474,6 +498,40 @@ def cmd_run(args: argparse.Namespace) -> int:
             "SELECT count(*) FROM item WHERE run_id = ?", (run_id,)
         ).fetchone()[0]
         print(f"plan: {count} item(s), frozen", flush=True)
+
+        # The criteria, executed once before any item does work. A criterion
+        # that already passes here has asserted nothing about what this run is
+        # about to build, which is SPEC.md §3 rule 3's negative control asked
+        # of the run's own goal instead of an item's verify. Recorded, never a
+        # refusal: on an adopt or extend run against an existing tree, passing
+        # at freeze is the ordinary case.
+        #
+        # Here rather than inside PLAN or the loop because this is the one
+        # place that is after the criteria exist and before anything has been
+        # built, and it is on the near side of `--detach` so an attached run
+        # and a detached one both get it.
+        baseline = interpret_acceptance.freeze_baseline(
+            conn, events_path(root), run_id, root, now=now
+        )
+        already = [r for r in baseline.results if r.passed]
+        print(
+            f"acceptance baseline: {len(already)} of {len(baseline.results)}"
+            " criteria already pass before any item has run",
+            flush=True,
+        )
+        if already and interp.decision == "create":
+            # Only on `create`, where the tree was empty a moment ago and a
+            # passing criterion is therefore suspect on its face. Saying it on
+            # an adopt run would be crying wolf at the ordinary case, which is
+            # how a signal stops being read.
+            print(
+                "  on a `create` run that is worth a look: a criterion true"
+                " before the work started cannot be evidence that the work"
+                " happened.",
+                flush=True,
+            )
+            for result in already:
+                print(f"  already true: {result.criterion}", flush=True)
 
         # SPEC.md §6's mandatory first-step-of-every-run re-probe (operator
         # decision, notes/memory-design.md §9's resolution): every
@@ -981,6 +1039,95 @@ def cmd_amend(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_amend_acceptance(args: argparse.Namespace) -> int:
+    """Replace an acceptance criterion the run has proved wrong.
+
+    `amend-verify` one level up, and a subcommand for the same reason: the
+    delegate executor owns its own tool loop, so a shell command is the one
+    channel both executors reach.
+
+    The gate is `amend.amend_acceptance`'s and its refusals are re-raised
+    verbatim. What this owns is which run, what happens afterwards, and saying
+    which of the two happened, because that differs by whether the run is
+    still going, and it is the part an operator most needs to be told without
+    having to know the rule.
+
+    The ended case is the ordinary one, and by construction rather than by
+    policy: the criteria execute once, at the point the run would otherwise
+    end, so the earliest moment anyone can know one is wrong is after that.
+    The gate requires the criterion to have failed at the ending, which is why
+    the branch below is short. A run whose criteria executed and which is
+    nonetheless still open is a run that died between `run_acceptance` and
+    `end_run`; it has stated no verdict yet, so there is nothing to recheck
+    and nothing to say beyond what was amended.
+
+    On an **ended** run the verdict does not move. The criteria are executed
+    again (`recheck_acceptance`) and the answer is recorded beside the run's
+    own ending rather than in it, marked as later by `after_run_ended`, by its
+    position after `run.ended` in the stream, and by being a different event
+    type entirely. A run that silently became `goal_verified` afterwards would
+    be a worse record than one that stayed wrong: nothing would then separate
+    a goal that was met from a check that was rewritten until it passed.
+
+    The recheck runs every criterion, not only the amended one. A verdict
+    assembled from one fresh answer and fifteen remembered ones is not a
+    verdict about any single moment, which is the defect this whole file keeps
+    repairing in other places.
+    """
+    root = Path(args.directory).expanduser().resolve()
+    _require_state(root)
+    conn = open_db(root)
+    try:
+        run = _latest_open_run(conn)
+        run_id = run["id"]
+        after_end = run["ended_at"] is not None
+        end_reason = run["end_reason"]
+        try:
+            new_id = amend.amend_acceptance(
+                conn,
+                events_path(root),
+                run_id,
+                root=root,
+                criterion_id=args.criterion,
+                command=args.command,
+                justified_by=args.justified_by,
+                negative_control=args.negative_control,
+                now=int(time.time()),
+            )
+        except amend.AmendError as exc:
+            raise CliError(str(exc)) from exc
+        print(f"amended {args.criterion} -> {new_id} (run {run_id})")
+        print(f"justified by {args.justified_by}; the superseded criterion is kept")
+        if not after_end:
+            print(
+                f"run {run_id} has not closed, so it has claimed no verdict to"
+                " recheck; the corrected criterion is what any later ending"
+                " will execute"
+            )
+            return 0
+        verdict = interpret_acceptance.recheck_acceptance(
+            conn, events_path(root), run_id, root, now=int(time.time())
+        )
+        would_be = lifecycle.goal_verdict(run["mode"], verdict)
+        summary = verdict.summary()
+    finally:
+        conn.close()
+
+    print(
+        f"run {run_id} had already ended ({end_reason}): the run row keeps that"
+        " verdict, because it is true about the moment the run stopped"
+    )
+    print(
+        f"rechecked on the corrected criteria: {summary['passed']} of"
+        f" {summary['criteria']} passed, which would be {would_be}"
+    )
+    for entry in summary.get("failed", ()):
+        print(f"  still failing (exit {entry['exit_code']}): {entry['criterion']}")
+    for entry in summary.get("unrunnable", ()):
+        print(f"  still cannot run: {entry['criterion']}")
+    return 0 if would_be == "goal_verified" else 1
+
+
 def cmd_unblock(args: argparse.Namespace) -> int:
     """Release a parked item, on the operator's authority and their reason.
 
@@ -1322,6 +1469,47 @@ def build_parser() -> argparse.ArgumentParser:
         " written, and the amendment is refused if it passes",
     )
     amd.set_defaults(func=cmd_amend)
+
+    ama = sub.add_parser(
+        "amend-acceptance",
+        help="replace an acceptance criterion this run has proved wrong",
+        description="The same door as amend-verify, one level up. An acceptance"
+        " criterion decides the run's own verdict and had none of a verify's"
+        " protections: run r_43aca2c63ab3 built all eight of its items, passed"
+        " fifteen of sixteen criteria, and was recorded goal_unverified by a"
+        " sixteenth that printed the four modules it had found and then"
+        " declared them missing. The price is a verify's price and one more:"
+        " an established finding of this run naming the criterion, a negative"
+        " control that is executed here and must fail, and the criterion"
+        " itself must have executed at this run's ending and not passed."
+        " Only the command is replaced: the criterion's text is carried"
+        " forward untouched, because restating what a run is judged on is not"
+        " a correction. On a run that has ended the verdict does not move: the"
+        " criteria are executed again and the answer is recorded beside the"
+        " ending, never in it.",
+    )
+    ama.add_argument("directory", help="the run's root")
+    ama.add_argument(
+        "--criterion",
+        required=True,
+        help="the a_... id of the criterion to replace, as named on the"
+        " run.ended payload and on its acceptance.ran events",
+    )
+    ama.add_argument("--command", required=True, help="the corrected command")
+    ama.add_argument(
+        "--justified-by",
+        required=True,
+        help="the f_... id of an established finding of this run that names"
+        " --criterion and shows its premise false",
+    )
+    ama.add_argument(
+        "--negative-control",
+        required=True,
+        help="a command that must exit non-zero, proving the replacement can"
+        " fail (SPEC.md §3 rule 3). It is run here, before the amendment is"
+        " written, and the amendment is refused if it passes",
+    )
+    ama.set_defaults(func=cmd_amend_acceptance)
 
     unb = sub.add_parser(
         "unblock",

@@ -56,10 +56,40 @@ one does. That is the fifth freeze judgement's argument applied one step
 earlier: nothing has been built yet, so the cost of noticing is nil, and run
 r_d8fd827fa511 is what a command validated under one shell and executed under
 another costs later.
+
+**A criterion can be wrong** (2026-08-04, schema v24). Run ``r_43aca2c63ab3``
+built all eight of its items, ran 114 of its own tests green, and was recorded
+``goal_unverified`` by one criterion of sixteen whose command walked the
+``ast`` for ``ImportFrom`` nodes only and then declared the four plain
+``import rpg_core.quests``-style imports missing. Fifteen criteria passed; the
+sixteenth printed the modules it had found and concluded they were absent. The
+code was right and the check was wrong, and nothing anywhere could say so.
+
+That is LATER.md's "A frozen verify that is wrong has no correction path" one
+level up, and it arrived with none of the protections that section's
+resolution built for verifies: no negative control, no correction path, no
+gate, nothing. Three things close it, and the shape is deliberately the one
+``amend-verify`` already established rather than a new one:
+
+- ``criterion_id`` gives each criterion a derived, stable identity, so a
+  correction and an execution can be statements about the same slot.
+- ``recorded_acceptance`` folds ``acceptance.amended`` events over the base
+  list. The store is still the event; corrections are appended, never edited
+  in, which is ``finding.supersedes``'s pattern. Only the command is
+  replaceable: the criterion's text is carried forward untouched, because an
+  agent able to restate what it is being judged on can pass any run.
+- ``recheck_acceptance`` asks the corrected criteria again on a run that has
+  ended, and records the answer *beside* ``run.end_reason`` rather than in it.
+
+``freeze_baseline`` is the prevention that ships alongside: the criteria are
+executed once before any item does work, so a criterion that was already true
+is visible as one. Its own docstring says plainly which defects that catches
+and which (including the one above) it does not.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from dataclasses import dataclass
@@ -79,6 +109,17 @@ GENERATED_BY = "plimsoll/0.1"
 # one level up, and a hang here would otherwise hold a finished run open for
 # ever; `verify._run_shell` turns it into exit 124 rather than an exception.
 ACCEPTANCE_TIMEOUT_S = 600
+
+# The freeze baseline's ceiling, and deliberately far under the one above.
+# That pass decides nothing: its whole output is "this criterion was already
+# true before any work happened", and a criterion still running after a minute
+# against an unbuilt tree has answered the interesting part of that question
+# already. Sixteen criteria at ten minutes each is a preamble that could run
+# for hours before the first item started, which is a real cost paid for a
+# diagnostic; at one minute the worst case is minutes and the typical case is
+# milliseconds. A criterion that exceeds it records exit 124 (`_run_shell`
+# converts the hang), which is "did not settle", not "failed".
+FREEZE_TIMEOUT_S = 60
 
 # SCHEMA.md §2: stamp, then these sections, in this order.
 SPEC_SECTIONS = ("Goal", "Mode", "Acceptance", "Scope", "Out of scope", "Environment")
@@ -194,6 +235,13 @@ class Assumption:
 class AcceptanceEntry:
     criterion: str
     command: str
+    # Empty until the entry is read back out of the stream, where the id is
+    # derived (`criterion_id`). Nothing INTERPRET emits carries one, because
+    # the id names a *slot* in this run's criteria rather than anything the
+    # model chose, exactly as `plan` derives a `v_...` for a verify the model
+    # only gave a command for. Defaulted so every existing constructor call
+    # (`_validate_args`, and six test modules) is unchanged.
+    criterion_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -659,6 +707,7 @@ class AcceptanceRun:
     command: str
     exit_code: int | None
     complaint: str | None = None
+    criterion_id: str = ""
 
     @property
     def ran(self) -> bool:
@@ -675,6 +724,11 @@ class AcceptanceVerdict:
 
     results: tuple[AcceptanceRun, ...]
     shell: str
+    # Criteria that also passed at freeze, before any item had done work. Empty
+    # on every run before schema v24 and on every run whose freeze pass found
+    # nothing already true. See `freeze_baseline` for what it does and does not
+    # prove.
+    passed_at_freeze: tuple[str, ...] = ()
 
     @property
     def known(self) -> bool:
@@ -708,7 +762,7 @@ class AcceptanceVerdict:
         """
         failed = [r for r in self.results if r.ran and not r.passed]
         unrunnable = [r for r in self.results if not r.ran]
-        return {
+        summary = {
             "criteria": len(self.results),
             "passed": sum(1 for r in self.results if r.passed),
             "verified": self.verified if self.known else None,
@@ -718,6 +772,11 @@ class AcceptanceVerdict:
                     "criterion": r.criterion,
                     "command": r.command,
                     "exit_code": r.exit_code,
+                    # The id `plimsoll amend-acceptance --criterion` takes. A
+                    # failing criterion is the only one anybody has cause to
+                    # correct, and an operator told which criterion failed but
+                    # not what to name it has been sent to grep the stream.
+                    "criterion_id": r.criterion_id,
                 }
                 for r in failed
             ],
@@ -726,10 +785,66 @@ class AcceptanceVerdict:
                     "criterion": r.criterion,
                     "command": r.command,
                     "complaint": r.complaint,
+                    "criterion_id": r.criterion_id,
                 }
                 for r in unrunnable
             ],
         }
+        if self.passed_at_freeze:
+            # Only when there is something to say. A key that is `[]` on every
+            # healthy run is a key readers learn to skip.
+            summary["passed_at_freeze"] = list(self.passed_at_freeze)
+        return summary
+
+
+def criterion_id(run_id: str, ordinal: int) -> str:
+    """The id of the ``ordinal``-th criterion INTERPRET recorded for this run.
+
+    Mechanical and derived, never model-chosen, exactly as ``plan`` mints a
+    ``v_...`` for a verify the model supplied only a command for. It names a
+    *slot* rather than a string, so a criterion keeps its identity when its
+    command is corrected, which is what makes "this criterion was amended"
+    and "this criterion failed" statements about the same thing.
+
+    Derived rather than stored so that every run in every existing database
+    already has one: the criteria were emitted as a bare list and nothing
+    could go back and number them.
+    """
+    digest = hashlib.sha256(f"{run_id}:acceptance:{ordinal}".encode()).hexdigest()
+    return f"a_{digest[:12]}"
+
+
+def amended_criterion_id(run_id: str, seq: int) -> str:
+    """The id of the ``seq``-th correction made to this run's criteria.
+
+    A replacement gets a new id rather than inheriting the one it supersedes,
+    which is ``amend.verify_id``'s rule and it is the same rule for the same
+    reason: a second correction must name the heir, so a chain reads forwards
+    and "which command was this receipt earned against" has one answer.
+    """
+    digest = hashlib.sha256(f"{run_id}:acceptance:amend:{seq}".encode()).hexdigest()
+    return f"a_{digest[:12]}"
+
+
+def _amendments(conn: sqlite3.Connection, run_id: str) -> list[dict]:
+    """Every ``acceptance.amended`` payload for this run, oldest first."""
+    return [
+        json.loads(row[0])
+        for row in conn.execute(
+            "SELECT data FROM event WHERE run_id = ? AND type = 'acceptance.amended'"
+            " ORDER BY seq",
+            (run_id,),
+        )
+    ]
+
+
+def superseded_criteria(conn: sqlite3.Connection, run_id: str) -> dict[str, str]:
+    """Criterion ids a later amendment has replaced, mapped to their heir."""
+    return {
+        data["supersedes"]: data["criterion_id"]
+        for data in _amendments(conn, run_id)
+        if data.get("supersedes")
+    }
 
 
 def recorded_acceptance(
@@ -748,6 +863,24 @@ def recorded_acceptance(
     before this event was emitted. That is a real answer and not a failure:
     those runs recorded no criteria, and the ending says so rather than
     inventing a verdict.
+
+    **Corrections are folded in here** (schema v24), which is what makes this
+    the one read path worth having: every caller that asks what the criteria
+    are gets the corrected ones, and nothing downstream has to remember to
+    ask a second question. ``interpret.completed`` is not edited and never
+    could be: the event says what INTERPRET said, and that stays true. An
+    ``acceptance.amended`` event says what was later established about one of
+    them, and this replaces the entry it supersedes, in stream order, so a
+    chain of corrections resolves to its last link. The pattern is
+    ``finding.supersedes``: the superseded statement survives in full and the
+    live view skips it.
+
+    Only the *command* is replaced. The criterion's text is carried forward
+    from the entry being superseded and is not a parameter of the amendment
+    anywhere in this codebase, which is the line between correcting a wrong
+    check and rewriting the goal it checks. An agent that could restate the
+    criterion could pass any run by lowering what it asked for, and the freeze
+    exists precisely so it cannot.
     """
     row = conn.execute(
         "SELECT data FROM event WHERE run_id = ? AND type = 'interpret.completed'"
@@ -756,11 +889,175 @@ def recorded_acceptance(
     ).fetchone()
     if row is None:
         return ()
-    entries = json.loads(row[0]).get("acceptance") or []
+    recorded = json.loads(row[0]).get("acceptance") or []
+    entries = [
+        AcceptanceEntry(
+            criterion=entry["criterion"],
+            command=entry["command"],
+            criterion_id=criterion_id(run_id, ordinal),
+        )
+        for ordinal, entry in enumerate(
+            e for e in recorded if e.get("criterion") and e.get("command")
+        )
+    ]
+    for data in _amendments(conn, run_id):
+        for index, entry in enumerate(entries):
+            if entry.criterion_id == data.get("supersedes"):
+                entries[index] = AcceptanceEntry(
+                    criterion=entry.criterion,
+                    command=data["command"],
+                    criterion_id=data["criterion_id"],
+                )
+                break
+    return tuple(entries)
+
+
+def _execute_criteria(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    run_id: str,
+    root: str | Path,
+    *,
+    now: int,
+    phase: str,
+    timeout_s: int,
+) -> AcceptanceVerdict:
+    """Execute this run's live criteria once and record what each one did.
+
+    Shared by the three moments a criterion is ever executed: the freeze
+    baseline, the run's ending, and a recheck after a correction. One body,
+    because three copies of the verify envelope is how a check comes to be run
+    under different rules depending on who asked, and the whole point of
+    reading these results against each other is that they are comparable.
+
+    The shell is the run's recorded one and the command is parsed before it is
+    executed, both through ``verify``: same binary, same envelope, same
+    sandbox, and the same treatment of a hang (exit 124). A command that will
+    not parse is recorded as not run, never as failed.
+    """
+    shell = verify.shell_for_run(conn, run_id)
+    root = Path(root)
+    event_type = "acceptance.baseline" if phase == "freeze" else "acceptance.ran"
+    results: list[AcceptanceRun] = []
+    for entry in recorded_acceptance(conn, run_id):
+        complaint = verify.syntax_error(entry.command, shell=shell)
+        if complaint is None:
+            # `verify._run_shell` by name, as `amend` borrows it and for the
+            # same reason: it is where the verify envelope lives, and a second
+            # copy would judge the run's own goal in a weaker sandbox than the
+            # one every item's verify was judged in.
+            exit_code, output = verify._run_shell(
+                entry.command, root, timeout_s, shell=shell
+            )
+        else:
+            exit_code, output = None, complaint
+        results.append(
+            AcceptanceRun(
+                criterion=entry.criterion,
+                command=entry.command,
+                exit_code=exit_code,
+                complaint=complaint,
+                criterion_id=entry.criterion_id,
+            )
+        )
+        # Imported here for the reason `record_assumption` is: `receipts` is
+        # further down the same stack and only this function needs it.
+        from plimsoll.receipts import output_tail
+
+        tail, truncated = output_tail(output)
+        # No duration on the event, deliberately: `verify.ran` carries none
+        # either (the receipt behind it is where an item's timings live), and
+        # a wall-clock reading in the payload would make two identical runs
+        # produce two different streams, which `test_executor_protocol`
+        # compares byte for byte to prove the executor seam changes nothing.
+        append_event(
+            conn,
+            path,
+            run_id,
+            event_type,
+            data={
+                "criterion": entry.criterion,
+                "command": entry.command,
+                "exit_code": exit_code,
+                "ran": complaint is None,
+                "shell": shell,
+                "ran_at": now,
+                "output_tail": tail,
+                "output_truncated": truncated,
+                # Which criterion this was, so a later correction and this
+                # execution are statements about the same slot, and which of
+                # the three moments it was, so an ending and a recheck of the
+                # same run are never counted as one another.
+                "criterion_id": entry.criterion_id,
+                "phase": phase,
+            },
+        )
+    return AcceptanceVerdict(results=tuple(results), shell=shell)
+
+
+def passed_at_freeze(conn: sqlite3.Connection, run_id: str) -> tuple[str, ...]:
+    """Criterion ids that already passed at freeze, before any item worked.
+
+    Read back rather than carried, because the freeze pass and the ending are
+    separated by the whole run and, on a detached run, by a process boundary.
+    """
     return tuple(
-        AcceptanceEntry(criterion=entry["criterion"], command=entry["command"])
-        for entry in entries
-        if entry.get("criterion") and entry.get("command")
+        json.loads(row[0])["criterion_id"]
+        for row in conn.execute(
+            "SELECT data FROM event WHERE run_id = ? AND type = 'acceptance.baseline'"
+            " ORDER BY seq",
+            (run_id,),
+        )
+        if json.loads(row[0]).get("exit_code") == 0
+    )
+
+
+def freeze_baseline(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    run_id: str,
+    root: str | Path,
+    *,
+    now: int,
+) -> AcceptanceVerdict:
+    """Execute the criteria once at freeze, before any item has done work.
+
+    The cheap prevention, and its limits are worth stating precisely because
+    they are narrow. On a ``create`` run the tree is empty when this runs, so
+    a criterion that *passes* here has asserted nothing about the work the run
+    is about to do, which is SPEC.md §3 rule 3's negative control ("a
+    verification that has never failed is not evidence") asked one level up,
+    of the run's own goal. It is recorded on the ending
+    (``AcceptanceVerdict.passed_at_freeze``) and reaches the operator there.
+
+    What it does **not** catch is the defect that motivated the correction
+    path beside it. Run ``r_43aca2c63ab3``'s sixteenth criterion failed at
+    freeze, correctly, because nothing was built; it then failed at the end,
+    incorrectly, because its predicate was inverted. Freeze-to-end is
+    fail-then-fail either way, and no reading of that pair distinguishes a
+    wrong check from an unmet goal. This is prevention for a different defect
+    (a criterion that cannot fail) that happens to be cheap enough to take.
+
+    Never a refusal, and it must not become one. On an ``adopt`` or ``extend``
+    run against an existing tree, passing at freeze is the ordinary case and
+    frequently the point: the criteria describe an end state some of which
+    already holds. Refusing there would stop exactly the runs the harness is
+    best at.
+
+    ``FREEZE_TIMEOUT_S``, not the ending's ten minutes. A criterion is often a
+    whole test suite and this is a pass whose result decides nothing, so it is
+    bounded to something an operator will not notice; a criterion that needs
+    longer than a minute against an unbuilt tree records exit 124, which reads
+    as "did not settle" and is the honest answer.
+    """
+    return _execute_criteria(
+        conn,
+        path,
+        run_id,
+        root,
+        now=now,
+        phase="freeze",
+        timeout_s=FREEZE_TIMEOUT_S,
     )
 
 
@@ -781,10 +1078,13 @@ def run_acceptance(
     these are not steps in a sequence and an operator deciding what to do next
     wants the whole picture rather than the first thing to break.
 
-    The shell is the run's recorded one and the command is parsed before it is
-    executed, both through ``verify``: same binary, same envelope, same
-    sandbox, and the same treatment of a hang (exit 124). A command that will
-    not parse is recorded as not run, never as failed.
+    The criteria are the *live* ones (``recorded_acceptance`` folds in any
+    correction), so a criterion amended while the run was still going is
+    executed here in its corrected form and the ending it earns is honest
+    without anything further being recorded. That is the whole of what an
+    amendment does to a live run, and it is deliberately all of it: the run is
+    still able to act on the correction, so the correction takes effect in the
+    ordinary way rather than as an annotation.
 
     Cost: shell, not model. Each criterion is one ``<shell> -n`` and at most
     one execution of a command INTERPRET wrote as a check, which is the same
@@ -793,53 +1093,79 @@ def run_acceptance(
 
     ``now`` is the recording timestamp, passed in and never clocked here.
     """
-    shell = verify.shell_for_run(conn, run_id)
-    root = Path(root)
-    results: list[AcceptanceRun] = []
-    for entry in recorded_acceptance(conn, run_id):
-        complaint = verify.syntax_error(entry.command, shell=shell)
-        if complaint is None:
-            # `verify._run_shell` by name, as `amend` borrows it and for the
-            # same reason: it is where the verify envelope lives, and a second
-            # copy would judge the run's own goal in a weaker sandbox than the
-            # one every item's verify was judged in.
-            exit_code, output = verify._run_shell(
-                entry.command, root, ACCEPTANCE_TIMEOUT_S, shell=shell
-            )
-        else:
-            exit_code, output = None, complaint
-        results.append(
-            AcceptanceRun(
-                criterion=entry.criterion,
-                command=entry.command,
-                exit_code=exit_code,
-                complaint=complaint,
-            )
-        )
-        # Imported here for the reason `record_assumption` is: `receipts` is
-        # further down the same stack and only this function needs it.
-        from plimsoll.receipts import output_tail
+    verdict = _execute_criteria(
+        conn,
+        path,
+        run_id,
+        root,
+        now=now,
+        phase="ending",
+        timeout_s=ACCEPTANCE_TIMEOUT_S,
+    )
+    return AcceptanceVerdict(
+        results=verdict.results,
+        shell=verdict.shell,
+        passed_at_freeze=passed_at_freeze(conn, run_id),
+    )
 
-        tail, truncated = output_tail(output)
-        # No duration on the event, deliberately: `verify.ran` carries none
-        # either (the receipt behind it is where an item's timings live), and
-        # a wall-clock reading in the payload would make two identical runs
-        # produce two different streams, which `test_executor_protocol`
-        # compares byte for byte to prove the executor seam changes nothing.
-        append_event(
-            conn,
-            path,
-            run_id,
-            "acceptance.ran",
-            data={
-                "criterion": entry.criterion,
-                "command": entry.command,
-                "exit_code": exit_code,
-                "ran": complaint is None,
-                "shell": shell,
-                "ran_at": now,
-                "output_tail": tail,
-                "output_truncated": truncated,
-            },
-        )
-    return AcceptanceVerdict(results=tuple(results), shell=shell)
+
+def recheck_acceptance(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    run_id: str,
+    root: str | Path,
+    *,
+    now: int,
+) -> AcceptanceVerdict:
+    """Ask the corrected criteria again, on a run that has already ended.
+
+    **The run row does not move.** ``run.end_reason`` still says what the run
+    earned at the moment it stopped, and that remains a true statement about a
+    moment that existed: those criteria, that tree, that verdict. A run that
+    silently became ``goal_verified`` weeks later would be a worse record than
+    one that stayed wrong, because nothing would then distinguish a goal that
+    was met from a goal whose test was rewritten until it passed.
+
+    This is ``amend.unpark``'s rule at the run level, and the precedent is
+    exact: an amendment after the end is legal, the *transition* it would
+    otherwise cause is refused, and the correction lands beside the original
+    as a later, dated statement. What ``unpark`` refuses for an item's state,
+    this refuses for the run's verdict.
+
+    ``acceptance.rechecked`` carries the verdict the corrected criteria would
+    have earned (``would_be``), which is the actionable number, alongside
+    ``amendments``: how many criteria this run has had corrected, so that
+    "16 of 16" read months later cannot be mistaken for what the run originally
+    claimed. Per-criterion detail lands as ``acceptance.ran`` with
+    ``phase: "recheck"``, so the two executions of the same criterion are
+    comparable and are never counted as one another.
+    """
+    verdict = _execute_criteria(
+        conn,
+        path,
+        run_id,
+        root,
+        now=now,
+        phase="recheck",
+        timeout_s=ACCEPTANCE_TIMEOUT_S,
+    )
+    # Imported here rather than at module scope: `lifecycle` imports this
+    # module, so the reverse edge at import time would close a cycle. The
+    # verdict rule is `goal_verdict`'s and is not restated here, because two
+    # copies of it would be two answers to "what would this run have earned".
+    from plimsoll.lifecycle import goal_verdict
+
+    mode = conn.execute("SELECT mode FROM run WHERE id = ?", (run_id,)).fetchone()[0]
+    append_event(
+        conn,
+        path,
+        run_id,
+        "acceptance.rechecked",
+        data={
+            **verdict.summary(),
+            "would_be": goal_verdict(mode, verdict),
+            "amendments": len(_amendments(conn, run_id)),
+            "rechecked_at": now,
+        },
+    )
+    return verdict

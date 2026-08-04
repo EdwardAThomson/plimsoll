@@ -28,7 +28,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 23
+SCHEMA_VERSION = 24
 
 STATE_DIR = ".plimsoll"
 # Run roots created before the tool was named carry `.harness/`. They are read
@@ -280,6 +280,33 @@ EVENT_TYPES: tuple[str, ...] = (
     # nothing), carrying ``{round, cost_usd, model, grew, reason}``.
     # `bounds.run_spend_usd` sums this alongside `attempt.cost_usd`.
     "growth.turn",
+    # v24. An acceptance criterion the run proved wrong, replaced. The
+    # acceptance analogue of `verify.amended`, and append-only for the same
+    # reason `finding.supersedes` is: the criteria live on `interpret.completed`
+    # and that event is a statement about a moment, so a correction is a later
+    # statement rather than an edit of an earlier one. Carries
+    # `{criterion_id, supersedes, criterion, command, justified_by,
+    # negative_control, negative_control_exit, replacement_exit,
+    # after_run_ended}`. `interpret.recorded_acceptance` folds these over the
+    # base list in seq order, so every reader of the criteria sees the
+    # corrected ones and nothing has to remember to ask.
+    "acceptance.amended",
+    # v24. The run's criteria executed again, after one of them was corrected.
+    # A separate type rather than a second `run.ended`, because the run ended
+    # once and that is a fact: this says what the same criteria would decide
+    # now, and `run.end_reason` is deliberately not moved by it. Carries the
+    # `AcceptanceVerdict.summary()` shape plus `would_be` (the `end_reason`
+    # this recheck would have earned) and `rechecked_at`.
+    "acceptance.rechecked",
+    # v24. One criterion executed at freeze, before any item has done work.
+    # Not `acceptance.ran`, whose documented meaning is the execution at the
+    # run's ending and whose readers count it as the verdict: this is the
+    # baseline that execution is read against. On a `create` run almost
+    # nothing exists yet, so a criterion that passes here asserts nothing
+    # about the work, which is the acceptance-criteria analogue of SPEC.md §3
+    # rule 3's negative control. Recorded, never a refusal: on an `adopt` or
+    # `extend` run passing at freeze is the ordinary case.
+    "acceptance.baseline",
 )
 
 _EVENT_TYPE_SQL = ", ".join(f"'{t}'" for t in EVENT_TYPES)
@@ -999,6 +1026,24 @@ CREATE INDEX idx_memo_run_id ON memo(run_id);
 # as v9, v12 and v17 did before anything else needed adding alongside it.
 _DDL_V23 = _DDL_V8
 
+# Schema v24: the registry admits `acceptance.amended`, `acceptance.rechecked`
+# and `acceptance.baseline`, so the event table needs the rebuild v8, v9, v12,
+# v17, v21, v22 and v23 each paid for a new type. Nothing else changes.
+#
+# No table for the criteria, and that is the decision this migration records
+# rather than a thing it postponed. `interpret.recorded_acceptance`'s own
+# docstring says why they live on `interpret.completed`: written once, never
+# updated, needed at exactly one later moment, and unreconstructable from
+# `SPEC.md` on an `adopt` run that writes none. An amendment does not make
+# them mutable; it makes the store append-only, which it already was. The
+# alternative (an `acceptance_criterion` table with a `supersedes` column,
+# mirroring `verify_cmd`) would have bought an index nothing needs, a freeze
+# trigger nothing fires, and a second home for a value that would then have to
+# be kept in step with the event that is still the record of what INTERPRET
+# said. `finding.supersedes` is the established correction pattern and it is
+# append-only; this is that pattern with the stream as the table.
+_DDL_V24 = _DDL_V8
+
 _MIGRATIONS: dict[int, str] = {
     1: _DDL_V1,
     2: _DDL_V2,
@@ -1023,6 +1068,7 @@ _MIGRATIONS: dict[int, str] = {
     21: _DDL_V21,
     22: _DDL_V22,
     23: _DDL_V23,
+    24: _DDL_V24,
 }
 
 TABLES = (
