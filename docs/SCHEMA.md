@@ -16,6 +16,16 @@ SQLite, at `.plimsoll/state.db` in the run's worktree. Chosen because fractal
 survived restarts by keeping state out of the process and `[Hermes]` does the
 same; the durable queue is also what makes `resume` nearly free (§7).
 
+> **Amendment, 2026-08-04.** `state.db` is scoped to the target repository,
+> not to one run. A second `plimsoll run` invoked against the same directory
+> opens the same database rather than starting a fresh one, so any row not
+> filtered to `run_id` at read time — `probe` and `global`/`project`-scoped
+> `memo` rows (§1 below), among others — is already visible to, and mutable
+> by, every subsequent run against that directory. This was previously stated
+> only as an aside inside §3's `memory.contradicted` amendment; it is a
+> property of `state.db` itself and belongs here, where a reader checking
+> "does this persist across invocations" would look first.
+
 ### The one rule the schema exists to enforce
 
 **`item.state` is written only by the harness.** No model output sets it, and
