@@ -361,62 +361,99 @@ def _alarms(
 ) -> list[str]:
     """The conditions that mean "stop reading and do something", first.
 
-    Everything else in this report is a description. These are the two states
-    where the run needs the operator and cannot get them, and both were
-    previously legible only by inference: a stall showed up as a long "since
-    last established" window the reader had to judge for themselves, and an
-    exhausted queue showed up as nothing whatsoever.
+    Everything else in this report is a description. Exhaustion and a stall
+    are states where the run needs the operator and cannot get them, and both
+    were previously legible only by inference: a stall showed up as a long
+    "since last established" window the reader had to judge for themselves,
+    and an exhausted queue showed up as nothing whatsoever. A contradiction
+    (below) is weaker than either: evidence the plan may rest on a stale
+    fact, not necessarily an emergency, and unlike the other two it has no
+    "current" state to fall out of, so it renders even once a run has ended
+    (a finished run's plan having been built on a fact that later changed is
+    still true after the run stops).
 
     Ordered by what has to be acted on: exhaustion is terminal without
-    intervention, a stall may still resolve itself. A run that is neither
-    prints nothing here, which is the point — an alarm that shows on healthy
-    runs is wallpaper within a day.
+    intervention, a stall may still resolve itself, a contradiction is
+    evidence rather than either. A run with none of these prints nothing
+    here, which is the point: an alarm that shows on healthy runs is
+    wallpaper within a day.
     """
-    if run["ended_at"] is not None:
-        # A finished run's history is not an emergency. Both conditions below
-        # describe a run that is supposed to still be going.
-        return []
+    action_lines: list[str] = []
+    if run["ended_at"] is None:
+        # The three checks below describe a run that is supposed to still be
+        # going; a finished run's history is not an emergency.
+        exhausted = conn.execute(
+            "SELECT data FROM event WHERE run_id = ? AND type = 'run.exhausted'"
+            " ORDER BY seq DESC LIMIT 1",
+            (run["id"],),
+        ).fetchone()
+        if exhausted is not None and _exhaustion_is_current(conn, run["id"]):
+            data = json.loads(exhausted[0])
+            names = ", ".join(data.get("blocked") or []) or "none recorded"
+            action_lines.append(
+                f"EXHAUSTED — the queue has nothing runnable: {data.get('items_done')}"
+                f" of {data.get('items_total')} done, blocked on {names},"
+                f" {data.get('waiting_on_blocked')} item(s) waiting on those."
+            )
+            action_lines += _what_is_owed(conn, run, root)
 
-    lines: list[str] = []
-    exhausted = conn.execute(
-        "SELECT data FROM event WHERE run_id = ? AND type = 'run.exhausted'"
-        " ORDER BY seq DESC LIMIT 1",
-        (run["id"],),
-    ).fetchone()
-    if exhausted is not None and _exhaustion_is_current(conn, run["id"]):
-        data = json.loads(exhausted[0])
-        names = ", ".join(data.get("blocked") or []) or "none recorded"
-        lines.append(
-            f"EXHAUSTED — the queue has nothing runnable: {data.get('items_done')}"
-            f" of {data.get('items_total')} done, blocked on {names},"
-            f" {data.get('waiting_on_blocked')} item(s) waiting on those."
-        )
-        lines += _what_is_owed(conn, run, root)
+        stalled = conn.execute(
+            "SELECT data FROM event WHERE run_id = ? AND type = 'stall.detected'"
+            " ORDER BY seq DESC LIMIT 1",
+            (run["id"],),
+        ).fetchone()
+        if stalled is not None and _stall_is_current(conn, run["id"]):
+            data = json.loads(stalled[0])
+            action_lines.append(
+                f"STALLED — {data.get('items_since_result')} attempt(s) since"
+                f" anything was established (window {data.get('window')})."
+            )
+            tried = data.get("tried") or []
+            if tried:
+                action_lines.append(f"  Tried: {'; '.join(tried)}")
 
-    stalled = conn.execute(
-        "SELECT data FROM event WHERE run_id = ? AND type = 'stall.detected'"
-        " ORDER BY seq DESC LIMIT 1",
-        (run["id"],),
-    ).fetchone()
-    if stalled is not None and _stall_is_current(conn, run["id"]):
-        data = json.loads(stalled[0])
-        lines.append(
-            f"STALLED — {data.get('items_since_result')} attempt(s) since"
-            f" anything was established (window {data.get('window')})."
-        )
-        tried = data.get("tried") or []
-        if tried:
-            lines.append(f"  Tried: {'; '.join(tried)}")
+        if not action_lines and alive is False:
+            # Weaker than the two above and deliberately last: the loop being
+            # gone is only an alarm when the run did not end. It can be
+            # legitimate (an operator pause), so it says what is known, not
+            # what it means.
+            action_lines.append(
+                "NO LOOP — the run never recorded an ending and no process is"
+                " behind it. It was interrupted rather than finished."
+            )
 
-    if not lines and alive is False:
-        # Weaker than the two above and deliberately last: the loop being gone
-        # is only an alarm when the run did not end. It can be legitimate (an
-        # operator pause), so it says what is known, not what it means.
-        lines.append(
-            "NO LOOP — the run never recorded an ending and no process is"
-            " behind it. It was interrupted rather than finished."
-        )
+    lines = action_lines + _contradiction_lines(conn, run["id"])
     return [*lines, ""] if lines else []
+
+
+def _contradiction_lines(conn: sqlite3.Connection, run_id: str) -> list[str]:
+    """Every ``memory.contradicted`` event, so it stops rendering nowhere.
+
+    SCHEMA.md §3 rule 1: an alerting condition invisible in a rendering
+    cannot be acted on, and this is the condition the memory store (schema
+    v22, ``plimsoll/memory.py``) exists to make legible: the moment a probed
+    fact stopped meaning what a plan was built on believing it meant.
+
+    One line per event, oldest first, not only the newest: unlike a stall or
+    an exhausted queue there is no single "current" contradiction to collapse
+    to, since each names a different probe and none supersedes another. Also
+    unlike those two, nothing here is gated on ``run["ended_at"]`` (see
+    ``_alarms``'s docstring for why).
+    """
+    rows = conn.execute(
+        "SELECT data FROM event WHERE run_id = ? AND type = 'memory.contradicted'"
+        " ORDER BY seq",
+        (run_id,),
+    ).fetchall()
+    if not rows:
+        return []
+    lines = [f"CONTRADICTED — {len(rows)} probe(s) changed value mid-run:"]
+    for (data,) in rows:
+        d = json.loads(data)
+        was = "absent" if d.get("was") is None else d["was"]
+        now = "absent" if d.get("now") is None else d["now"]
+        lines.append(f"  {d.get('probe')}: {was} → {now}")
+    return lines
 
 
 def _what_is_owed(
