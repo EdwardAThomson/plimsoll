@@ -275,7 +275,12 @@ def _preamble_lines(conn: sqlite3.Connection, run: sqlite3.Row) -> list[str]:
 
 
 def loop_liveness(
-    run: sqlite3.Row, root: str, now: float, *, started: bool = True
+    run: sqlite3.Row,
+    root: str,
+    now: float,
+    *,
+    started: bool = True,
+    conn: sqlite3.Connection | None = None,
 ) -> tuple[bool | None, str]:
     """``(alive, description)`` for the loop behind this run.
 
@@ -294,6 +299,31 @@ def loop_liveness(
     ``started`` is `loop_started`'s answer, and it only changes the wording:
     before the loop exists, "running" and "not running" are both the wrong
     question, and the operator needs to be told which question they are in.
+
+    **A halt is not a death**, and ``conn`` is what lets the two be told
+    apart. An exhausted run deliberately does not call `lifecycle.end_run`: it
+    writes ``run.exhausted``, leaves the run open so an operator can unblock an
+    item and resume into it, and lets the loop process exit. Every condition of
+    the DEAD branch below is then satisfied (a pid was recorded, it is gone,
+    ``ended_at`` is NULL), so a clean stop was reported as *"stopped without
+    saying so"* while `_alarms`, a few lines of the same report above it, was
+    reading the very event that said so. The two verdicts are not shades of one
+    another: a halted run is resumed, a crashed one is investigated, and the
+    line is the operator's first instruction about which.
+
+    The predicate is `_exhaustion_is_current`, which is the banner's, so this
+    line and the banner cannot disagree. It answers "is the halt still the last
+    thing that happened", so a run unblocked and resumed and *then* killed reads
+    DEAD again, which is what it is. The boundary it leaves: between the unblock
+    and the resume the halt is no longer current, and the line falls back to
+    DEAD for a run that did say how it stopped. That window is one an operator
+    is already inside and acting on, and buying it would cost the agreement with
+    the banner, which is what made the report contradict itself in the first
+    place.
+
+    ``conn=None`` is *not asked* rather than *answered no*: without a database
+    there is no event stream to read, and the unqualified reading stands. Every
+    caller in this module passes one.
     """
     pid = detached.recorded_pid(root)
     ended = run["ended_at"] is not None
@@ -313,6 +343,13 @@ def loop_liveness(
     if not detached.pid_alive(pid):
         if ended:
             return False, f"not running (run ended; pid {pid} gone)"
+        if conn is not None and _exhaustion_is_current(conn, run["id"]):
+            return False, (
+                f"HALTED, not dead: pid {pid} exited after the run recorded"
+                " run.exhausted, which leaves the run open on purpose. Unblock"
+                " what it is waiting on (the banner above says what), then"
+                f" resume with: plimsoll resume {root}"
+            )
         return False, (
             f"DEAD — pid {pid} is gone and the run recorded no ending."
             " Whatever it was doing stopped without saying so"
@@ -675,6 +712,7 @@ def harness_line(root: str | None) -> str:
 
 
 def _header(
+    conn: sqlite3.Connection,
     run: sqlite3.Row,
     root: str | None,
     now: float,
@@ -696,7 +734,10 @@ def _header(
     if root is not None:
         # Omitted rather than guessed when there is no root to probe, the same
         # way the last-commit line is omitted without a repo.
-        lines.append(f"  loop: {loop_liveness(run, root, now, started=started)[1]}")
+        lines.append(
+            "  loop: "
+            + loop_liveness(run, root, now, started=started, conn=conn)[1]
+        )
     lines.append(harness_line(root))
     lines.append("")
     lines.append("GOAL")
@@ -1046,7 +1087,7 @@ def _render_closed(
 ) -> str:
     run_id = run["id"]
     lines = _alarms(conn, run, alive, git_root) + _header(
-        run, git_root, now, full, started
+        conn, run, git_root, now, full, started
     )
     lines.append("")
     if not started:
@@ -1165,7 +1206,9 @@ def _render_open(
     # No done/total, no percentage, no estimate anywhere in this rendering:
     # the denominator is invented by the thing being measured (SPEC §7).
     run_id = run["id"]
-    lines = _alarms(conn, run, alive, root) + _header(run, root, now, full, started)
+    lines = _alarms(conn, run, alive, root) + _header(
+        conn, run, root, now, full, started
+    )
     if not started:
         lines.append("")
         lines += _preamble_lines(conn, run)[:-1]
@@ -1340,7 +1383,7 @@ def render_progress(
     alive = (
         None
         if git_root is None
-        else loop_liveness(run, git_root, now, started=started)[0]
+        else loop_liveness(run, git_root, now, started=started, conn=conn)[0]
     )
     if run["mode"] == "open":
         return _render_open(conn, run, now, git_root, alive, full, started)
