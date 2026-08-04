@@ -1023,6 +1023,9 @@ from "I stopped receiving" is the failure P6 names.
 | `acceptance.ran` | criterion, command, exit_code, ran, shell, ran_at, output_tail, output_truncated | one of the run's acceptance criteria executed at its ending, pass or fail |
 | `memory.contradicted` | probe, was, now | this run's observation of a probe differs from the newest prior observation of it |
 | `growth.turn` | round, cost_usd, model, grew, reason | one billed call to `plan.consider_growth`'s backend, whether or not it grew the frontier |
+| `acceptance.baseline` | criterion, command, exit_code, ran, shell, ran_at, output_tail, output_truncated, criterion_id, phase | one acceptance criterion executed at freeze, before any item has done work |
+| `acceptance.amended` | criterion_id, supersedes, criterion, command, superseded_command, justified_by, negative_control, negative_control_exit, replacement_exit, after_run_ended, amended_at | an acceptance criterion the run proved wrong was replaced |
+| `acceptance.rechecked` | criteria, passed, verified, shell, failed, unrunnable, would_be, amendments, rechecked_at | the corrected criteria were executed again; `run.end_reason` is **not** moved by this |
 
 > **Amendment, 2026-08-04 (schema v23, ROADMAP item 6).** `growth.turn` is
 > new and is the row directly above. `plan.consider_growth` makes a real
@@ -1060,6 +1063,100 @@ from "I stopped receiving" is the failure P6 names.
 > rule is preserved across both sources: the result is `None` only when
 > neither an attempt nor a growth turn recorded a real cost, never when one
 > source has data and the other does not.
+
+> **Amendment, 2026-08-04 (a wrong acceptance criterion, corrected, schema
+> v24).** Three rows are new and are the last three above; every existing row
+> is left as it stood, and **§1 gains no table and no column**, which is this
+> amendment's first decision rather than an omission from it.
+>
+> Run `r_43aca2c63ab3` built all eight of its items, ran 114 of its own tests
+> green, and was recorded `goal_unverified` by one criterion of sixteen whose
+> command walked the `ast` for `ImportFrom` nodes only. The file it judged
+> uses four plain `import rpg_core.quests as quests` statements, so the check
+> printed `cross-system imports: none` and then `persistence does not import
+> all four systems: ['dialogue', 'economy', 'factions', 'quests']`. The code
+> was right and the check was wrong, and nothing could say so: an acceptance
+> criterion had none of a verify's four protections (a required negative
+> control, a parse check at freeze, a restriction on what it may assert, and
+> `plimsoll amend-verify`). This is `docs/LATER.md`'s "A frozen verify that is
+> wrong has no correction path" one level up, and its resolution is the shape
+> followed here.
+>
+> **Where the criteria live is unchanged, and that is the point.** They are
+> the `acceptance` key on `interpret.completed`, per the 2026-08-03 amendment
+> above, and that event still says exactly what INTERPRET said. An
+> `acceptance.amended` event says what was later established about one of
+> them, and `interpret.recorded_acceptance` folds the amendments over the base
+> list in `seq` order, so every reader of the criteria sees the corrected set
+> and nothing downstream has to remember to ask a second question. The pattern
+> is `finding.supersedes`, which is append-only for the same reason: the
+> superseded statement survives in full and the live view skips it. A
+> `acceptance_criterion` table with a `supersedes` column would have bought an
+> index nothing needs, a freeze trigger nothing fires, and a second home for a
+> value that would then have to be kept in step with the event that is still
+> the record of what INTERPRET said.
+>
+> Identity is derived, never stored and never model-chosen:
+> `interpret.criterion_id(run_id, ordinal)` gives the *n*-th recorded
+> criterion an `a_<12 hex>` id and `amended_criterion_id(run_id, seq)` gives
+> the *n*-th correction one. Derived, so every run in every existing database
+> already has ids; naming a slot rather than a string, so "this criterion was
+> amended" and "this criterion failed" are statements about the same thing. A
+> replacement takes a new id rather than inheriting the one it supersedes, so
+> a second correction must name the heir, which is `amend.verify_id`'s rule.
+>
+> `acceptance.amended` is written only by `amend.amend_acceptance`, whose gate
+> is `amend_verify`'s plus one. Same: an **established** finding of this run
+> naming the criterion by id, and a **negative control executed before the
+> event is written**: it must exit non-zero and neither side may return 126
+> or 127. One more: the criterion must have executed at this run's **ending**
+> (`acceptance.ran` with `phase: "ending"`, which a missing `phase` reads as,
+> since every such event before v24 was one) and **not passed**. A verify
+> earns its door by parking an item; a criterion parks nothing, so the
+> equivalent is asked of the stream. Without it this gate would be strictly
+> cheaper than the verify gate, and what it would be cheaper about is a
+> criterion nobody has evidence against: the door used to delete an
+> inconvenient check. `criterion` on the payload is carried forward from the
+> superseded entry and is not a parameter anywhere: only the command is
+> replaceable, because an agent able to restate what it is judged on can pass
+> any run.
+>
+> `acceptance.rechecked` is the answer to what a correction after the end
+> means. **`run.end_reason` is not moved by it**, here or anywhere: the run
+> earned that verdict from those criteria against that tree, and it remains a
+> true statement about a moment that existed. This is `amend.unpark`'s rule at
+> the run level and the precedent is exact: the amendment is legal after the
+> end, the transition it would cause is refused, and the correction lands
+> beside the original as a later dated statement. The payload is
+> `AcceptanceVerdict.summary()` plus `would_be` (the `end_reason` the
+> corrected criteria would have earned) and `amendments` (how many criteria
+> this run has had corrected), so "16 of 16" read months later cannot be
+> mistaken for what the run originally claimed. `plimsoll progress` renders
+> the recheck and the run row's own verdict together, never one without the
+> other. Per-criterion detail lands as `acceptance.ran` with
+> `phase: "recheck"`.
+>
+> `acceptance.baseline` is the cheap prevention shipped alongside: the same
+> criteria executed once at freeze, before any item has done work, bounded by
+> `interpret.FREEZE_TIMEOUT_S` (60s) rather than the ending's 600. On a
+> `create` run a criterion that *passes* here has asserted nothing about the
+> work, which is SPEC.md §3 rule 3's negative control asked of the run's own
+> goal; the ids of those criteria reach the ending as `passed_at_freeze` on
+> `run.ended`'s `acceptance` key and are printed at the terminal. It is
+> **never a refusal**: on an `adopt` or `extend` run against an existing tree
+> passing at freeze is the ordinary case. It is a separate type rather than
+> `acceptance.ran` because that type's declared meaning is the execution that
+> decides the verdict and its readers count it as that. It would **not** have
+> caught the defect above, which fails at freeze correctly and at the end
+> incorrectly; fail-then-fail does not separate a wrong check from an unmet
+> goal.
+>
+> `acceptance.ran` gains two keys and the row above is left as it stood:
+> `criterion_id`, and `phase` (`"ending"` or `"recheck"`). `run.ended`'s
+> `acceptance` key gains `criterion_id` on each `failed`/`unrunnable` entry
+> (an operator told which criterion failed but not what to name it has been
+> sent to grep the stream), and `passed_at_freeze` when, and only when, there
+> is something to report.
 
 > **Amendment, 2026-08-03 (the run's ending is earned).** Three rows change
 > together, and the rows above are left as they stood.

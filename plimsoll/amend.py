@@ -54,11 +54,40 @@ cannot ask afterwards: can this test fail, and can the shell run it at all.
 
 The structural half of the rule is in the database, where it cannot be argued
 with. The evidential half is here, where a refusal can say what is missing.
+
+**The same door, one level up** (2026-08-04, schema v24). ``amend_acceptance``
+is to a run's acceptance criteria what ``amend_verify`` is to an item's
+verify, and it is in this file rather than a new one so that the two gates sit
+where they can be read against each other. An acceptance criterion had none of
+the four protections a verify has (no negative control, no parse check at
+freeze, no target restriction, no correction path), and one wrong criterion
+permanently recorded a correct run as ``goal_unverified``
+(``r_43aca2c63ab3``, whose sixteenth criterion printed the four modules it
+found and then declared them missing).
+
+The price is the same and then one more. The same: an established finding of
+this run naming the criterion, and a negative control executed here before
+anything is written, on the same terms (must fail, neither side 126 or 127).
+The one more: **the criterion being replaced must have executed at this run's
+ending and not passed**. A verify earns its door by parking an item, which is
+a state the queue can be asked about; a criterion parks nothing, so the
+equivalent has to be asked of the stream. Without it the gate would be
+strictly cheaper than ``amend_verify``'s, and the thing it would be cheaper
+about is a criterion nobody has any evidence against, which is the door being
+used to make an inconvenient check go away, the one use it must not have.
+
+What the replacement is *not* required to do is pass, for the reason
+``_prove``'s caller gives above and more sharply here: at the moment this door
+is used the run is usually over and the tree is final, so "the replacement
+passes" is a property any replacement can be written to have, up to and
+including ``true``. Demanding it would select for exactly the amendment this
+gate exists to refuse.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 from pathlib import Path
 
@@ -68,13 +97,16 @@ from plimsoll.events import append_event
 __all__ = [
     "AmendError",
     "UnknownVerify",
+    "UnknownCriterion",
     "AlreadyAmended",
     "UnjustifiedAmendment",
+    "UnprovenCriterion",
     "UselessAmendment",
     "UncontrolledAmendment",
     "ControlDidNotFail",
     "NothingRan",
     "amend_verify",
+    "amend_acceptance",
     "live_verifies",
     "superseded_ids",
 ]
@@ -94,6 +126,21 @@ class AmendError(Exception):
 
 class UnknownVerify(AmendError):
     """No such verify in this run."""
+
+
+class UnknownCriterion(AmendError):
+    """No such acceptance criterion in this run, or it is already superseded."""
+
+
+class UnprovenCriterion(AmendError):
+    """The criterion has not failed this run, so there is nothing to correct.
+
+    The acceptance analogue of "an item reaches this door parked". A verify
+    cannot be amended usefully unless it blocked something; a criterion cannot
+    be amended at all unless it executed at the run's ending and did not pass.
+    Without this the door would open on a criterion nobody has any evidence
+    against, which is the one thing it must never do.
+    """
 
 
 class AlreadyAmended(AmendError):
@@ -176,9 +223,21 @@ def run_ended_at(conn: sqlite3.Connection, run_id: str) -> int | None:
 
 
 def _justifying_finding(
-    conn: sqlite3.Connection, run_id: str, finding_id: str, verify_cmd_id: str
+    conn: sqlite3.Connection,
+    run_id: str,
+    finding_id: str,
+    subject_id: str,
+    *,
+    subject: str = "verify",
 ) -> None:
-    """The gate. Refuses unless a finding of this run earns the amendment."""
+    """The gate. Refuses unless a finding of this run earns the amendment.
+
+    ``subject`` is the word the refusal uses, and the only thing that differs
+    between the verify door and the acceptance door. The rules themselves are
+    shared on purpose: an acceptance criterion is a claim about the whole run
+    rather than one item, so its correction must not be cheaper to buy than an
+    item's, and one body is how that stays true when either is next edited.
+    """
     row = conn.execute(
         "SELECT status, claim, evidence FROM finding WHERE id = ? AND run_id = ?",
         (finding_id, run_id),
@@ -196,13 +255,13 @@ def _justifying_finding(
             f"finding {finding_id} is {status}; only an established finding can"
             " justify an amendment"
         )
-    if verify_cmd_id not in f"{claim}\n{evidence}":
+    if subject_id not in f"{claim}\n{evidence}":
         # Mechanical, not a judgement about relevance: the finding must name
         # the verify. Without this any established finding would unlock any
         # verify, and the gate would be a formality.
         raise UnjustifiedAmendment(
-            f"finding {finding_id} does not name {verify_cmd_id}; the evidence"
-            " must be about the verify being replaced, and say so by id"
+            f"finding {finding_id} does not name {subject_id}; the evidence"
+            f" must be about the {subject} being replaced, and say so by id"
         )
 
 
@@ -387,6 +446,165 @@ def amend_verify(
             # not have to reconstruct from timestamps that a correction was
             # made to a run rather than by it.
             "after_run_ended": run_ended_at(conn, run_id) is not None,
+        },
+    )
+    return new_id
+
+
+def _ending_result(
+    conn: sqlite3.Connection, run_id: str, criterion_id: str
+) -> dict | None:
+    """What this criterion did when the run's ending executed it, if it did.
+
+    ``phase`` is absent on every ``acceptance.ran`` written before schema v24,
+    and those are all endings, so a missing phase reads as ``"ending"``. A
+    recheck is excluded deliberately: a recheck happens *after* a correction,
+    so admitting it would let one amendment pay for the next.
+    """
+    for row in conn.execute(
+        "SELECT data FROM event WHERE run_id = ? AND type = 'acceptance.ran'"
+        " ORDER BY seq",
+        (run_id,),
+    ):
+        data = json.loads(row[0])
+        if data.get("phase", "ending") != "ending":
+            continue
+        if data.get("criterion_id") == criterion_id:
+            return data
+    return None
+
+
+def amend_acceptance(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    run_id: str,
+    *,
+    root: str | Path,
+    criterion_id: str,
+    command: str,
+    justified_by: str,
+    negative_control: str,
+    now: int,
+) -> str:
+    """Replace one acceptance criterion's command; return the new criterion id.
+
+    Same order as ``amend_verify``: every refusal a query can answer comes
+    first, and only a request that has already earned the door spends wall
+    clock on ``_prove``. A refused amendment leaves the criteria exactly as
+    they were, and there is nothing to roll back because nothing was written.
+
+    Legal on a run that has ended, and that is the normal case rather than the
+    exception. A criterion is executed once, at the ending, so the earliest
+    moment anyone can know it is wrong is after the run is over. Refusing
+    there would leave the correction path reachable in principle and never in
+    fact, which is the failure ``cmd_finding``'s own comments call this
+    codebase's signature bug and which the 2026-08-02 reopening of
+    ``amend-verify`` fixed one instance of.
+
+    What is not opened is the verdict. ``run.end_reason`` is untouched here and
+    by ``interpret.recheck_acceptance``, which is ``unpark``'s rule for the run
+    what ``unpark`` is for an item: the amendment is legal after the end, the
+    transition it would cause is not, and the tally the run claimed stays a
+    true statement about the moment it stopped.
+    """
+    from plimsoll import interpret
+
+    entries = interpret.recorded_acceptance(conn, run_id)
+    entry = next((e for e in entries if e.criterion_id == criterion_id), None)
+    if entry is None:
+        heir = interpret.superseded_criteria(conn, run_id).get(criterion_id)
+        if heir is not None:
+            raise AlreadyAmended(
+                f"criterion {criterion_id} is already superseded by {heir}; amend"
+                f" {heir} instead if it too is wrong"
+            )
+        raise UnknownCriterion(
+            f"no acceptance criterion {criterion_id!r} in run {run_id}; --criterion"
+            " names an a_... id from this run's `run.ended` payload or its"
+            " acceptance.ran events"
+        )
+
+    if not isinstance(command, str) or not command.strip():
+        raise UselessAmendment("the replacement command must be a non-empty string")
+    command = command.strip()
+    if command == entry.command.strip():
+        raise UselessAmendment(
+            f"the replacement for {criterion_id} is byte-identical to what it"
+            " replaces; an amendment that changes nothing is not a correction"
+        )
+    if not isinstance(negative_control, str) or not negative_control.strip():
+        raise UncontrolledAmendment(
+            f"the replacement for {criterion_id} carries no negative control;"
+            " --negative-control must give a command that fails, because a"
+            " verification that has never failed is not evidence (SPEC.md §3"
+            " rule 3, amended 2026-08-01). A criterion decides the run's own"
+            " verdict, so it is not exempt from the rule an item's verify obeys"
+        )
+    negative_control = negative_control.strip()
+    if negative_control == command:
+        raise UncontrolledAmendment(
+            f"the negative control for {criterion_id} is byte-identical to the"
+            " replacement; a control has to differ from what it controls"
+        )
+
+    # The acceptance-side price `amend_verify` has no need of, because a verify
+    # arrives at that door having parked an item and a criterion parks nothing.
+    # Asked of the stream instead: this criterion was executed at this run's
+    # ending, and it did not pass.
+    result = _ending_result(conn, run_id, criterion_id)
+    if result is None:
+        raise UnprovenCriterion(
+            f"criterion {criterion_id} has not been executed at run {run_id}'s"
+            " ending, so nothing has shown it wrong. A criterion is corrected"
+            " on the strength of what it did, and this one has not done"
+            " anything yet"
+        )
+    if result.get("exit_code") == 0:
+        raise UnprovenCriterion(
+            f"criterion {criterion_id} passed at run {run_id}'s ending (exit 0);"
+            " there is nothing here to correct. This door exists for a check"
+            " that was wrong, not for one that is inconvenient"
+        )
+
+    _justifying_finding(
+        conn, run_id, justified_by, criterion_id, subject="acceptance criterion"
+    )
+    control_exit, replacement_exit = _prove(
+        root,
+        command=command,
+        negative_control=negative_control,
+        timeout_s=interpret.ACCEPTANCE_TIMEOUT_S,
+        shell=verify.shell_for_run(conn, run_id),
+    )
+
+    new_id = interpret.amended_criterion_id(
+        run_id, len(interpret.superseded_criteria(conn, run_id))
+    )
+    append_event(
+        conn,
+        path,
+        run_id,
+        "acceptance.amended",
+        data={
+            "criterion_id": new_id,
+            "supersedes": criterion_id,
+            # Carried forward, never taken from the caller. The text is what
+            # the run is judged against and only the check for it is being
+            # corrected; an amendment that could restate this would be the
+            # goal being lowered to meet the work.
+            "criterion": entry.criterion,
+            "command": command,
+            "superseded_command": entry.command,
+            "justified_by": justified_by,
+            "negative_control": negative_control,
+            "negative_control_exit": control_exit,
+            "replacement_exit": replacement_exit,
+            # As on `verify.amended`, and the whole of what keeps an
+            # after-the-end correction honest: a reader must be able to tell a
+            # correction *of* a run from one made *by* it without
+            # reconstructing it from timestamps.
+            "after_run_ended": run_ended_at(conn, run_id) is not None,
+            "amended_at": now,
         },
     )
     return new_id
