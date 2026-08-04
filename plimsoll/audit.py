@@ -15,6 +15,16 @@ every other document the harness produces, so its own SURVEY reads it back as
 harness-authored rather than as somebody's hand-written log (DIVERGENCES.md
 D7).
 
+**Whose file it is decides what a refusal means.** On a ``create`` run the root
+is the harness's own and an unstamped ``DEVLOG.md`` is D7: the writer produced a
+file the reader refuses, and the item fails. On ``adopt`` and ``extend`` the
+target arrived with its own log, §2 makes it read-only, and refusing it is the
+rule working. There the entry is recorded, the item lands, and the audit reports
+the log it could not keep (``harness_owns_documents``, ``target_owns_devlog``,
+``_unrenderable_devlog_findings``). Run ``r_76c07da2dede`` is why: four items
+passed every verify and every one of them was failed for the absence of a stamp
+the harness was forbidden to write.
+
 The table is the record and the file is a rendering of it (schema v18), which
 is what SCHEMA.md §2 already says of ``FINDINGS.md`` and ``ASSUMPTIONS.md`` and
 what SCHEMA.md §1 gives as the reason findings need nothing for a parallel
@@ -136,6 +146,64 @@ def _refuse_human_devlog(path: Path) -> RefusingHumanOverwrite:
     return RefusingHumanOverwrite(
         f"{path} exists without a valid provenance stamp — human-authored, read-only"
     )
+
+
+def _is_human_authored(text: str) -> bool:
+    """SCHEMA.md §2, and nothing else: content the stamp parser will not accept
+    belongs to a human, which means read-only. Absent or blank is ours to
+    create, which is why the emptiness test comes first.
+
+    One rule in one function because two copies of it drifted apart once
+    already. ``devlog_mentions`` moved to the table at schema v18 and this
+    question stayed on the file, so the writer refused an operator's log (which
+    is correct) while a second check, several modules away, failed the item for
+    the file not carrying a stamp the writer had just been forbidden to write.
+    Every caller that needs the question asks it here.
+    """
+    return bool(text.strip()) and parse_stamp(text) is None
+
+
+def target_owns_devlog(root: str | Path) -> bool:
+    """Is ``<root>/DEVLOG.md`` somebody else's file rather than the harness's?
+
+    True on the run that produced this predicate: a target adopted with a
+    hand-maintained log of its own, which SCHEMA.md §2 makes read-only and
+    ``write_devlog`` therefore refuses. False when the file is absent, blank,
+    or carries a stamp the §2 parser accepts, all three of which are the
+    harness's to regenerate.
+
+    Bytes that will not decode answer True. A log nobody can read as text is
+    certainly not one this harness wrote, and an audit must not die on somebody
+    else's file encoding.
+    """
+    path = Path(root) / DEVLOG
+    try:
+        return _is_human_authored(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return path.exists()
+
+
+def harness_owns_documents(conn: sqlite3.Connection, run_id: str) -> bool:
+    """Is the run root the harness's own tree, or a target that came with one?
+
+    ``create`` is the harness's tree: SURVEY found no documentation at all
+    (``interpret.classify_decision``), so every operator file under that root
+    is one this harness authored, and a ``DEVLOG.md`` its own parser rejects
+    means the writer produced a file the reader refuses. That is DIVERGENCES.md
+    D7 exactly, it is a defect in this harness, and it must stay loud.
+
+    ``adopt`` and ``extend`` are somebody else's tree. The documents there
+    predate the run, §2 makes an unstamped one read-only, and a refusal is the
+    rule working rather than a fault to fail an item over.
+
+    A missing ``run`` row answers ``True``: the strict reading is the safe
+    default, since the cost of it is one loud failure and the cost of guessing
+    the other way is a silenced D7.
+    """
+    row = conn.execute(
+        "SELECT disposition FROM run WHERE id = ?", (run_id,)
+    ).fetchone()
+    return row is None or row[0] == "create"
 
 
 def _read_all(fd: int) -> str:
@@ -323,16 +391,15 @@ def write_devlog(
     # operator's own file is never opened ``O_RDWR`` on the way to being
     # refused, and so a read-only one raises the refusal rather than
     # ``PermissionError``.
-    if (existing := path.read_text(encoding="utf-8") if path.exists() else "").strip():
-        if parse_stamp(existing) is None:
-            raise _refuse_human_devlog(path)
+    if _is_human_authored(path.read_text(encoding="utf-8") if path.exists() else ""):
+        raise _refuse_human_devlog(path)
     # ``O_CREAT`` without ``O_EXCL``: absent and present are both ordinary
     # here, and the file has to exist to be locked.
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         existing = _read_all(fd)
-        if existing.strip() and parse_stamp(existing) is None:
+        if _is_human_authored(existing):
             # Created between our check above and our lock, by a hand rather
             # than by a harness. Whoever holds the lock re-reads through the
             # descriptor it holds, so what is inspected is what is written.
@@ -488,6 +555,42 @@ def _mechanical_findings(
     ]
 
 
+def _unrenderable_devlog_findings(
+    root: Path, window: list[str]
+) -> list[dict[str, str]]:
+    """The target owns its log: say so, in the channel that says what is owed.
+
+    This is the other half of letting an item land when ``write_devlog``
+    refuses. The record is intact and the item is not at fault, but an operator
+    opening ``DEVLOG.md`` would see their own file and no sign that a run had
+    been through it, which is the P6 failure of a check that found something and
+    stayed quiet. So the fact is reported where SPEC.md §3 already sends
+    everything the run owes: a finding against question 1, into the ``audit.ran``
+    event and thence to BLOCKED.md. Reading it, an operator can tell "the
+    harness kept its log" from "the harness could not, because you own that
+    file", which are the two outcomes that otherwise look identical from the
+    outside.
+
+    Scoped to the window, like ``_mechanical_findings`` and for its reason: it
+    names the entries this audit is answerable for rather than restating an
+    unchanging fact at every audit for the length of the run.
+    """
+    if not window or not target_owns_devlog(root):
+        return []
+    plural = "entry" if len(window) == 1 else "entries"
+    return [
+        {
+            "question": AUDIT_QUESTIONS[0],
+            "finding": (
+                f"{DEVLOG} at the run root carries no harness stamp, so it is"
+                " the target's own file and read-only (SCHEMA.md §2). The"
+                f" {len(window)} {plural} this window recorded are in the"
+                f" devlog table and not in that file: {', '.join(window)}"
+            ),
+        }
+    ]
+
+
 def _append_blocked(root: Path, findings: list[dict[str, str]], *, now: int) -> None:
     """SPEC.md §3: the audit appends what the run owes; it never rewrites."""
     lines = [f"## Doc audit — {_date(now)}", ""]
@@ -520,6 +623,10 @@ def run_audit(
         findings, mode = _model_findings(backend, model, root, window), "model"
     else:
         findings, mode = _mechanical_findings(conn, window), "mechanical"
+    # Mechanical, and added in both modes: the model is shown the file's text
+    # and is not shown its provenance, so whether the harness was allowed to
+    # write it is not a question the audit turn can answer.
+    findings = _unrenderable_devlog_findings(root, window) + findings
     if findings:
         _append_blocked(root, findings, now=now)
     # The event carries the findings themselves, not just their count: the

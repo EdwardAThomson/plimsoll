@@ -1352,18 +1352,36 @@ def _land_phase(
     # reset or a concurrent writer can no longer revert the evidence of an
     # obligation the item actually met.
     # A DEVLOG.md the §2 parser does not accept is human-authored and
-    # read-only (D7), which is a fact about the project, not a crash: the
-    # refusal joins the same recorded-failure ladder as a missing entry,
-    # naming the refusal so the operator is not sent looking for an id that
-    # was never allowed to be written. The entry is in the table either way:
-    # what is refused is the rendering, not the record.
+    # read-only (D7), which is a fact about the project, not a crash. What
+    # follows from that fact depends on whose tree this is, and until
+    # r_76c07da2dede it did not: four items passed every verify (50, 50, 68 and
+    # 40 assertions, exit 0 throughout) and were then failed for a target's own
+    # 49KB DEVLOG.md not carrying a stamp the harness had just been forbidden to
+    # write. Two contradictory things were being asked of the same file.
+    #
+    # On a `create` run the root is the harness's own, so an unstamped log there
+    # is this harness's writer producing a file its own reader refuses. That is
+    # D7, and it stays a recorded failure on the §3 ladder.
+    #
+    # On `adopt` and `extend` the target came with its documents. The refusal is
+    # SCHEMA.md §2 working, the entry is in the `devlog` table either way (the
+    # insert precedes the render, deliberately), and the gate below asks the
+    # table. So the item lands. What is lost is the rendering, not the record,
+    # and losing it silently is not an option: `audit.run_audit` reports the
+    # unwritable log as a finding against question 1, into BLOCKED.md and the
+    # `audit.ran` event, so an operator can tell "the harness kept its log" from
+    # "the harness could not, because you own that file".
     try:
         audit.record_devlog(
             conn, root, item_id, statement, commit_step.text,
             run_id=att.run_id, now=now,
         )
     except RefusingHumanOverwrite as exc:
-        return att.record_failure(f"doc audit: {exc}")
+        if audit.harness_owns_documents(conn, att.run_id):
+            return att.record_failure(f"doc audit: {exc}")
+    # Unchanged and now the only per-item obligation: the record. It is asked of
+    # the table, so it holds whether or not the rendering was allowed, and a
+    # `create` run that reaches here without its entry still fails.
     if not audit.devlog_mentions(conn, item_id):
         return att.record_failure(f"doc audit: item id missing from {audit.DEVLOG}")
 
