@@ -740,6 +740,32 @@ those writes, because `receipts.check_gate` ran before the session started: the
 tick attests to the tree as it stood at the gate, and `commit_item` stages
 whatever the tree holds afterwards. The quiet half of the same hole.
 
+> **Closed 2026-08-04, both halves, and one of them only partly.** The
+> delegate's invocation now carries the declared set
+> (`step_tools.delegate_tool_argv`: `--tools ""`, read out of `claude --help`
+> on 2.1.221 rather than assumed, and a tool *set* rather than a permission
+> rule, so the conceded permission gate beside it does not reach past it). That
+> is exclusion and it is as good as one flag on one CLI. The property that does
+> not depend on the flag is `loop._unaccounted_writes`: the tree the gate
+> passed on and the tree `commit_item` stages must be the same tree, or the
+> difference must be a path the harness renders *carrying the §2 stamp a render
+> leaves*. The stamp is the part that was not obvious. Conceding by filename
+> would have let a session strip `FINDINGS.md`'s stamp, and the cost of that is
+> not the lost text but that every later render refuses the file as
+> human-authored while the `finding` table carries on being right. Refused as
+> `stale`, because it is that condition and not a new one, and therefore
+> retryable rather than halting; not offered to `on_foreign_commit`, because an
+> additive commit leaves the verified tree intact and this does not.
+>
+> What is still open: a forged stamp on a harness document is conceded, which
+> is the residual every stamp in the project rests on; PREPARE and EXECUTE keep
+> §16's per-step concession, since their non-empty rows do not translate into
+> the delegate's tool vocabulary without taking Bash from a step that needs it;
+> whether `--tools ""` also excludes MCP tools from an operator's own settings
+> is undocumented and was not probed, which is one reason both fixes shipped
+> rather than either alone; and a step that writes a file and deletes it again
+> leaves nothing for a content comparison to see.
+
 ## A parallel item's verify droppings are still reported as escapes
 
 `loop._verify_artifacts` (2026-08-02) discards a verify's out-of-scope
