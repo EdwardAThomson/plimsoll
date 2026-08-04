@@ -269,6 +269,66 @@ def item_ceiling(conn: sqlite3.Connection, run_id: str) -> ItemCeiling:
     )
 
 
+# --- what a run does about a commit the harness did not make -----------------
+#
+# ROADMAP.md #2. `loop._foreign_commit` is the detection; this is the run's
+# recorded answer to it, read back here for the same reason every other
+# run-level setting in this module is read back here rather than passed down a
+# call chain: the database is the record, and a policy that rides on argv is a
+# policy a resumed run cannot recover.
+
+# SCHEMA.md §1's CHECK on `run.on_foreign_commit` (v25): the vocabulary.
+FOREIGN_COMMIT_POLICIES = ("record", "refuse")
+
+# **Why `record` and not `refuse`.** `refuse` is the stricter answer and the
+# obviously safer-sounding one, and it is not the default, deliberately.
+#
+# There is exactly one measurement of how often a delegate commits on its own:
+# six out of six items of ``r_bf597934b31e``. That run predates the work/land
+# split, predates the step prompt that asks the delegate not to, and happened
+# on a path where the COMMIT step held every tool the delegate has, which was
+# never anybody's intention. Nothing about that number describes the code that
+# runs today. Defaulting to `refuse` would set the harness to park every item
+# of every run at a rate that has never been measured under the mechanism now
+# in place, and the first operator to meet it would meet it as a run that
+# built nothing.
+#
+# `record` is not "ignore it". The detection still happens, the event still
+# carries the true span of the item's history and names the commits nobody
+# asked for, and an operator reading a finished run can count them. So one
+# live run turns the rate into a measurement, and the default becomes a
+# decision with evidence under it rather than a guess made from a
+# pre-stage-1 number. Flipping it later is a one-word change here and a line
+# in `docs/SCHEMA.md`.
+#
+# What the setting deliberately cannot do is admit an *ancestry break*. That
+# is not a strictness dial: it is history being rewritten under a run, which
+# can discard a commit an already-earned receipt cites, and no value of this
+# column reaches it. See `loop._foreign_commit`.
+DEFAULT_FOREIGN_COMMIT_POLICY = "record"
+
+
+def foreign_commit_policy(conn: sqlite3.Connection, run_id: str) -> str:
+    """This run's recorded answer to a commit the harness did not make.
+
+    Falls back to `DEFAULT_FOREIGN_COMMIT_POLICY` for a row that has no such
+    column and for a run id that is not there at all. The first is a database
+    written before v25, where the honest reading is that the run had no
+    detection and therefore refused nothing; the second is every unit test
+    that drives an item without inserting a run row, and answering it with a
+    crash would make a policy read a precondition of running an item.
+    """
+    try:
+        row = conn.execute(
+            "SELECT on_foreign_commit FROM run WHERE id = ?", (run_id,)
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return DEFAULT_FOREIGN_COMMIT_POLICY
+    if row is None or row[0] not in FOREIGN_COMMIT_POLICIES:
+        return DEFAULT_FOREIGN_COMMIT_POLICY
+    return row[0]
+
+
 # --- the run ceiling (SPEC.md §5) --------------------------------------------
 #
 # A different mechanism from the item cap above, and conflating the two is what

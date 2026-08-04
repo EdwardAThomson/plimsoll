@@ -892,6 +892,265 @@ def _roll_back_landing(att: ItemAttempt, root: Path, outcome: str | None) -> Non
         att.park_recorded(outcome, at=att.beat_now())
 
 
+def _history_moved(root: Path, head_before: str | None) -> tuple[bool, str] | None:
+    """Did anything but the harness commit here during this landing? Say what.
+
+    Returns ``None`` when the run root's history is where the landing found
+    it, and otherwise ``(additive, sentence)``: whether the old HEAD is still
+    reachable, and what the ending is recorded as. LATER.md, "The delegate
+    commits, and nothing can stop it": `payload.StepPayload._commit_block`
+    asks every step not to, `isolation.COMMIT_LOCK` is a ``threading.RLock``
+    and the delegate is a separate process under
+    ``--permission-mode bypassPermissions``, so the ask is the whole of the
+    enforcement and it was observed failing on all six items of
+    ``r_bf597934b31e`` and again on ``r_b2c588921361``. Author identity is not
+    the tell: one of those runs hand-pinned the harness's own
+    ``plimsoll <noreply>`` and the other used the ambient operator identity,
+    so nothing here reads an author to decide anything. What is read is
+    whether ``HEAD`` moved, which is a fact about the repository rather than
+    about the agent's taste.
+
+    **The interval, and why it is not the one LATER.md proposed.** That note
+    suggested reading HEAD before PREPARE and comparing before `commit_item`,
+    and said in the same breath why it is unsafe as written: a sibling's
+    commit moves HEAD legitimately, so the check would have to be scoped to
+    the item's own paths. Scoping by path is a heuristic, and a poor one: a
+    sibling landing may touch any path it likes, so the scope that excludes it
+    also excludes a foreign commit that happened to touch nothing this item
+    declared. Scoping by *interval* is exact, and the interval already exists.
+    This is read at the first instruction of the land phase and compared at
+    the last one before the commit, and for the whole of that span the run
+    root belongs to this item alone:
+
+    - Serial (``landing is None``): nothing else in the run is running.
+    - Gated (``landing is not None``): `isolation.LandingOrder` is holding
+      this item and releasing nobody, so no sibling is applying, verifying,
+      committing or resetting here. The siblings still working are in detached
+      worktrees under ``.plimsoll/``, whose commits move that worktree's own
+      HEAD and not this one's.
+
+    So a HEAD that moved inside the span moved by something that is not the
+    harness and not a sibling, and no path scope is needed to say so.
+
+    **Two conditions wearing one symptom, and they are not the same.** A moved
+    HEAD is reported as ``additive`` or not, because the harm differs by more
+    than degree:
+
+    - **Additive** (the old HEAD is still an ancestor). Nothing is lost. The
+      tree is exactly what the verify passed, and the receipt reads the
+      working tree, so the tick itself is honest. What is wrong is the
+      *record*: `repo.commit_item` stages what the intruder left, so the
+      harness's commit is empty or partial and ``commit.made`` then reports an
+      item that changed almost nothing. A lying instrument, not a corrupt
+      tree, and that is why an operator is allowed a say in what happens to it
+      (`bounds.foreign_commit_policy`).
+    - **An ancestry break** (it is not). Something amended, reset or moved the
+      branch. The commit an *earlier* item's receipt cites may no longer be
+      reachable, so the damage is to work the run already ticked and already
+      reported as done. No retry repairs it, nothing legitimate produces it,
+      and no setting reaches it: it halts on every configuration, through
+      `attempt.ItemAttempt.record_history_halt`.
+
+    Asked of git rather than inferred: `repo.head_still_reaches` runs
+    ``merge-base --is-ancestor``. `commits_after` returns an empty tuple both
+    for a HEAD that did not move and for one that moved backwards, so reading
+    reachability out of it would make the more serious condition the quieter
+    one.
+
+    **Why only ``item_scope is None``.** The caller asks this exactly when the
+    item's commit is a whole-tree ``git add -A``, which is exactly when a
+    foreign commit can misattribute: the harness's commit is then whatever the
+    intruder left uncommitted, and the intruder's is the work. A parts item
+    (`isolation.is_parallel`, an inquiry item confined to ``parts/<id>/``)
+    commits through a pathspec, so nothing outside its own directory can be
+    swept into it however history moved; and it runs in a batch with no
+    barrier at all (`lifecycle._drive_batch` passes ``landing=None`` for
+    those), where concurrent siblings commit to the run root as their normal
+    business and every reading here would be a false one. The condition that
+    makes the check necessary and the condition that makes it sound are the
+    same condition, which is why there is one flag and not two.
+
+    **Refusal, not repair, and what that costs.** LATER.md names two honest
+    responses: a soft reset, so the mechanical commit takes the whole diff, or
+    a recorded refusal. The first is cheaper than it sounds and the note's own
+    description of it is not quite right: `repo.commit_item` stages ``-A`` and
+    the receipt's ``tree_sha`` is read off the working tree, so a soft reset
+    would not absorb any *content* that was not going to be committed anyway.
+    It changes where the work sits in history, not what the tick attests to.
+
+    It is refused for two other reasons. It rewrites history the harness did
+    not author on an inference it cannot check: the belief that the rewound
+    commits are "the delegate re-committing this item's own work" is a guess,
+    and if one of them is something else, a soft reset keeps the tick and
+    stakes it on the guess being right. And it is invisible by construction.
+    The defining property of this defect, in LATER.md and in ROADMAP.md #2, is
+    that it happens *silently*; a response that produces a run indistinguishable
+    from a clean one leaves the project no way to find out whether
+    ``_commit_block`` ever works, which is the open question the whole item
+    exists to answer. This project has shipped five instruments that lied and
+    fixed each one afterwards, and a repair that erases its own evidence would
+    be the sixth.
+
+    The rewind performed *here* is not the same act wearing a different hat.
+    It restores a sha the harness itself created, on the failure path, where
+    the item's work is being discarded anyway; nothing is kept whose
+    correctness the rewind has to underwrite. A soft reset keeps the tick and
+    therefore has to be right. This does not.
+
+    What refusing costs, said plainly because it is not small: an item whose
+    work was correct and whose verify passed is failed for something the agent
+    did rather than something the work is, and if the agent repeats it the §3
+    ladder parks the item for an operator. On a run where the delegate commits
+    on every item, and ``r_bf597934b31e`` is six out of six, that is the whole
+    checklist parked and nothing built. What buys it back is that the run stops
+    loudly on the first item instead of producing six ticks whose relationship
+    to their commits nobody can reconstruct afterwards.
+
+    It rides the ordinary breaker rather than parking sticky, which is the one
+    place this differs from `abort_over_cap`'s reasoning that a retry
+    guaranteed not to work should not be spent. A retry here is not guaranteed
+    not to work: this sentence is what `payload.PriorAttempt.error` carries
+    into the next attempt's prompt (``- recorded as: ...``), so attempt two is
+    the standing instruction *plus* a demonstration that it is enforced, which
+    is a different input from attempt one's.
+
+    **What this deliberately does not see.** A commit made in the run root
+    during PREPARE or EXECUTE. Stage 1 moved those steps into a per-item
+    worktree, so reaching the run root from them now takes a deliberate
+    ``git -C`` or a ``cd`` out of the tree the step was handed, and the
+    hand-off is a diff between two tree objects, so work an agent committed in
+    its own worktree is already in what crosses (`repo.transfer` says so at
+    length). Widening the span to cover the work phase would also reinstate
+    exactly the false positive above: in a gated batch, siblings land and
+    commit in the run root throughout this item's work phase.
+    ``test_committed_edit_survives_failed_retry_and_debris_does_not`` drives
+    an executor that commits in the run root mid-EXECUTE on purpose, and it
+    is meant to go on being tolerated.
+    """
+    head_now = repo.head_sha(root)
+    if head_now == head_before:
+        return None
+    where = head_before or "the unborn branch it started on"
+    preamble = (
+        "the run root's history moved during this item's landing, and the"
+        " harness did not move it. Only the harness commits here (SPEC.md §9:"
+        " one item, one commit, made mechanically), and for the whole span"
+        " between the apply and the commit nothing else in this run is allowed"
+        " in this tree."
+    )
+    if not repo.head_still_reaches(root, head_before):
+        return False, (
+            f"{preamble} Worse than an extra commit: {where} is no longer"
+            f" reachable from HEAD ({head_now or 'which is now unborn'}), so"
+            " something amended, reset or moved the branch rather than adding"
+            " to it. What that can destroy is not this item's work but an"
+            " earlier item's, because a commit some already-granted receipt"
+            " attests to may now be reachable from nothing."
+        )
+    intruders = repo.commits_after(root, head_before)
+    named = "; ".join(str(commit) for commit in intruders[:4]) or (
+        "nothing this can name, which should not be possible for a HEAD that"
+        " moved forwards"
+    )
+    return True, (
+        f"{preamble} What appeared: {named}. A commit the harness did not make"
+        " is work nothing verified and nothing measured, and the harness's own"
+        " commit is then left holding whatever the intruder did not stage, so"
+        " on the numbers alone this item changed almost nothing. If a step ran"
+        " `git commit` here, it must not: leave the work in the tree and let"
+        " the harness commit it."
+    )
+
+
+# What was *done* about a moved HEAD, kept apart from what was found about it.
+# `_history_moved` reports the finding and nothing else, because the same
+# finding produces three different endings and a sentence claiming a rewind
+# would have been false on the one that does not rewind. Assembled at the call
+# site, so what the attempt row says the harness did is written beside the line
+# that does it.
+_HALTED_TAIL = (
+    " This halts on every setting and is not what `on_foreign_commit` chooses"
+    " between: a run may decide how to attribute an extra commit, and may not"
+    " decide to tolerate its own history being unmade. The branch has been put"
+    " back on {where} and the item is parked for an operator, because a retry"
+    " would run the same item again and could not undo this."
+)
+_REFUSED_TAIL = (
+    " The tick is refused and the branch has been put back on {where}"
+    " (`on_foreign_commit=refuse`); the rewound commits are still in the object"
+    " database and the reflog."
+)
+_RECORDED_TAIL = (
+    " The tick stands and nothing has been rewound (`on_foreign_commit=record`,"
+    " the default). What is corrected instead is the record: this item's"
+    " `commit.made` reports the whole span of history from {where} rather than"
+    " the harness's own commit alone, and names the commits above, so the"
+    " numbers stop under-reporting even though the attribution in `git log` is"
+    " still wrong."
+)
+
+
+def _commit_record(
+    root: Path,
+    item_id: str,
+    info: repo.CommitInfo,
+    *,
+    spanned: bool,
+    span_from: str | None,
+) -> dict:
+    """``commit.made``'s payload: what this item actually did to history.
+
+    ``spanned`` is ``False`` on every ordinary landing, and this is then byte
+    for byte the event that has always been emitted: one commit, and the three
+    numbers `repo.commit_item` measured of it. A separate flag rather than
+    ``span_from is not None``, because ``None`` is a real span start: the run
+    whose first item is also the repository's first commit, where the intruder
+    committed before the harness could.
+
+    It is ``True`` only when something else committed here during the landing
+    and the run's `bounds.foreign_commit_policy` was ``record``. Reporting
+    ``info``'s numbers then would be the under-reporting that makes the lenient
+    setting indefensible: the intruder took the item's diff, so the harness's
+    commit holds whatever was left, and the event would say an item that
+    rewrote a module changed four lines of a log. So the three numbers are
+    re-measured across ``span_from..HEAD``, which is exactly this item's
+    contribution to history however many commits it arrived in, and ``span``
+    names what the extra commits were and where the span starts.
+
+    ``sha`` stays the harness's own commit on both paths. It is the tip, it is
+    what a reader checks out to see the item's result, and it is the commit
+    `audit.py`'s window and SPEC.md §9's "one item, one commit" are about. What
+    changed is not which commit is the item's; it is that the item's history is
+    no longer only that commit, and the event now says so instead of measuring
+    as though it were.
+    """
+    record = {
+        "sha": info.sha,
+        "item_id": item_id,
+        "files": info.files,
+        "insertions": info.insertions,
+        "deletions": info.deletions,
+    }
+    if not spanned:
+        return record
+    files, insertions, deletions = repo.span_totals(root, span_from)
+    intruders = repo.commits_after(root, span_from)
+    record.update(
+        files=files,
+        insertions=insertions,
+        deletions=deletions,
+        span={
+            "from": span_from,
+            "commits": [
+                {"sha": c.sha, "author": c.author, "subject": c.subject}
+                for c in intruders
+                if c.sha != info.sha
+            ],
+        },
+    )
+    return record
+
+
 # What `run_item` returns when it handed its landing to the barrier instead of
 # performing it. Deliberately **not** an `item.state`: the item is in
 # `verifying`, which is where it has always been between EXECUTE and the tick,
@@ -1111,10 +1370,25 @@ def _land_phase(
     commit is byte for byte the stage 1 tail, running in the same tree, with
     the same whole-tree ``worktree_sha`` under the same gate, which is the
     entire reason design C was chosen over B and D.
+
+    **This span belongs to this item, and now it is checked** (ROADMAP.md #2).
+    Serial or gated, nothing else in the run may touch the run root between
+    the first line below and the commit at the end. HEAD is read at the top
+    and compared at the bottom, and a movement in between is a commit the
+    harness did not make and no sibling can account for. That is refused
+    rather than absorbed; `_foreign_commit` carries the argument for the
+    interval, for the one condition it is asked under, and for why refusing is
+    the honest answer and a soft reset is not.
     """
     conn, path, root, item_id = att.conn, att.path, att.root, att.item_id
     if not gated:
         queue.start_verifying(conn, path, item_id, reason="EXECUTE finished")
+    # The run root's history as the harness left it, read at the first
+    # instruction of the landing and compared at the last one before the
+    # commit. `_foreign_commit` carries the whole argument: which interval,
+    # why that one, and why only for an item whose commit is the whole tree.
+    watch_history = item_scope is None
+    head_before = repo.head_sha(root) if watch_history else None
     if work.isolated:
         # What the run root held before this item's diff went into it, so a
         # landing that does not end in a commit can be taken back out again
@@ -1407,6 +1681,34 @@ def _land_phase(
     except RefusingHumanOverwrite as exc:
         return att.record_failure(f"assembled document: {exc}")
 
+    # The last instruction before the tick, and the last moment the harness
+    # can still tell whether the commit it is about to make is the only one
+    # this item produced. `spanned` survives past here only on the one path
+    # that lets the item tick anyway, and it is what stops the record
+    # under-reporting when it does; see the `commit.made` emission below.
+    spanned = False
+    if watch_history:
+        moved = _history_moved(root, head_before)
+        if moved is not None:
+            additive, found = moved
+            where = head_before or "the unborn branch it started on"
+            if not additive:
+                # No setting reaches this. See `record_history_halt`.
+                repo.rewind_head(root, head_before)
+                return att.record_history_halt(
+                    found + _HALTED_TAIL.format(where=where)
+                )
+            if bounds.foreign_commit_policy(conn, att.run_id) == "refuse":
+                repo.rewind_head(root, head_before)
+                return att.record_failure(found + _REFUSED_TAIL.format(where=where))
+            # `record`: the tick stands and the attribution is corrected. Said
+            # out loud on the way past, because an operator watching `run.log`
+            # should not have to read the event stream to learn that something
+            # else committed in the tree the harness is building. The event
+            # below carries the numbers; this carries the fact.
+            isolation.log(f"{item_id}: {found}{_RECORDED_TAIL.format(where=where)}")
+            spanned = True
+
     att.tick()
     info = commit_item(
         root,
@@ -1421,13 +1723,9 @@ def _land_phase(
         att.run_id,
         "commit.made",
         item_id=item_id,
-        data={
-            "sha": info.sha,
-            "item_id": item_id,
-            "files": info.files,
-            "insertions": info.insertions,
-            "deletions": info.deletions,
-        },
+        data=_commit_record(
+            root, item_id, info, spanned=spanned, span_from=head_before
+        ),
     )
     # Writes that left the item's part directory: reported here because the
     # commit above could not take them and nothing else in the run will. The
