@@ -226,6 +226,67 @@ def commits_after(root: Path, since: str | None) -> tuple[Commit, ...]:
     return tuple(found)
 
 
+def head_still_reaches(root: Path, earlier: str | None) -> bool:
+    """Is ``earlier`` still reachable from ``HEAD``? Asked, never inferred.
+
+    The question that separates the two things a moved HEAD can mean, and the
+    reason `loop._foreign_commit` treats them differently. If the old commit is
+    still an ancestor, whatever happened *added* to history and every commit
+    the run has already ticked is still where its receipt says it is. If it is
+    not, something rewrote history under a live run, and a receipt earned an
+    hour ago may now cite a tree no ref reaches.
+
+    ``git merge-base --is-ancestor``, not an inference from
+    `commits_after` returning nothing. That tuple is empty in both the
+    backwards case and the no-movement case, so reading it as a reachability
+    answer would make the more serious of the two conditions the quiet one,
+    which is the whole failure mode this pair of functions exists to avoid.
+
+    ``earlier`` of ``None`` is the unborn branch, which nothing can be lost
+    from, so any first commit is additive: ``True``. A ``HEAD`` that has become
+    unborn while ``earlier`` was a real commit reaches nothing at all, and git
+    answers that correctly on its own (the ``rev-parse`` fails and the exit
+    code is non-zero), so there is no special case for it here.
+    """
+    if earlier is None:
+        return True
+    proc = subprocess.run(
+        ["git", "-C", str(root), "merge-base", "--is-ancestor", earlier, "HEAD"],
+        capture_output=True,
+        text=True,
+        env=safety.agent_env(dict(os.environ)),
+    )
+    return proc.returncode == 0
+
+
+def span_totals(root: Path, since: str | None) -> tuple[int, int, int]:
+    """``(files, insertions, deletions)`` for everything between ``since`` and HEAD.
+
+    The same three numbers `commit_item` reports for one commit, measured over
+    a span of them instead. It exists because those numbers can otherwise
+    under-report by an arbitrary amount: when something else has already
+    committed this item's diff, the harness's own commit holds whatever was
+    left over, and ``commit.made`` then describes an item that changed almost
+    nothing. The tree is right and the record is wrong, which is the failure
+    mode this project calls an instrument that lies.
+
+    A single diff across the span rather than a sum of per-commit stats, so a
+    file two commits both touched counts once and a line added then removed
+    nets out, which is what "what this item changed" means to anyone reading
+    it. ``since`` of ``None`` measures against the empty tree, for the run
+    whose first item is also the repository's first commit.
+    """
+    root = Path(root)
+    numstat = (
+        _git(root, "diff", "--numstat", "--no-renames", since, "HEAD")
+        if since is not None
+        else _git(
+            root, "diff-tree", "--no-commit-id", "--numstat", "--root", "-r", "HEAD"
+        )
+    )
+    return _numstat_totals(numstat)
+
+
 def rewind_head(root: Path, to: str | None) -> None:
     """Put the branch back on ``to``, leaving the working files alone.
 

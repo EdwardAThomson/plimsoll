@@ -565,6 +565,38 @@ class ItemAttempt:
         """
         return self._halt(reason, at=self.beat_now())
 
+    def record_history_halt(self, reason: str) -> str:
+        """History was rewritten under the run: ``verifying`` → ``blocked(sticky)``.
+
+        The run root's HEAD moved during this item's landing to a commit that
+        no longer reaches the one the landing started from (`repo.
+        head_still_reaches`). Something amended, reset or moved the branch
+        while the harness held it, and what that can destroy is not this
+        item's work but an *earlier* item's: a commit an already-granted
+        receipt cites. Nothing in a run legitimately produces it.
+
+        `_halt`, and so the same mechanism `record_gate_halt` uses, for the
+        same #28712 reason applied to a different fact: a retry cannot repair
+        it. A failed verify can be re-earned by doing the work again; a
+        rewritten history cannot be un-rewritten by running the item a second
+        time, and spending an attempt to find that out is spending an attempt
+        on the one response certain not to work.
+
+        A separate method rather than a call to `record_gate_halt` because
+        that method's name and docstring assert something specific and false
+        here, that a verify is lying. The two share `_halt` and share nothing
+        else, which is exactly the relationship `abort_over_cap` already has
+        with both.
+
+        Deliberately not governed by ``run.on_foreign_commit``. That column
+        chooses between refusing and recording an *additive* commit, which is
+        a judgement about attribution; this is history being unmade under a
+        live run, and a setting that let an operator wave it through would
+        turn off the property the receipt gate exists to provide. See
+        `bounds.foreign_commit_policy`.
+        """
+        return self._halt(reason, at=self.beat_now())
+
     def park_precondition_unmet(self, command: str) -> str:
         """SPEC.md §3 rule 1: exit 2, and the command is genuinely dischargeable.
 

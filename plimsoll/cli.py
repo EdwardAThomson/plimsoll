@@ -196,6 +196,7 @@ def _insert_run_row(
     ceiling_unit: str | None = None,
     ceiling_value: float | None = None,
     verify_shell: str | None = None,
+    on_foreign_commit: str = bounds.DEFAULT_FOREIGN_COMMIT_POLICY,
 ) -> None:
     """The run row at run start, `backend` and `executor` kept distinct.
 
@@ -215,13 +216,19 @@ def _insert_run_row(
     PLAN, to state it in its prompt and to parse the frozen commands with
     `<shell> -n`; `verify.run_verify`, to execute them. NULL here reads back as
     `/bin/sh`, which is what a run with no recorded shell has always used.
+
+    `on_foreign_commit` (schema v25) joins them for the reason `cmd_resume`
+    gives for every one of them: a setting the run does not record is a setting
+    nobody can identify afterwards, so two runs stop being comparable and a
+    resumed run silently changes regime. `--max-parallel` is what that costs
+    when it is left on argv only (`tests/test_resume_parallel.py`).
     """
     with conn:
         conn.execute(
             "INSERT INTO run (id, prompt, mode, goal, disposition, backend,"
             " model, preset, executor, started_at, ceiling_unit, ceiling_value,"
-            " verify_shell)"
-            " VALUES (?, ?, 'closed', '', 'create', ?, ?, ?, ?, ?, ?, ?, ?)",
+            " verify_shell, on_foreign_commit)"
+            " VALUES (?, ?, 'closed', '', 'create', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 run_id,
                 prompt,
@@ -233,6 +240,7 @@ def _insert_run_row(
                 ceiling_unit,
                 ceiling_value,
                 verify_shell,
+                on_foreign_commit,
             ),
         )
 
@@ -424,6 +432,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             ceiling_unit=ceiling_unit,
             ceiling_value=ceiling_value,
             verify_shell=shell,
+            on_foreign_commit=args.on_foreign_commit,
         )
 
         interp = interpret(
@@ -694,6 +703,22 @@ def _require_recorded_shell(run: sqlite3.Row) -> None:
     )
 
 
+def _recorded_foreign_policy(run) -> str:
+    """The run row's `on_foreign_commit`, for reporting only.
+
+    The loop does not go through here: it reads the column itself through
+    `bounds.foreign_commit_policy`, which is the one authority. This is the
+    same value shown to the operator at the moment they resume, and it tolerates
+    a row from before v25 the same way, because a resume of an old run is
+    exactly when that row shape turns up.
+    """
+    try:
+        recorded = run["on_foreign_commit"]
+    except (KeyError, IndexError):
+        recorded = None
+    return recorded or bounds.DEFAULT_FOREIGN_COMMIT_POLICY
+
+
 def cmd_resume(args: argparse.Namespace) -> int:
     """Restart a detached loop over an existing run's queue.
 
@@ -706,6 +731,17 @@ def cmd_resume(args: argparse.Namespace) -> int:
     reason and a stronger one: the frozen commands were parsed by that binary
     at freeze, so they have to be executed by it. It is not re-resolved here,
     and the one case that leaves is the one checked below.
+
+    `on_foreign_commit` (schema v25) is the fourth of that family and takes no
+    flag here for the same reason. It is not handed to the child either, and
+    that is the difference between it and `--max-parallel` rather than the same
+    omission repeated: the child opens this database, `bounds.foreign_commit_
+    policy` reads the row, and the setting is inherited by there being only one
+    copy of it. Passing it on argv as well would create a second copy that can
+    disagree with the first, which is the failure `--max-parallel` is an
+    instance of rather than the cure for it. It is printed below because an
+    operator resuming a run is owed the regime it will run under, exactly as
+    they are already told its executor and model.
     """
     root = Path(args.directory).expanduser().resolve()
     _require_state(root)
@@ -749,7 +785,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
     )
     print(
         f"resumed {run['id']}  executor={executor_kind}  model={model}"
-        f"  max-parallel={args.max_parallel}\n"
+        f"  max-parallel={args.max_parallel}"
+        f"  on-foreign-commit={_recorded_foreign_policy(run)}\n"
         f"detached, pid {pid}. Follow with: plimsoll progress {root}"
     )
     # A resumed run is as unattended as a detached one, and it is the run
@@ -1250,6 +1287,38 @@ def build_parser() -> argparse.ArgumentParser:
         " being billed at the same time. It is not the only bound: the machine"
         " is re-read at every dispatch and narrows the batch further when"
         " there is not memory for it, saying so on stderr when it does.",
+    )
+    # Named for the event, not for a temperament. `--foreign-commits strict`
+    # was the obvious pair and `strict`/`lenient` invite exactly the reading
+    # this setting has to avoid, that the loose end of it means "ignore it".
+    # It does not: both values detect, both record, and the difference is
+    # whether the item is failed over it or attributed correctly and allowed
+    # to stand. `refuse` and `record` say which of those happens, in the words
+    # `loop._land_phase` uses for them, so `--help` and the code agree.
+    #
+    # Not offered on `resume`. It is read off the run row there, with
+    # `executor`, `model` and `verify_shell`, for the reason `cmd_resume`'s
+    # docstring gives about all three: a resumed run must not silently change
+    # regime and make its own numbers incomparable.
+    run.add_argument(
+        "--on-foreign-commit",
+        choices=bounds.FOREIGN_COMMIT_POLICIES,
+        default=bounds.DEFAULT_FOREIGN_COMMIT_POLICY,
+        help="what to do when something other than the harness commits in the"
+        " run root during an item's landing, which a delegate has been"
+        " observed doing unprompted. 'record' (the default) lets the item's"
+        " tick stand and corrects the record instead: commit.made reports the"
+        " true span of the item's history and names the commits nobody asked"
+        " for. 'refuse' fails the item and rewinds the branch. The default is"
+        " the looser one deliberately: the only measurement of how often this"
+        " happens is six of six items on a run that predates both the work"
+        " worktree and the step prompt asking the delegate not to, so"
+        " defaulting to 'refuse' would park items at a rate nobody has"
+        " measured under the code that runs now. 'record' still emits the"
+        " event, so one run measures it. Neither value affects a rewritten"
+        " history (an amend, a reset, a branch move), which halts the item"
+        " always: a run may choose how to attribute an extra commit and may"
+        " not choose to tolerate its own history being unmade.",
     )
     run.add_argument(
         "--ceiling-unit",

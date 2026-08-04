@@ -44,7 +44,7 @@ from pathlib import Path
 
 import pytest
 
-from plimsoll import isolation, lifecycle, loop
+from plimsoll import bounds, cli, isolation, lifecycle, loop
 from plimsoll import repo as repo_module
 from plimsoll.db import open_db
 from plimsoll.events import events_path, read_events
@@ -120,6 +120,20 @@ def db(tmp_path):
         )
     yield conn, events_path(state)
     conn.close()
+
+
+def _policy(conn: sqlite3.Connection, value: str) -> None:
+    """Set this run's `on_foreign_commit` (schema v25).
+
+    Written to the run row and nowhere else, because the row is the only
+    authority: `bounds.foreign_commit_policy` is what the loop reads, and a
+    test that reached the behaviour any other way would be proving something
+    about a parameter rather than about the run.
+    """
+    with conn:
+        conn.execute(
+            "UPDATE run SET on_foreign_commit = ? WHERE id = ?", (value, RUN_ID)
+        )
 
 
 def _mk_item(
@@ -375,7 +389,7 @@ def test_commit_integrity_control_without_the_rollback_a_parked_diff_lands_in_th
 # --- defect 2: a commit the harness did not make ---------------------------
 
 
-def test_a_foreign_commit_during_a_serial_landing_is_refused(repo, db):
+def test_a_foreign_commit_during_a_serial_landing_is_refused_under_refuse(repo, db):
     """A delegate commits in the run root during COMMIT; the tick is refused.
 
     COMMIT is the one step `loop._land_phase` hands the run root, so after
@@ -387,6 +401,11 @@ def test_a_foreign_commit_during_a_serial_landing_is_refused(repo, db):
     absorbs it into the item's commit) leaves a run indistinguishable from a
     clean one.
 
+    Under ``on_foreign_commit='refuse'``, which is not the default: see
+    `bounds.DEFAULT_FOREIGN_COMMIT_POLICY` for why the looser value is, and
+    the lenient pair below for what it does instead. Set on the run row rather
+    than passed in, because the row is what the loop reads.
+
     What must be true afterwards, all of it and not merely the refusal: no
     ``commit.made`` for the item, the branch back where the landing found it
     so the *next* item does not build on a commit nobody made, the intruding
@@ -396,6 +415,7 @@ def test_a_foreign_commit_during_a_serial_landing_is_refused(repo, db):
     conn, path = db
     _mk_item(conn, A, ordinal=0, verify="test -f alpha.py")
     _freeze(conn)
+    _policy(conn, "refuse")
     before = _git(repo, "rev-parse", "HEAD").strip()
     worker = Worker(
         {A: _writes("alpha.py", "a = 1\n")},
@@ -415,7 +435,7 @@ def test_a_foreign_commit_during_a_serial_landing_is_refused(repo, db):
     assert not (repo / "alpha.py").exists()
 
 
-def test_a_foreign_commit_is_refused_however_it_signs_itself(repo, db):
+def test_a_foreign_commit_under_refuse_is_refused_however_it_signs_itself(repo, db):
     """Identity is not the tell, so nothing here reads one.
 
     ``r_b2c588921361`` hand-pinned ``plimsoll <noreply>`` as the author;
@@ -429,6 +449,7 @@ def test_a_foreign_commit_is_refused_however_it_signs_itself(repo, db):
     conn, path = db
     _mk_item(conn, A, ordinal=0, verify="test -f alpha.py")
     _freeze(conn)
+    _policy(conn, "refuse")
 
     def impersonate(tree: Path) -> None:
         _git(tree, "add", "-A")
@@ -446,7 +467,7 @@ def test_a_foreign_commit_is_refused_however_it_signs_itself(repo, db):
     assert "history moved during this item's landing" in _attempts(conn, A)[0][2]
 
 
-def test_a_foreign_commit_on_an_unborn_branch_is_refused_and_rewound(repo, db, tmp_path):
+def test_a_foreign_commit_on_an_unborn_branch_under_refuse_is_rewound(repo, db, tmp_path):
     """The first item of a ``create`` run against a freshly initialised tree.
 
     ``head_before`` is ``None`` there, which is not a missing reading but the
@@ -465,6 +486,7 @@ def test_a_foreign_commit_on_an_unborn_branch_is_refused_and_rewound(repo, db, t
     _git(fresh, "config", "commit.gpgsign", "false")
     _mk_item(conn, A, ordinal=0, verify="test -f alpha.py")
     _freeze(conn)
+    _policy(conn, "refuse")
     worker = Worker(
         {A: _writes("alpha.py", "a = 1\n")},
         at_commit={A: _commits_everything("the first commit, and not ours")},
@@ -474,6 +496,244 @@ def test_a_foreign_commit_on_an_unborn_branch_is_refused_and_rewound(repo, db, t
 
     assert repo_module.head_sha(fresh) is None  # unborn again, as it started
     assert "history moved during this item's landing" in _attempts(conn, A)[0][2]
+
+
+# --- additive, under `record`: the tick stands and the record is corrected --
+
+
+def _event_for(path, item_id: str, kind: str) -> dict | None:
+    return next(
+        (
+            event["data"]
+            for event in read_events(path)
+            if event["type"] == kind and event["item_id"] == item_id
+        ),
+        None,
+    )
+
+
+def test_an_additive_foreign_commit_under_record_ticks_and_reports_the_true_span(
+    repo, db
+):
+    """The lenient half, and the half that makes leniency defensible.
+
+    The delegate stages and commits the item's whole diff during COMMIT, so
+    the harness's own commit is left holding DEVLOG.md and nothing else. The
+    tree is exactly what the verify passed and the receipt reads the working
+    tree, so the tick is honest; what would be dishonest is ``commit.made``
+    saying this item changed one file and a handful of lines when it wrote a
+    module.
+
+    So the numbers are asserted, not the presence of an event. ``alpha.py`` is
+    six lines and the harness's own commit does not contain it at all: a
+    lenient path that merely skipped the refusal would report
+    ``files=1`` for DEVLOG.md alone, which is the under-reporting this exists
+    to stop. The span is measured from the landing's starting HEAD, so it
+    carries both commits and therefore both files.
+    """
+    conn, path = db
+    _mk_item(conn, A, ordinal=0, verify="test -f alpha.py")
+    _freeze(conn)
+    _policy(conn, "record")
+    before = _git(repo, "rev-parse", "HEAD").strip()
+    body = "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\nf = 6\n"
+    worker = Worker(
+        {A: _writes("alpha.py", body)},
+        at_commit={A: _commits_everything("the model committed the work")},
+    )
+
+    assert _run(conn, path, A, repo, worker) == "done"
+
+    made = _event_for(path, A, "commit.made")
+    assert made is not None
+    # The harness's own commit really did miss the work, which is the premise.
+    assert "alpha.py" not in _commit_files(repo, made["sha"])
+    # And the record does not.
+    assert made["files"] == 2  # alpha.py and DEVLOG.md, across the whole span
+    assert made["insertions"] >= len(body.splitlines())
+    assert made["span"]["from"] == before
+    subjects = [c["subject"] for c in made["span"]["commits"]]
+    assert subjects == ["the model committed the work"]
+    assert made["sha"] != made["span"]["commits"][0]["sha"]
+
+
+def test_commit_integrity_control_an_ordinary_landing_carries_no_span_at_all(repo, db):
+    """The control for the span: an event that grew a key on every item would
+    tell a reader nothing, because a key that is always there cannot mean
+    "something happened here".
+
+    ``commit.made`` for a landing nobody committed to must be byte for byte
+    the event that has always been emitted, so `span` is absent rather than
+    empty and the three numbers are the harness's own commit's.
+    """
+    conn, path = db
+    _mk_item(conn, A, ordinal=0, verify="test -f alpha.py")
+    _freeze(conn)
+    _policy(conn, "record")
+
+    assert _run(conn, path, A, repo, Worker({A: _writes("alpha.py", "a = 1\n")})) == "done"
+
+    made = _event_for(path, A, "commit.made")
+    assert set(made) == {"sha", "item_id", "files", "insertions", "deletions"}
+    assert made["files"] == 2
+
+
+def test_the_default_is_record_so_an_unset_run_ticks_rather_than_parks(repo, db):
+    """The default, asserted where it bites rather than only where it is written.
+
+    `bounds.DEFAULT_FOREIGN_COMMIT_POLICY` is `record` because the only
+    measurement of how often a delegate commits on its own is six of six on a
+    run that predates both the work worktree and the prompt asking it not to,
+    and defaulting to `refuse` would park items at a rate nobody has measured
+    under the code that runs now. This is that decision reaching an item: the
+    run row is left exactly as `_insert_run_row` would leave it with no flag
+    given, and the item ticks.
+    """
+    conn, path = db
+    _mk_item(conn, A, ordinal=0, verify="test -f alpha.py")
+    _freeze(conn)
+    assert bounds.foreign_commit_policy(conn, RUN_ID) == "record"
+    worker = Worker(
+        {A: _writes("alpha.py", "a = 1\n")},
+        at_commit={A: _commits_everything("unprompted, as observed")},
+    )
+
+    assert _run(conn, path, A, repo, worker) == "done"
+    assert _event_for(path, A, "commit.made")["span"]["from"] is not None
+
+
+def test_a_run_row_written_before_v25_reads_back_as_the_default(tmp_path):
+    """A database that predates the column, which is every existing run.
+
+    The migration gives the column a truthful default rather than a convenient
+    one, and `bounds.foreign_commit_policy` answers a row it cannot ask at all
+    with the same value rather than with a crash. Both halves are worth
+    checking: the second is what a `resume` of a run started under v24 meets,
+    and a policy read that raised there would make resuming an old run
+    impossible rather than merely unconfigured.
+    """
+    conn = open_db(tmp_path / "state")
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO run (id, prompt, mode, goal, disposition, backend,"
+                " model, started_at) VALUES (?, 'p', 'closed', 'g', 'create',"
+                " 'faux', 'faux-1', ?)",
+                (RUN_ID, NOW),
+            )
+        assert bounds.foreign_commit_policy(conn, RUN_ID) == "record"
+        # And a run id nothing wrote, which is every unit test that drives an
+        # item without a run row.
+        assert bounds.foreign_commit_policy(conn, "r_nosuchrun00") == "record"
+    finally:
+        conn.close()
+
+    # The column-absent half, simulated by asking a database that genuinely
+    # has no such column rather than by patching the reader.
+    bare = sqlite3.connect(":memory:")
+    try:
+        bare.execute("CREATE TABLE run (id TEXT PRIMARY KEY)")
+        bare.execute("INSERT INTO run (id) VALUES (?)", (RUN_ID,))
+        assert bounds.foreign_commit_policy(bare, RUN_ID) == "record"
+    finally:
+        bare.close()
+
+
+# --- an ancestry break: no setting reaches it -------------------------------
+
+
+def _rewrites_history(tree: Path) -> None:
+    """``commit --amend``: the branch moves to a commit the old HEAD does not
+    reach. The most ordinary way an agent breaks ancestry, and the one it is
+    most likely to reach for after being told its commit was not wanted."""
+    _git(tree, "add", "-A")
+    _git(tree, "commit", "-q", "--amend", "--no-edit")
+
+
+def test_commit_integrity_control_an_ancestry_break_halts_under_record(repo, db):
+    """The control that proves the setting cannot turn the guarantee off.
+
+    ``on_foreign_commit='record'`` is the lenient value and the default, and
+    it must not reach this. An amend moves the branch to a commit the landing's
+    starting HEAD does not reach, so a commit an *earlier* item's receipt cites
+    can stop being reachable at all. That is not an attribution problem an
+    operator gets to weigh; it is the run's own history being unmade.
+
+    This fails if the flag is wired to the wrong branch of
+    `loop._history_moved`, which is the specific mistake it exists to catch:
+    a lenient path that skipped the whole check, rather than only the additive
+    half of it, would tick here.
+
+    ``blocked`` and not ``ready``: `attempt.ItemAttempt.record_history_halt`
+    parks sticky, because a retry runs the same item again and cannot undo an
+    amend.
+    """
+    conn, path = db
+    # Two items, so the amended commit is a *previous* item's and the harm is
+    # the real one rather than a hypothetical.
+    _mk_item(conn, A, ordinal=0, verify="test -f alpha.py")
+    _mk_item(conn, B, ordinal=1, verify="test -f beta.py")
+    _freeze(conn)
+    _policy(conn, "record")
+    assert _run(conn, path, A, repo, Worker({A: _writes("alpha.py", "a = 1\n")})) == "done"
+    a_commit = _sha_for(conn, A, path)
+
+    worker = Worker(
+        {B: _writes("beta.py", "b = 2\n")}, at_commit={B: _rewrites_history}
+    )
+    assert _run(conn, path, B, repo, worker) == "blocked"
+
+    assert _sha_for(conn, B, path) is None
+    # The previous item's commit is reachable again, which is the whole point
+    # of the rewind on this path.
+    assert repo_module.head_still_reaches(repo, a_commit)
+    error = _attempts(conn, B)[0][2]
+    assert "no longer reachable from HEAD" in error
+    assert "halts on every setting" in error
+
+
+def test_an_ancestry_break_halts_under_refuse_too(repo, db):
+    """The same break with the strict setting: still a halt, not a failure.
+
+    Worth stating because `refuse` is the value that already fails an item, so
+    it would be easy for a break to fall through to the additive path's
+    recorder and be recorded as a retryable failure. It must not: the ladder
+    would spend a second attempt discovering the same unrepairable fact.
+    """
+    conn, path = db
+    _mk_item(conn, A, ordinal=0, verify="test -f alpha.py")
+    _freeze(conn)
+    _policy(conn, "refuse")
+    worker = Worker(
+        {A: _writes("alpha.py", "a = 1\n")}, at_commit={A: _rewrites_history}
+    )
+
+    assert _run(conn, path, A, repo, worker) == "blocked"
+    assert "no longer reachable from HEAD" in _attempts(conn, A)[0][2]
+
+
+def test_commit_integrity_control_head_still_reaches_answers_git_not_a_guess(repo):
+    """The primitive under the split, both ways round.
+
+    `repo.commits_after` returns an empty tuple for a HEAD that moved
+    backwards and for one that did not move, which is why reachability is
+    asked of git rather than inferred from it. This is that distinction as an
+    assertion: the two conditions the empty tuple conflates give opposite
+    answers here.
+    """
+    before = _git(repo, "rev-parse", "HEAD").strip()
+    (repo / "one.py").write_text("1\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "added")
+    assert repo_module.head_still_reaches(repo, before)
+    assert repo_module.commits_after(repo, before)  # additive: named
+
+    _git(repo, "reset", "-q", "--hard", before)
+    assert not repo_module.head_still_reaches(
+        repo, _git(repo, "rev-parse", "ORIG_HEAD").strip()
+    )
+    # And the tuple this must not be inferred from is empty in both directions.
+    assert repo_module.commits_after(repo, before) == ()
 
 
 def test_commit_integrity_control_a_landing_that_nobody_committed_to_is_not_refused(
@@ -619,7 +879,7 @@ def test_commit_integrity_control_a_siblings_commit_in_a_gated_batch_is_not_refu
     assert all(error is None for _, _, error in _attempts(conn, A) + _attempts(conn, B))
 
 
-def test_a_foreign_commit_inside_the_barrier_is_refused_without_stalling_the_batch(
+def test_a_foreign_commit_inside_the_barrier_under_refuse_does_not_stall_the_batch(
     repo, db, _pinned_machine
 ):
     """The gated half of the refusal, where three mechanisms meet.
@@ -639,6 +899,7 @@ def test_a_foreign_commit_inside_the_barrier_is_refused_without_stalling_the_bat
     _mk_item(conn, A, ordinal=0, verify="test -f alpha.py", parallel=1, scope=("alpha.py",))
     _mk_item(conn, B, ordinal=1, verify="test -f beta.py", parallel=1, scope=("beta.py",))
     _freeze(conn)
+    _policy(conn, "refuse")
     worker = Worker(
         {A: _writes("alpha.py", "a = 1\n"), B: _writes("beta.py", "b = 2\n")},
         at_commit={A: _commits_everything("committed from inside the barrier")},
@@ -705,6 +966,137 @@ def test_commit_integrity_control_concurrent_parts_items_committing_at_once_are_
         error for _, _, error in _attempts(conn, A) + _attempts(conn, B) if error
     ]
     assert not [e for e in errors if "history moved" in e]
+
+
+# --- the setting survives a resume, because there is one copy of it ---------
+#
+# `tests/test_resume_parallel.py` is the shape these follow and the defect they
+# refuse to repeat: `--max-parallel` rode on argv only, `cmd_resume` did not
+# pass it, and a resumed run silently became serial. Its docstring says the
+# flag is not inherited "because the run row does not record it". This one is
+# recorded, so inheritance is not a hand-off to get right; it is the absence of
+# a second copy.
+
+
+@pytest.fixture
+def captured_start(monkeypatch):
+    """`detached.start`'s keyword arguments, without spawning anything."""
+    seen: dict = {}
+
+    def fake_start(root, **kwargs):
+        seen.update(kwargs)
+        seen["root"] = root
+        return 4242
+
+    monkeypatch.setattr(cli.detached, "start", fake_start)
+    return seen
+
+
+def _fake_open_run(root, monkeypatch, policy: str | None) -> dict:
+    """The smallest run row `cmd_resume` will accept, with no database.
+
+    ``policy`` of ``None`` is a row from before schema v25, which is what a
+    resume of any run started before this feature meets.
+    """
+    row = {
+        "id": "r_000000000001",
+        "executor": "delegate",
+        "model": "opus",
+        "mode": "closed",
+        "ended_at": None,
+        "verify_shell": "/bin/sh",
+    }
+    if policy is not None:
+        row["on_foreign_commit"] = policy
+
+    class _Conn:
+        def close(self):
+            pass
+
+    state = root / ".plimsoll"
+    state.mkdir(parents=True, exist_ok=True)
+    (state / "state.db").touch()
+    monkeypatch.setattr(cli, "open_db", lambda _root: _Conn())
+    monkeypatch.setattr(cli, "_latest_open_run", lambda _conn: row)
+    monkeypatch.setattr(cli.lifecycle, "read_control", lambda _root: None)
+    return row
+
+
+def _resume_args(directory):
+    return cli.build_parser().parse_args(["resume", str(directory)])
+
+
+def test_resume_reports_the_recorded_setting_and_does_not_re_specify_it(
+    tmp_path, captured_start, monkeypatch, capsys
+):
+    """A resumed run says which regime it is resuming under, and cannot change it.
+
+    Two assertions and they are different claims. The operator is *told*, which
+    is what `cmd_resume` already does for the executor and the model, and the
+    child is *not handed* a copy, which is what stops the value on argv and the
+    value in the row from ever disagreeing. `--max-parallel` has to be handed
+    over precisely because the row does not carry it; this does, so handing it
+    over would be creating the problem rather than solving it.
+    """
+    _fake_open_run(tmp_path, monkeypatch, "refuse")
+
+    cli.cmd_resume(_resume_args(tmp_path))
+
+    assert "on-foreign-commit=refuse" in capsys.readouterr().out
+    assert "on_foreign_commit" not in captured_start
+    # And there is no flag to override it with, unlike --max-parallel.
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(
+            ["resume", str(tmp_path), "--on-foreign-commit", "record"]
+        )
+
+
+def test_commit_integrity_control_resume_of_a_pre_v25_run_reports_the_default(
+    tmp_path, captured_start, monkeypatch, capsys
+):
+    """The control for the line above: a row with no such column at all.
+
+    Every run started before this feature has one, and it is exactly the run
+    an operator is most likely to resume while the feature is new. It must
+    read back as the default and print it, rather than raising or printing
+    ``None``, which would be a resume that fails on the age of a database.
+    """
+    _fake_open_run(tmp_path, monkeypatch, None)
+
+    cli.cmd_resume(_resume_args(tmp_path))
+
+    assert (
+        f"on-foreign-commit={bounds.DEFAULT_FOREIGN_COMMIT_POLICY}"
+        in capsys.readouterr().out
+    )
+
+
+def test_the_recorded_setting_is_what_the_loop_obeys(repo, db):
+    """The load-bearing half of inheritance: behaviour follows the row.
+
+    Nothing is passed to `loop.run_item` about strictness on either call
+    below. The only difference between them is a column, which is what makes
+    the setting survive a resume, a restart, a crash and a second process:
+    the child opens the same database and reads the same row.
+    """
+    conn, path = db
+    _mk_item(conn, A, ordinal=0, verify="test -f alpha.py")
+    _mk_item(conn, B, ordinal=1, verify="test -f beta.py")
+    _freeze(conn)
+
+    _policy(conn, "record")
+    worker = Worker(
+        {A: _writes("alpha.py", "a = 1\n")},
+        at_commit={A: _commits_everything("committed under record")},
+    )
+    assert _run(conn, path, A, repo, worker) == "done"
+
+    _policy(conn, "refuse")
+    worker = Worker(
+        {B: _writes("beta.py", "b = 2\n")},
+        at_commit={B: _commits_everything("committed under refuse")},
+    )
+    assert _run(conn, path, B, repo, worker) == "ready"
 
 
 # --- the rewind's own mechanics --------------------------------------------

@@ -154,6 +154,82 @@ loop. Added by migration, so on disk it lands last; it reads here beside
 > available because the checklist is frozen; so the honest third option is to
 > stop and say which package to install.
 
+> **Amendment, 2026-08-04 (`run.on_foreign_commit`).** The `run` block above
+> stands as written and gains one column, `on_foreign_commit` (schema v25).
+> `ADD COLUMN` with a non-null default, the same shape as `executor` at v7 and
+> for the same reason: no trigger fires on `run`, and `db.open_db` records this
+> as the migration shape that is survivable under a live loop.
+>
+> ```sql
+> ALTER TABLE run ADD COLUMN on_foreign_commit TEXT NOT NULL DEFAULT 'record'
+>   CHECK (on_foreign_commit IN ('record', 'refuse'));
+> ```
+>
+> **What it is for.** `loop._foreign_commit` reads the run root's `HEAD` at the
+> first instruction of an item's landing and compares it immediately before the
+> mechanical commit. Nothing else in the run may touch that tree for the whole
+> of that span, serially by construction and in a batch because
+> `isolation.LandingOrder` is holding it, so a `HEAD` that moved inside it moved
+> by something that is neither the harness nor a sibling. `ROADMAP.md` #2 and
+> `LATER.md`'s "The delegate commits, and nothing can stop it" are the source:
+> the delegate committed unprompted on all six items of `r_bf597934b31e`, under
+> `--permission-mode bypassPermissions`, where no lock the harness holds reaches
+> it. This column is what the run does about it.
+>
+> **Two values, and they are not a severity dial.** `refuse` fails the item on
+> the §3 breaker and rewinds the branch. `record` lets the tick stand and
+> corrects the *record* instead, which is the half that makes it defensible: see
+> §3's amendment of the same date for what `commit.made` then carries. Named for
+> what happens rather than for a temperament, because `strict`/`lenient` invites
+> reading the loose end as "ignore it", which neither value does. Both detect,
+> both record.
+>
+> **The default is `record`, deliberately, and it is provisional.** There is
+> exactly one measurement of how often this happens: six items out of six, on a
+> run that predates the work worktree (`PARALLEL-BUILD.md` stage 1), predates
+> the step prompt asking the delegate not to
+> (`payload.StepPayload._commit_block`), and ran on a path where the COMMIT step
+> held every tool the delegate has. Nothing about that number describes the code
+> that runs now. Defaulting to `refuse` on it would set the harness to park
+> every item of every run at a rate nobody has measured under the present
+> mechanism, and the first operator to meet it would meet it as a run that built
+> nothing. `record` still emits the event, so one live run turns the rate into a
+> measurement and the default becomes a decision with evidence under it.
+> Flipping it is one word in `bounds.DEFAULT_FOREIGN_COMMIT_POLICY` and a note
+> here.
+>
+> **What the column deliberately cannot admit is an ancestry break.** If the
+> `HEAD` the landing started from is no longer reachable, something amended,
+> reset or moved the branch, and what that can destroy is not this item's work
+> but an earlier item's: a commit some already-granted receipt attests to. That
+> halts the item on every value of this column, through
+> `attempt.ItemAttempt.record_history_halt`, and no setting reaches it. A run
+> may decide how to attribute an extra commit; it may not decide to tolerate its
+> own history being unmade. `repo.head_still_reaches` asks git
+> (`merge-base --is-ancestor`) rather than inferring reachability from
+> `repo.commits_after` returning nothing, which it does both for a `HEAD` that
+> moved backwards and for one that did not move at all.
+>
+> **NULL is impossible and a missing column reads as `record`.** The default is
+> truthful rather than convenient: every pre-v25 run had no detection, so
+> `record` is the value that leaves such a run's commits exactly where they
+> were. `bounds.foreign_commit_policy` answers a database without the column,
+> and a run id that is not there at all, with the same value rather than a
+> crash, because the second is every unit test that drives an item without
+> inserting a run row.
+>
+> **On resume the recorded value is used, and it is not carried to the child**
+> (§7). It joins `executor`, `model` and `verify_shell` as a setting a resumed
+> run may not re-specify, for the reason `cli.cmd_resume` already gives about
+> those three: a run that changes regime halfway produces receipts nobody can
+> later attribute to one. It differs from `--max-parallel`, which *is* handed to
+> the child, in exactly the way that flag is a cautionary tale: `--max-parallel`
+> rides on argv because the run row does not record it, and a resume therefore
+> dropped it silently (`tests/test_resume_parallel.py`). This is recorded, the
+> detached child opens the same database, and inheritance is achieved by there
+> being one copy rather than by a hand-off that can be forgotten. `cmd_resume`
+> prints it so an operator is told which regime they are resuming under.
+
 ```sql
 CREATE TABLE item (
   id             TEXT PRIMARY KEY,       -- i_<12 hex>
@@ -1006,6 +1082,41 @@ from "I stopped receiving" is the failure P6 names.
 | `verify.ran` | command, exit_code, assertion_count, tree_sha | every execution, pass or fail |
 | `receipt.written` | receipt_id, verify_cmd_id | a tick is earned |
 | `commit.made` | sha, item_id, files, insertions, deletions | per item |
+
+> **Amendment, 2026-08-04 (`commit.made.span`).** The row above stands as
+> written for every ordinary landing, byte for byte, and gains one optional key.
+> No new event type and so no event-table rebuild: the `type` CHECK is generated
+> from `db.EVENT_TYPES` and this needed nothing from it.
+>
+> `span` is present only when something other than the harness committed in the
+> run root during the item's landing and the run's `run.on_foreign_commit` (§1's
+> amendment of the same date, schema v25) was `record`. It is
+> `{from, commits}`: `from` is the `HEAD` the landing started at, and `commits`
+> is one `{sha, author, subject}` per commit that appeared in the span and is
+> not the harness's own.
+>
+> **When it is present, the three existing numbers change meaning, and that is
+> the point.** `files`, `insertions` and `deletions` are then measured across
+> `from..HEAD` as a single diff rather than off the harness's commit alone.
+> Without that, the lenient setting would be indefensible: the intruder stages
+> the item's diff, so `repo.commit_item` is left committing whatever was not
+> staged, and the event would report an item that rewrote a module as having
+> changed a log file. The tree is right and the record would be wrong, which is
+> the failure this project calls an instrument that lies, and it has shipped
+> five of those and fixed each one afterwards. A single diff across the span,
+> not a sum of per-commit stats, so a file two commits both touched counts once.
+>
+> `sha` stays the harness's own commit either way. It is the tip, it is what a
+> reader checks out to see the item's result, and it is the commit `audit.py`'s
+> per-item window and SPEC.md §9's "one item, one commit" are about. What
+> changed is not which commit is the item's; it is that the item's history is no
+> longer only that commit, and the event now says so.
+>
+> Absent rather than empty on an ordinary landing, deliberately: a key present
+> on every item cannot mean "something happened here". Under
+> `on_foreign_commit='refuse'` no `commit.made` is emitted at all, because no
+> commit was made.
+
 | `blocked.raised` / `blocked.cleared` | block_kind, reason, owed | park and unpark |
 | `finding.recorded` | status, claim, supersedes (when correcting) | established or ruled out |
 | `assumption.recorded` | ambiguity, choice, reversal_cost | a decision was made for you |

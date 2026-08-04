@@ -28,7 +28,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 24
+SCHEMA_VERSION = 25
 
 STATE_DIR = ".plimsoll"
 # Run roots created before the tool was named carry `.harness/`. They are read
@@ -1044,6 +1044,31 @@ _DDL_V23 = _DDL_V8
 # append-only; this is that pattern with the stream as the table.
 _DDL_V24 = _DDL_V8
 
+# Schema v25 (ROADMAP.md #2): what this run does about a commit in its run root
+# that the harness did not make. `loop._foreign_commit` detects it; this column
+# says which of the two admitted responses the detection produces, and it is on
+# the *run* row rather than on argv for the reason `cmd_resume` already gives
+# for `executor`, `model` and `verify_shell`: a setting a run does not record is
+# a setting nobody can identify afterwards, so two runs stop being comparable
+# and a resumed run silently changes regime. `--max-parallel` is the worked
+# example of getting that wrong (`tests/test_resume_parallel.py`, whose
+# docstring says the run row does not record it and that recording it would let
+# a resume restore the original); this does not repeat it.
+#
+# ADD COLUMN, not a rebuild, and the default is truthful rather than convenient:
+# every pre-v25 run ran with no detection at all, and `record` is the response
+# that leaves such a run's commits exactly where they were. See
+# `bounds.foreign_commit_policy` for why `record` is also the default for new
+# runs, which is a different and less obvious question.
+#
+# The column governs the *additive* case only. An ancestry break is not
+# admitted here as a value because it is not a setting: see
+# `loop._foreign_commit`.
+_DDL_V25 = """
+ALTER TABLE run ADD COLUMN on_foreign_commit TEXT NOT NULL DEFAULT 'record'
+  CHECK (on_foreign_commit IN ('record', 'refuse'));
+"""
+
 _MIGRATIONS: dict[int, str] = {
     1: _DDL_V1,
     2: _DDL_V2,
@@ -1069,6 +1094,7 @@ _MIGRATIONS: dict[int, str] = {
     22: _DDL_V22,
     23: _DDL_V23,
     24: _DDL_V24,
+    25: _DDL_V25,
 }
 
 TABLES = (
