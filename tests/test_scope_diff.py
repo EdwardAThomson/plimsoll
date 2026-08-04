@@ -281,3 +281,144 @@ def test_non_ascii_path_reported_unescaped(conn, repo, tmp_path):
     assert state == "done"
     (event,) = [e for e in events if e["type"] == "scope.exceeded"]
     assert event["data"]["files"] == ["nótes.txt"]
+
+
+# --- the harness's own documents are not the item's overreach ---------------
+#
+# Measured, not supposed. Run ``r_bb72cd6e0801`` raised eight ``scope.exceeded``
+# events and seven of them named ``DEVLOG.md`` and nothing else; the run after
+# it, ``r_43aca2c63ab3``, raised five and every one of them was ``DEVLOG.md``
+# alone. That is the event firing on nearly every item of a healthy parallel
+# run, which is how an advisory signal an operator is meant to read on the rare
+# occasion it means something becomes a line they scroll past.
+#
+# How the file gets into the footprint at all, reproduced below: the agent is
+# handed a worktree that contains the log and keeps the log in it, the way
+# agents do (run ``r_43aca2c63ab3`` also recorded a landing that had to concede
+# ``DEVLOG.md`` because two items had both edited it). Its diff lands in the run
+# root, the footprint is captured, and then `loop.run_item` re-renders the file
+# whole from the ``devlog`` table before it commits. So the file the report
+# named was in the item's footprint and its committed bytes were never the
+# item's: they are the harness's own render, which is the same reason
+# `isolation.part_escapes` has excluded these four since the day it was written.
+#
+# ``-k "scope and harness and control"`` selects the one that proves the event
+# still fires for the thing it exists for, and it passes against the pre-fix
+# code because it asserts what already worked.
+
+SECOND = "i_bbbbbbbbbbbb"
+
+
+def _mk_two_items(conn, first_patterns, second_patterns):
+    """`ITEM` then `SECOND`, both scoped and frozen together.
+
+    Two, because the interesting state is the *second* item's: the first is
+    what makes the harness render a DEVLOG.md for the second one's agent to
+    find in the worktree it is handed. Scope rows before the freeze, for the
+    reason `_mk_item` above documents.
+    """
+    with conn:
+        for iid, ordinal, patterns, target in (
+            (ITEM, 0, first_patterns, "src/mod.py"),
+            (SECOND, 1, second_patterns, "lib/two.py"),
+        ):
+            conn.execute(
+                "INSERT INTO item (id, run_id, ordinal, statement, kind, owner,"
+                " state, consecutive_failures, frozen, created_at)"
+                " VALUES (?, ?, ?, 'do it', 'build', 'agent', 'ready', 0, 0, ?)",
+                (iid, RUN_ID, ordinal, NOW),
+            )
+            conn.execute(
+                "INSERT INTO verify_cmd (id, item_id, command, timeout_s)"
+                " VALUES (?, ?, ?, 60)",
+                (f"v_{iid}", iid, f"test -f {target}"),
+            )
+            for pattern in patterns:
+                conn.execute(
+                    "INSERT INTO item_scope (item_id, pattern) VALUES (?, ?)",
+                    (iid, pattern),
+                )
+        conn.execute("UPDATE item SET frozen = 1")
+
+
+def _run_one(conn, tmp_path, repo, item_id, writes, *, now=NOW):
+    state = loop.run_item(
+        conn,
+        events_path(tmp_path / "state"),
+        item_id,
+        backend=None,
+        root=repo,
+        now=now,
+        executor=ScriptedExecutor(writes=writes),
+    )
+    return state, read_events(events_path(tmp_path / "state"))
+
+
+def _second_item_keeps_the_log(conn, tmp_path, repo, writes):
+    """Land the first item, then run the second with the log in its writes.
+
+    The agent's copy of the log is read back off the run root, which is where
+    the first item's landing left the harness's render, so what the second item
+    carries is a real edit of a real rendered document rather than a file
+    invented by the test.
+    """
+    _mk_two_items(conn, ("src/",), ("lib/",))
+    state, _ = _run_one(conn, tmp_path, repo, ITEM, {"src/mod.py": "one\n"})
+    assert state == "done"
+    log = (repo / "DEVLOG.md").read_text(encoding="utf-8")
+    kept = {"DEVLOG.md": log + "\n## a note the agent wrote\n\nDid the thing.\n"}
+    return _run_one(conn, tmp_path, repo, SECOND, {**writes, **kept}, now=NOW + 5)
+
+
+def test_the_harness_devlog_in_a_footprint_raises_nothing(conn, repo, tmp_path):
+    """The defect: the item did its work, and the report cried anyway."""
+    state, events = _second_item_keeps_the_log(
+        conn, tmp_path, repo, {"lib/two.py": "two\n"}
+    )
+
+    assert state == "done"
+    types = [e["type"] for e in events]
+    assert "commit.made" in types
+    assert "scope.exceeded" not in types
+    # Why the event would have been false either way: what the commit carries
+    # is the harness's render from the `devlog` table, not the agent's text.
+    committed = (repo / "DEVLOG.md").read_text(encoding="utf-8")
+    assert "a note the agent wrote" not in committed
+    assert SECOND in committed
+
+
+def test_scope_harness_control_an_item_that_strayed_still_raises(
+    conn, repo, tmp_path
+):
+    """The control: real overreach must still be reported.
+
+    Silencing the event generally would be worse than the noise, so this is the
+    assertion that has to hold before and after. It does: it names the file the
+    item had no business writing, and it passes against the pre-fix code, where
+    the same event also carried ``DEVLOG.md``.
+    """
+    state, events = _second_item_keeps_the_log(
+        conn, tmp_path, repo, {"lib/two.py": "two\n", "elsewhere.txt": "strayed\n"}
+    )
+
+    assert state == "done"
+    types = [e["type"] for e in events]
+    assert types.count("scope.exceeded") == 1
+    (event,) = [e for e in events if e["type"] == "scope.exceeded"]
+    assert event["item_id"] == SECOND
+    assert "elsewhere.txt" in event["data"]["files"]
+
+
+def test_a_stray_is_named_alone_beside_the_harnesss_own_log(conn, repo, tmp_path):
+    """The narrowing itself: one name in the report, and it is the right one.
+
+    The control above would pass on a fix that only stopped the event when
+    ``DEVLOG.md`` was the *sole* file outside scope. This is the assertion that
+    the log is dropped from the report and nothing else is.
+    """
+    _, events = _second_item_keeps_the_log(
+        conn, tmp_path, repo, {"lib/two.py": "two\n", "elsewhere.txt": "strayed\n"}
+    )
+
+    (event,) = [e for e in events if e["type"] == "scope.exceeded"]
+    assert event["data"]["files"] == ["elsewhere.txt"]

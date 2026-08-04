@@ -1,8 +1,8 @@
-"""The operator's window on a running job, and the two ways it lied.
+"""The operator's window on a running job, and the three ways it lied.
 
-Both defects were found by watching real runs, and both have the same shape:
-`progress` said something that had been true once and printed it as if it were
-true now.
+All three defects were found by watching real runs, and the first two have the
+same shape: `progress` said something that had been true once and printed it as
+if it were true now. The third is the report disagreeing with itself.
 
 `r_b2c588921361` reported "5 of 17 done, blocked on #5" for six hours while it
 was working through items 11 to 16. The EXHAUSTED banner had no currency
@@ -18,19 +18,33 @@ tree plimsoll drives is a clone of a repository that may already carry one,
 and `r_8d33e3b4185c` hit it again with a BLOCKED.md dated four minutes before
 the run started.
 
+A third run halted the way an exhausted run is meant to and the window called
+it a death: DEAD, pid 3025222 gone, the run recorded no ending, whatever it was
+doing stopped without saying so. That was printed under an EXHAUSTED banner
+built out of the `run.exhausted` event that said so. `lifecycle` takes
+the exhaustion exit without calling `end_run`, deliberately, so the run stays
+open and resumable; every condition of `loop_liveness`'s DEAD branch is then
+true at once. `TestAHaltIsNotADeath` below holds both directions, and
+``-k "halted and control"`` selects the one that matters more: a loop that
+really was killed, with no exhaustion behind it, must still read DEAD.
+
 The tests named `test_control_*` are the ones that fail against the pre-fix
 code (SPEC.md §3, amendment 2026-08-01: a test that passes against the unfixed
 code is not evidence of a fix). Everything else here holds the directions that
 must not move, which is the whole point of a currency check: the banner must
 still fire while the run really is stuck, and a BLOCKED.md this run really did
-write must still be handed over without comment.
+write must still be handed over without comment. The halt tests invert that
+naming, because there the control is the *unfixed* direction: it passes before
+and after, and a fix that only softened the wording would break it.
 """
 
 from __future__ import annotations
 
+import subprocess
+
 import pytest
 
-from plimsoll import lifecycle, queue
+from plimsoll import detached, lifecycle, queue
 from plimsoll.db import open_db
 from plimsoll.events import append_event, events_path
 from plimsoll.faux_backend import FauxBackend
@@ -336,3 +350,97 @@ class TestWhoseBlockedFile:
         assert "x" * 200 not in report
         owed = [line for line in report.split("\n") if line.startswith("    - ")]
         assert owed and max(len(line) for line in owed) <= 88
+
+
+def _gone_pid() -> int:
+    """A pid that has certainly exited: a child we spawned and reaped."""
+    proc = subprocess.Popen(["true"])
+    proc.wait()
+    return proc.pid
+
+
+def _record_pid(root, pid: int) -> None:
+    """The pid file `detached.start` leaves, written without starting anything.
+
+    Through `pid_path` rather than `record_pid` so these run unchanged against
+    the code before the fix: what they pin is a reading, not a recorder.
+    """
+    detached.pid_path(root).write_text(f"{pid}\n", encoding="utf-8")
+
+
+class TestAHaltIsNotADeath:
+    """An exhausted run stops on purpose, and the window must say which stop.
+
+    The distinction is the operator's next action and nothing else: a halted
+    run is resumed, a killed one is investigated. Both leave a recorded pid
+    that is gone and a run with no ``ended_at``, so the pid probe alone cannot
+    tell them apart and the event stream is what does.
+    """
+
+    def test_an_exhausted_run_whose_loop_exited_reads_as_halted(self, env):
+        """The lie, in the shape it was found in.
+
+        `_exhaust` drives the real exit, so ``run.exhausted`` is on the stream
+        and ``ended_at`` is NULL because `lifecycle` deliberately never called
+        `end_run`. Against the pre-fix code the loop line reads "DEAD ...
+        stopped without saying so" in the same report as the EXHAUSTED banner
+        built out of the event that said so.
+        """
+        conn, path, root = env
+        _exhaust(conn, path, root)
+        pid = _gone_pid()
+        _record_pid(root, pid)
+
+        report = render_progress(conn, now=NOW + 3600, git_root=str(root))
+
+        assert "HALTED, not dead" in report
+        assert "DEAD" not in report
+        assert "stopped without saying so" not in report
+        # The two halves an operator acts on: which pid, and what to do next.
+        assert f"pid {pid}" in report
+        assert f"plimsoll resume {root}" in report
+        # And the banner it must agree with is still there.
+        assert "EXHAUSTED" in report
+
+    def test_halted_control_a_killed_loop_with_no_exhaustion_still_reads_dead(
+        self, env
+    ):
+        """The control, and the direction that must not move.
+
+        A loop killed mid-item leaves exactly what a halt leaves minus the one
+        thing that matters: a recorded pid, gone, no ending, and no
+        ``run.exhausted`` anywhere on the stream. Softening the message rather
+        than reading the stream would pass every other test in this class and
+        fail this one, which is why it is here. It passes against the pre-fix
+        code too: it asserts what already worked.
+        """
+        conn, path, root = env
+        _mk_item(conn, DONE, ordinal=0, state="done", statement="scaffold")
+        _mk_item(conn, WAITING, ordinal=1, state="ready", statement="the next one")
+        pid = _gone_pid()
+        _record_pid(root, pid)
+
+        report = render_progress(conn, now=NOW + 3600, git_root=str(root))
+
+        assert "DEAD" in report
+        assert "stopped without saying so" in report
+        assert "HALTED" not in report
+        assert f"pid {pid}" in report
+
+    def test_a_kill_after_the_queue_recovered_is_a_death_again(self, env):
+        """Currency, not history: the halt has to be the *last* thing that
+        happened. A run that exhausted, was unblocked, resumed and then died
+        has a ``run.exhausted`` on its stream and is not halted, and reading
+        "was this run ever exhausted" would have concealed that death behind
+        an event from before the work restarted."""
+        conn, path, root = env
+        _exhaust(conn, path, root)
+        queue.unblock(conn, path, PARKED, reason="the missing file was supplied")
+        queue.claim(conn, path, PARKED, claim_id="c_resumed", now=NOW + 120)
+        pid = _gone_pid()
+        _record_pid(root, pid)
+
+        report = render_progress(conn, now=NOW + 3600, git_root=str(root))
+
+        assert "DEAD" in report
+        assert "HALTED" not in report

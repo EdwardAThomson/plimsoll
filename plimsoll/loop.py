@@ -1458,9 +1458,26 @@ def _land_phase(
     # Post-item scope diff (1b-4): advisory by construction — emitted after
     # commit.made, so the commit already stands whatever falls outside. An
     # unscoped item (no patterns declared) emits nothing.
+    #
+    # The harness's own four documents are not this item's overreach, and are
+    # dropped from what is reported by the same predicate the part-directory
+    # escape report above uses (`isolation.is_harness_document`, which carries
+    # the argument and the measurements). They reach an item's footprint
+    # routinely: an agent handed a worktree keeps the log in it, the diff lands
+    # in the run root, and the render from the `devlog` table then replaces
+    # whatever it wrote, several lines above this and before the commit. So the
+    # file is in the footprint and its committed content is ours. Reporting it
+    # fired this event on nearly every item of every parallel run, which is how
+    # an advisory signal becomes wallpaper. Dropped from the report, not from
+    # the diff: an item that strayed anywhere else is still named, and named
+    # alone.
     patterns = scope.item_patterns(conn, item_id)
     if patterns:
-        outside = scope.out_of_scope(staged_paths, patterns)
+        outside = tuple(
+            p
+            for p in scope.out_of_scope(staged_paths, patterns)
+            if not isolation.is_harness_document(p)
+        )
         if outside:
             append_event(
                 conn,
