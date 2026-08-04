@@ -16,6 +16,11 @@ same command halts the item (fractal's ``npm test`` ran 8 of 21 and stayed
 green), and a negative control that *passes* refuses the tick (a verify that
 cannot fail is not evidence, SPEC.md §10).
 
+The ``tree_sha`` clause of that sentence is amended by SCHEMA.md §1's note of
+2026-08-04: the SHA a receipt is measured against is the one the *verify
+sequence closed on*, not the one that receipt itself recorded. See
+``check_gate`` for the whole of it. Nothing else in the paragraph moves.
+
 ``ran_at`` is a parameter, never clocked here (project convention);
 ``duration_ms`` is a measured span, not a timestamp, and is clocked.
 """
@@ -37,6 +42,7 @@ from plimsoll.events import append_event
 
 __all__ = [
     "GateVerdict",
+    "VerifyWindow",
     "check_gate",
     "parse_assertion_count",
     "receipt_id",
@@ -201,6 +207,26 @@ def write_receipt(
 
 
 @dataclass(frozen=True)
+class VerifyWindow:
+    """The span of one attempt's verify sequence, as the gate reads it.
+
+    It opens when the attempt's first ``verify_cmd`` starts and closes when the
+    last command, its negative control and the discard of the harness's own
+    droppings are all done. `verify.run_verify` runs exactly once per attempt
+    and returns one of these; ``attempt_id`` therefore names precisely the
+    receipts written inside it, and ``closed_on`` is the tree it left behind,
+    which is the tree the item is about to commit.
+
+    A window is the harness's answer to a question it can actually settle —
+    *when* were my own commands running — in place of one it cannot: *what*
+    kind of file is this. See `check_gate`.
+    """
+
+    attempt_id: str
+    closed_on: str
+
+
+@dataclass(frozen=True)
 class GateVerdict:
     """Outcome of the tick gate for one item.
 
@@ -216,9 +242,70 @@ class GateVerdict:
 
 
 def check_gate(
-    conn: sqlite3.Connection, item_id: str, *, tree_sha: str
+    conn: sqlite3.Connection,
+    item_id: str,
+    *,
+    tree_sha: str,
+    window: VerifyWindow | None = None,
 ) -> GateVerdict:
-    """SCHEMA.md §1's gate over every ``verify_cmd`` the item owns."""
+    """SCHEMA.md §1's gate over every ``verify_cmd`` the item owns.
+
+    ``window`` is the verify sequence this gate is closing (`VerifyWindow`).
+    Given one, the staleness clause is read as SCHEMA.md §1's note of
+    2026-08-04 states it:
+
+    - every command's latest receipt must have been earned **inside that
+      window**, and
+    - ``tree_sha`` — the tree now — must equal the tree the window
+      **closed on**.
+
+    An earlier receipt in the same window is no longer compared to the tree it
+    happened to see. **Why that had to change.** The old clause demanded that
+    a verify sequence leave the tree exactly as it found it, and no
+    multi-command sequence can promise that: the first command moves the tree
+    and the second one measures the result. Run ``r_bb72cd6e0801`` item 10 is
+    the case in one line — scope ``filters/``, ``tests/``; command 1 ran
+    ``python -m filters.<mod>`` for six modules and left
+    ``filters/__pycache__/*.pyc``; command 2 ran ``compileall -q filters
+    tests`` and added ``tests/__pycache__/*.pyc``. Both exited 0. The two trees
+    differ by nine bytecode blobs and nothing else (``398c44226496`` →
+    ``def406e7852e``), and the item was refused ``stale`` twice and parked at
+    its retry limit with the run's last item unbuilt.
+
+    Those blobs are *inside* the item's declared scope, so `loop._verify_artifacts`
+    is right not to discard them: they are a deliverable by the only rule the
+    harness has for telling a deliverable from a dropping, and the alternative
+    is the filename blacklist that rule exists to refuse.
+
+    What is protected instead is the property that was always the point: **the
+    verify ran against the tree that is about to be committed.** The window's
+    closing SHA is that tree. Everything that moved *inside* the window was
+    written by a command this harness ran itself — the work phase is over, the
+    item's diff is already applied, and a serial item lands alone — so it is
+    either a deliverable the commit will carry or a dropping already swept.
+    Everything that moves *after* the window closed was written by something
+    else, and the gate still refuses it, which is the fraud the clause exists
+    to prevent.
+
+    The harness is not classifying what a verify wrote, which would be the
+    blacklist again. It knows something better and cheaper: *when* its own
+    commands were running. The window is a boundary in time, not in filenames.
+
+    The negative control is inside the window, on the same reasoning and
+    against an earlier reading of it: `verify.run_verify` used to say that a
+    control which alters the tree "is not a control" and should be refused.
+    Under the old clause that fell out for free; under this one it would have
+    to be legislated for, and it cannot be legislated for honestly, because the
+    commonest thing a control alters is bytecode — the real
+    ``r_bb72cd6e0801`` item 10 has a control running ``python -m filters cut``
+    against modules its command never imported. Refusing that is the same
+    defect one step to the right. A control is a command the harness runs, so
+    it is inside the window like any other.
+
+    Called with no ``window`` the old clause stands unchanged — each receipt
+    against the current tree — which is the strictest reading and the only
+    honest answer for a caller that cannot say when its verify ran.
+    """
     commands = conn.execute(
         "SELECT id, command, negative_control FROM verify_cmd WHERE item_id = ?"
         f" AND {LIVE_VERIFY_SQL} ORDER BY rowid",
@@ -226,14 +313,14 @@ def check_gate(
     ).fetchall()
     for vid, command, control in commands:
         rows = conn.execute(
-            "SELECT exit_code, tree_sha, assertion_count, negative_control_exit"
-            " FROM receipt WHERE verify_cmd_id = ? ORDER BY ran_at DESC, rowid DESC"
-            " LIMIT 2",
+            "SELECT exit_code, tree_sha, assertion_count, negative_control_exit,"
+            " attempt_id FROM receipt WHERE verify_cmd_id = ?"
+            " ORDER BY ran_at DESC, rowid DESC LIMIT 2",
             (vid,),
         ).fetchall()
         if not rows:
             return GateVerdict("missing", f"no receipt for `{command}`")
-        exit_code, receipt_tree, count, control_exit = rows[0]
+        exit_code, receipt_tree, count, control_exit, receipt_attempt = rows[0]
         if len(rows) == 2:
             previous_count = rows[1][2]
             if count is not None and previous_count is not None and count < previous_count:
@@ -250,10 +337,31 @@ def check_gate(
                 f"negative control for `{command}` did not fail"
                 f" (exit {control_exit!r}) — a verify that cannot fail is not evidence",
             )
-        if receipt_tree != tree_sha:
+        if window is None:
+            if receipt_tree != tree_sha:
+                return GateVerdict(
+                    "stale",
+                    f"receipt for `{command}` is bound to tree {receipt_tree[:12]},"
+                    f" worktree is now {tree_sha[:12]}",
+                )
+        elif receipt_attempt != window.attempt_id:
+            # A receipt from an older run of the same command. It may name the
+            # current tree by coincidence — an attempt that changed nothing
+            # leaves the tree where it was — and coincidence is not evidence
+            # that this attempt verified anything.
             return GateVerdict(
                 "stale",
-                f"receipt for `{command}` is bound to tree {receipt_tree[:12]},"
-                f" worktree is now {tree_sha[:12]}",
+                f"latest receipt for `{command}` was earned by attempt"
+                f" {receipt_attempt}, not by this verify ({window.attempt_id})",
             )
+    if window is not None and commands and window.closed_on != tree_sha:
+        # Said of the item, not of one command, because it is one fact about
+        # the whole sequence: the tree moved after the verify finished. Skipped
+        # where the item owns no live verify command at all, since then there
+        # is no sequence and nothing above has looked at anything.
+        return GateVerdict(
+            "stale",
+            f"the verify sequence closed on tree {window.closed_on[:12]},"
+            f" worktree is now {tree_sha[:12]}",
+        )
     return GateVerdict("ok", "every verify_cmd holds a current, controlled receipt")

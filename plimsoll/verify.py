@@ -211,7 +211,7 @@ def run_verify(
     now: int,
     item_scope: Path | None = None,
     tidy: Callable[[], object] | None = None,
-) -> tuple[str, int]:
+) -> tuple[str, int, receipts.VerifyWindow]:
     """Run the item's verify commands in order; stop at the first non-zero.
 
     Every completed execution — pass, fail, or exit 2 — writes a receipt
@@ -220,7 +220,13 @@ def run_verify(
     ``verify.ran`` (SCHEMA.md §3). The negative control runs only after an
     exit 0, the one case where its result gates a tick; its own hang is
     exit 124, which counts as "proved it can fail".
-    Returns (command, exit_code) for the last command run.
+
+    Returns (command, exit_code) for the last command run, and the
+    `receipts.VerifyWindow` this call *is*: the sequence's own span, closed
+    with one last discard and one last measurement below. The gate wants the
+    tree the whole sequence ended on, and this function is the only place that
+    can say when that was — after it returns, the tree belongs to whatever
+    touches it next, which is the thing the gate is watching for.
 
     The shell is read off the run row once, here, and handed to every
     execution below: the command was parsed by that binary at freeze
@@ -252,8 +258,20 @@ def run_verify(
     lost. Discarding once, before the gate, is worse — it moves the tree out
     from under a receipt that was honestly earned, which is why
     `loop._verify_artifacts` says "after the gate, never before". So the
-    discard runs before each measurement instead, and the sha every receipt
-    records is the sha the gate will recompute.
+    discard runs before each measurement instead.
+
+    **The measurements are still not all equal, and no longer have to be**
+    (2026-08-04). What a verify writes *inside* the item's declared scope is
+    not a dropping and is not discarded, so a sequence of commands over a
+    directory grant records a rising sequence of trees, each one the last plus
+    whatever the command just run left inside the grant. The last of them is
+    the tree that gets committed, and that is the one the gate now measures
+    against; the earlier ones are recorded as what they are and compared to
+    nothing. `receipts.check_gate` carries the whole of that rule. Every
+    receipt still records the tree it actually ran against, which is why
+    ``tidy`` runs here rather than the SHA being taken once at the end: a
+    receipt that named a tree containing the harness's litter would be naming
+    a tree the commit will never contain.
     """
     shell = shell_for_run(conn, run_id)
     rows = conn.execute(
@@ -278,11 +296,17 @@ def run_verify(
             control_exit, _ = _run_shell(control, root, timeout_s, shell=shell)
             # The control is the harness running a command too, and it litters
             # the same way. Swept here so the tree the *next* command's receipt
-            # measures is the one this receipt already recorded. What a control
-            # leaves that the discard does not cover — an edit to a file inside
-            # the item's own declared scope — is still a tree that moved under
-            # a passing verify, and the gate still refuses it, which is correct:
-            # a control that leaves the deliverable altered is not a control.
+            # measures is the one this receipt already recorded.
+            #
+            # This comment used to end by saying that what a control leaves
+            # inside the item's declared scope is still a tree that moved under
+            # a passing verify, refused by the gate, and that a control which
+            # alters the deliverable is not a control. The refusal came free
+            # from a rule that has since gone (SCHEMA.md §1, 2026-08-04), and it
+            # was never as principled as it sounded: what a control most often
+            # leaves inside the scope is bytecode for a module the command did
+            # not import. The control now closes inside the window with
+            # everything else the harness runs.
             if tidy is not None:
                 tidy()
         receipts.write_receipt(
@@ -319,4 +343,17 @@ def run_verify(
         )
         if exit_code != 0:
             break
-    return command, exit_code
+    # The window closes here: one more discard, then one more measurement. The
+    # discard is idempotent and on the ordinary path finds nothing, because the
+    # loop above swept after every command; it is called anyway so that "the
+    # tree once the harness's own artefacts are out of it" is what closing
+    # means, rather than something the last iteration happened to leave true.
+    # The measurement is not the last receipt's: a negative control runs after
+    # its command's SHA is taken, and a control that imports a module the
+    # command did not is the same bytecode all over again.
+    if tidy is not None:
+        tidy()
+    window = receipts.VerifyWindow(
+        attempt_id=attempt_id, closed_on=receipts.worktree_sha(root, item_scope)
+    )
+    return command, exit_code, window
