@@ -636,6 +636,55 @@ class TestCompactRendering:
         assert out.startswith("STALLED")
 
 
+class TestMemoryContradictions:
+    """``memory.contradicted`` (schema v22) used to render nowhere. LATER.md,
+    2026-08-04: ``progress._alarms`` is the site, same shape as the two
+    alarms above."""
+
+    def _fire(self, conn, **data):
+        from plimsoll.events import append_event, events_path
+
+        path = events_path(":memory:")  # unused: the table write is what counts
+        append_event(conn, path, RUN_ID, "memory.contradicted", data=data)
+
+    def test_a_contradiction_is_reported(self, open_db_fixture):
+        self._fire(open_db_fixture, probe="docker", was=None, now="Docker version 24.0.5")
+        out = render_progress(open_db_fixture, now=NOW)
+        assert "CONTRADICTED" in out
+        assert "docker: absent → Docker version 24.0.5" in out
+
+    def test_no_contradiction_is_silent(self, open_db_fixture):
+        """Negative control: an alarm that fires on every run is wallpaper."""
+        out = render_progress(open_db_fixture, now=NOW)
+        assert "CONTRADICTED" not in out
+
+    def test_every_probe_is_listed_not_only_the_latest(self, open_db_fixture):
+        """Unlike a stall or an exhausted queue, there is no single 'current'
+        contradiction: two different probes changing are two separate facts,
+        neither superseding the other."""
+        self._fire(open_db_fixture, probe="docker", was=None, now="present")
+        self._fire(open_db_fixture, probe="cargo", was="1.70.0", now="1.75.0")
+        out = render_progress(open_db_fixture, now=NOW)
+        assert "2 probe(s)" in out
+        assert "docker: absent → present" in out
+        assert "cargo: 1.70.0 → 1.75.0" in out
+
+    def test_survives_a_finished_run(self, running_run):
+        """A closed run's plan having been built on a fact that later changed
+        is still true after the run stops, unlike a stall or exhaustion."""
+        conn, root = running_run
+        self._fire(conn, probe="node", was="present", now=None)
+        with conn:
+            conn.execute(
+                "UPDATE run SET ended_at = ?, end_reason = 'goal_verified'"
+                " WHERE id = ?",
+                (NOW - 10, RUN_ID),
+            )
+        out = render_progress(conn, now=NOW, git_root=str(root))
+        assert "CONTRADICTED" in out
+        assert "node: present → absent" in out
+
+
 class TestTransportRetries:
     """SPEC §4: count transport retries apart, and surface them apart.
 
