@@ -889,6 +889,66 @@ spec change and was not that fix's to make.
 > reason, which is that suppression cannot reach a `__pycache__` that was
 > already on disk when an `adopt` run started.
 
+## The repo map covers Python and nothing else
+
+Filed 2026-08-05 with the map that made it true. `plimsoll/repomap.py` extracts
+symbols with `ast`, which parses Python and nothing else, and the harness has
+`dependencies = []`, so there is no tree-sitter to reach for. A Node or Rust
+target gets the language-neutral layer only: path, size and directory shape,
+plus a header sentence saying no symbols were read at all. Ranking degrades with
+it, because the centrality signal is in-degree over an import graph that has no
+edges outside Python; on such a target the only ranking left is the item's
+declared scope, which is paths and therefore still works.
+
+Nothing was shipped for another language on purpose, for the same reason
+`DERIVED_ARTEFACT_PATTERNS` stayed short: a regex-based "import-ish line scan"
+for TypeScript or Rust would produce a map that looks the same as the Python one
+and is wrong in ways nobody would notice until an agent acted on it, and a
+confident-looking wrong map is worse than a map that says it cannot read the
+language. The extension point is `_read`, `_declarations` and
+`_imported_names`; extend when a run on a non-Python target produces the
+evidence.
+
+Two smaller residues from the same build. The map is built from the run root
+rather than the work worktree, so an interrupted resume's uncommitted work is
+invisible to it exactly as it is to `_orientation`, which lists tracked files
+only. And this repository's own `tests/test_*.py` legitimately import the
+modules they cover, so they rank as importers; that is true and arguably useful,
+and it is a per-repository judgement no rule encodes.
+
+## What the four routes do and do not guarantee
+
+Filed 2026-08-05 with `feat/backends` (schema v26), because two of these were
+believed rather than checked.
+
+**`safety.delegate_env` is a subprocess-shaped guarantee, and `.env` masking was
+never part of it.** SPEC §16 concedes the tool loop to the delegate, and
+`is_masked_path` is reachable only from `step_tools._dispatch_tool`, so on
+`claude-cli` and `codex-cli` the masking does nothing at all. It holds on the
+two API routes, where every read and write goes through that dispatch in
+process. `codex-cli` has the strongest envelope of the four, because it confines
+its shell with `-s workspace-write` and the Claude route has no equivalent.
+`sandboxed_argv`'s `.env` mount and `assert_not_main_checkout` are
+route-independent and hold everywhere.
+
+**On `openrouter`, the rendered step payload leaves the machine to a third party
+that is not the model vendor.** No code change mitigates that; it is a property
+of the route and the reason it is off by default. Nominally covered but never
+tested against a live endpoint: that the key travels only in the `Authorization`
+header, that TLS is whatever `urllib` provides, and that nothing is retained at
+the other end.
+
+**Unverified for want of a live call.** `codex-cli`'s JSONL event vocabulary
+(`thread.started`, `turn.completed`, `item.completed`) and its usage field names
+were read out of strings in the shipped binary, not observed on a run; likewise
+that `--output-schema` accepts the harness's schemas and that
+`-c approval_policy="never"` suffices headless. `scripts/smoke_codex.sh` proves
+it against subscription quota. The OpenRouter reply shape and whether the chosen
+model returns native `tool_calls` at all need
+`OPENROUTER_API_KEY=<key> scripts/smoke_openrouter.sh`, a few cents. A missing
+`usage.cost` fails that smoke rather than warning, because the dollar ceiling is
+that route's only bound.
+
 ## The bytecode exclusion covers Python and nothing else
 
 Filed 2026-08-05 with the fix that made it true. `repo.DERIVED_ARTEFACT_PATTERNS`
