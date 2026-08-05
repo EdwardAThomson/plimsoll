@@ -31,9 +31,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from plimsoll import bounds, loop, safety, step_tools
+from plimsoll import bounds, loop, routes, safety, step_tools
 from plimsoll.loop import StepPayload, StepResult
-from plimsoll.turn import Backend, Usage
+from plimsoll.turn import Backend, Usage, backend_for_model
 
 __all__ = [
     "API_KEY_ENV_VARS",
@@ -47,7 +47,15 @@ __all__ = [
 # 1b-5): the variables llm-backends' Anthropic adapter honors — canonical and
 # legacy — plus the OpenRouter route. A key that is set but empty is not
 # configured; nothing else (model names, base URLs) counts as a route.
-API_KEY_ENV_VARS = ("ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "OPENROUTER_API_KEY")
+#
+# Derived from the route declarations rather than restated, so a route added
+# with a new credential cannot be one the selector fails to notice. The order
+# is `routes._SELECTION_ORDER`'s, which is the order preference is applied in.
+API_KEY_ENV_VARS = tuple(
+    key
+    for route_id in ("api", "openrouter", "claude-cli", "codex-cli")
+    for key in routes.ROUTES[route_id].key_env
+)
 
 
 def select_executor(env: Mapping[str, str]) -> str:
@@ -59,10 +67,16 @@ def select_executor(env: Mapping[str, str]) -> str:
     tokens, so the delegate is the honest default rather than a guaranteed
     transport failure. Pure over ``env`` — callers pass ``os.environ`` (or a
     test mapping); this never reads the process environment itself.
+
+    Now a projection of `routes.select`, which answers the finer question this
+    one cannot: *which* route, not merely which side owns the loop. Kept
+    because ``--executor`` is still an operator-facing flag and this is exactly
+    what it means. `routes.select` is where the ordering lives, and where the
+    OpenRouter case is answered honestly: before the registry, a box with only
+    ``OPENROUTER_API_KEY`` set chose ``loop``, and the loop then built an
+    *Anthropic* `LiveBackend` for which it had no credential.
     """
-    if any(env.get(key) for key in API_KEY_ENV_VARS):
-        return "loop"
-    return "delegate"
+    return routes.select(env).executor_kind
 
 
 @runtime_checkable
@@ -106,17 +120,32 @@ class LoopExecutor:
     # configured). Both default None: behaviour identical to before 1b-14.
     rotate: Callable[[], Backend | None] | None = None
     fallback: Callable[[], tuple[Backend, str] | None] | None = None
+    # Per-step model overrides (`tiering.py`). Empty (the default) means
+    # every step uses ``model``, byte-identically to before tiering existed.
+    step_models: Mapping[str, str] = field(default_factory=dict)
+
+    def model_for(self, step: str) -> str:
+        """The model this step runs on: the tier if one is set, else the run's."""
+        return self.step_models.get(step) or self.model
 
     def run_step(
         self, item_id: str, worktree: Path, payload: StepPayload
     ) -> StepResult:
         # item_id is part of the seam, not of this path: the harness-owned
         # loop is fresh per step and scopes nothing per item.
+        # ``None`` where this step has no tier, so an untiered run asks the
+        # backend for nothing and takes the pre-tiering path exactly:
+        # `backend_for_model(b, None)` is `b`, and every test double that is a
+        # `Backend` and nothing more keeps working.
+        tier = self.step_models.get(payload.step)
         return loop.run_step(
             payload,
-            self.backend,
+            # `Turn.model` is a record, not an instruction: the backend holds
+            # the model it sends. A tier that changed only the former would be
+            # a lie in the event stream, so the backend is rebound here.
+            backend_for_model(self.backend, tier),
             worktree,
-            model=self.model,
+            model=tier or self.model,
             max_tool_calls=self.max_tool_calls,
             max_requeries=self.max_requeries,
             max_transport_retries=self.max_transport_retries,
@@ -164,9 +193,18 @@ class DelegateExecutor:
     # the CLI resolves it against whatever the subscription actually grants.
     model: str = "opus"
     timeout: float = DELEGATE_STEP_TIMEOUT_S
+    # Per-step model overrides (`tiering.py`). Empty means every step uses
+    # ``model``, which is the behaviour before tiering existed. The CLI takes
+    # the model per invocation, so a delegate needs no rebinding: the tier is
+    # simply a different ``--model`` on that step's argv.
+    step_models: Mapping[str, str] = field(default_factory=dict)
     # item_id -> the delegate session to resume; mutated in place (a frozen
     # dataclass pins the binding, not the dict's contents).
     sessions: dict[str, str] = field(default_factory=dict)
+
+    def model_for(self, step: str) -> str:
+        """The model this step runs on: the tier if one is set, else the run's."""
+        return self.step_models.get(step) or self.model
 
     def run_step(
         self, item_id: str, worktree: Path, payload: StepPayload
@@ -188,7 +226,7 @@ class DelegateExecutor:
             "--permission-mode",
             "bypassPermissions",
             "--model",
-            self.model,
+            self.model_for(payload.step),
         ]
         # The one thing the per-step tool table says that survives the crossing
         # into the CLI's vocabulary: a step declaring no tools gets none
@@ -213,19 +251,27 @@ class DelegateExecutor:
                 timeout=self.timeout,
             )
         except subprocess.TimeoutExpired:
-            return self._failure(f"timed out after {self.timeout:g}s")
+            return self._failure(f"timed out after {self.timeout:g}s", payload.step)
         except OSError as exc:
-            return self._failure(f"could not start {self.claude_bin!r}: {exc}")
+            return self._failure(
+                f"could not start {self.claude_bin!r}: {exc}", payload.step
+            )
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout).strip()
-            return self._failure(f"exited {proc.returncode}: {detail[:1000]}")
+            return self._failure(
+                f"exited {proc.returncode}: {detail[:1000]}", payload.step
+            )
         try:
             report = json.loads(proc.stdout)
         except json.JSONDecodeError as exc:
-            return self._failure(f"output was not JSON ({exc}): {proc.stdout[:1000]!r}")
+            return self._failure(
+                f"output was not JSON ({exc}): {proc.stdout[:1000]!r}", payload.step
+            )
         text = report.get("result") if isinstance(report, dict) else None
         if not isinstance(text, str):
-            return self._failure(f"JSON carries no 'result': {proc.stdout[:1000]!r}")
+            return self._failure(
+                f"JSON carries no 'result': {proc.stdout[:1000]!r}", payload.step
+            )
         session_id = report.get("session_id")
         if isinstance(session_id, str) and session_id:
             self.sessions[item_id] = session_id
@@ -237,6 +283,8 @@ class DelegateExecutor:
             requeries=0,
             transport_retries=0,
             usages=(self._usage(report),),
+            step=payload.step,
+            model_requested=self.model_for(payload.step),
         )
 
     @staticmethod
@@ -274,11 +322,12 @@ class DelegateExecutor:
         )
 
     @staticmethod
-    def _failure(reason: str) -> StepResult:
+    def _failure(reason: str, step: str = "") -> StepResult:
         return StepResult(
             text=f"delegate step failed: {reason}",
             tool_calls=0,
             requeries=0,
             transport_retries=0,
             usages=(),
+            step=step,
         )

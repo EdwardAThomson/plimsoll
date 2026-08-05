@@ -74,7 +74,21 @@ def agent_env(base: dict[str, str] | None = None) -> dict[str, str]:
 # that happens to be present (core-plan 1b-2; llm-backends calls this
 # assumption A4). Delegate-specific on purpose — verify commands and the
 # harness's own git keep plain ``agent_env``, where a key is harmless.
-DELEGATE_KEY_BLOCKLIST = ("ANTHROPIC_API_KEY", "CLAUDE_API_KEY")
+#
+# ``OPENAI_API_KEY`` and ``OPENROUTER_API_KEY`` join them with the Codex route.
+# The argument is the one already written above and it was never about
+# Anthropic: a CLI on a subscription that can see a metered key may bill the
+# key, and the run row would then say ``codex-cli``, a subscription id, so
+# `bounds.is_metered` gives it a wall-clock ceiling and no dollar cap at all,
+# over a run that was quietly charging a card. Two credentials named here and
+# two not would have made the ceiling this list protects into a control that
+# holds for one CLI and silently not for the other.
+DELEGATE_KEY_BLOCKLIST = (
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+)
 
 # The §8 git envelope for a subprocess that runs git *itself*: the harness
 # pins gpg-signing off and hooks dead per git call via argv, but the

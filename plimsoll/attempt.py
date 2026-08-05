@@ -358,6 +358,7 @@ class ItemAttempt:
         # floor of real spend, never an invented figure.
         self.spent += sum(u.cost_usd for u in result.usages if u.cost_usd is not None)
         self.transport += result.transport_retries
+        self._record_step_model(result)
         # 1b-15: a metering backend that missed its price table announces the
         # gap in the event stream — once per distinct model per step — so an
         # unmetered attempt on a metered backend is visible, never a silent
@@ -414,6 +415,41 @@ class ItemAttempt:
                     "model_after": record.model_after,
                 },
             )
+
+    def _record_step_model(self, result: StepResult) -> None:
+        """`step.model` (schema v26): which model produced this step.
+
+        Emitted here rather than in each executor, so an executor added later
+        reports it without anyone remembering to, which is exactly the
+        "unreachable machinery" failure LATER.md records, arriving at a new
+        call site. Silent for a result that names no step: every executor in
+        this tree names one, and a caller-supplied `StepResult` in a unit test
+        must not have to.
+
+        ``model_served`` is what the route actually reported, comma-joined
+        where a step crossed models (a §4 rung-4 fallback), on the same rule
+        ``attempt.model_served`` follows. NULL where nothing was reported,
+        never backfilled from intent, because a guess that agrees with the
+        request erases the only signal a substitution could produce.
+        """
+        if not result.step:
+            return
+        costs = [u.cost_usd for u in result.usages if u.cost_usd is not None]
+        append_event(
+            self.conn,
+            self.path,
+            self.run_id,
+            "step.model",
+            item_id=self.item_id,
+            data={
+                "step": result.step,
+                "model_requested": result.model_requested or self.model,
+                "model_served": _served_model(list(result.usages)),
+                "input_tokens": sum(u.prompt_tokens for u in result.usages),
+                "output_tokens": sum(u.completion_tokens for u in result.usages),
+                "cost_usd": sum(costs) if costs else None,
+            },
+        )
 
     def over_ceiling(self) -> str | None:
         """The §5 ceiling check, in the unit this run's backend charges in.

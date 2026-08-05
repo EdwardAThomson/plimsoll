@@ -168,6 +168,18 @@ class LiveBackend:
         self.max_tokens = max_tokens
         self._client: Any = None
 
+    def with_model(self, model: str) -> LiveBackend:
+        """A copy of this backend bound to ``model`` (`turn.backend_for_model`).
+
+        The constructed client is carried over rather than rebuilt: it is per
+        credential, not per model, and rebuilding it per step would repeat
+        llm-backends' construction (and its retry/timeout hardening) on every
+        tiered step for no gain.
+        """
+        other = LiveBackend(model=model, max_tokens=self.max_tokens)
+        other._client = self._client
+        return other
+
     def _get_client(self) -> Any:
         if self._client is None:
             # llm-backends owns client construction: key canon (A6) plus the

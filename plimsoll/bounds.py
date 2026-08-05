@@ -56,6 +56,8 @@ import math
 import sqlite3
 from dataclasses import dataclass
 
+from plimsoll import routes
+
 MAX_TOOL_CALLS_PER_STEP = 25  # [NullClaw]'s per-turn loop bound
 MAX_REQUERIES_PER_STEP = 3  # [SWE-agent]: 3 requeries, then autosubmit
 MAX_TRANSPORT_RETRIES = 5  # §4 ladder rung 1: back off and retry, never an attempt
@@ -87,7 +89,19 @@ DEFAULT_ABS_ITEM_COST_USD = 5.0
 # metered and keeps its dollar cap. Failing closed on spend is the safe
 # direction, and it keeps the faux backend (which reports real, if fictional,
 # per-response prices in tests) on the metered path it has always been on.
-SUBSCRIPTION_BACKENDS = frozenset({"claude-cli", "codex", "gemini-cli"})
+#
+# The shipped routes declare this about themselves (`routes.Route.metered`) and
+# are folded in below, so adding a route cannot leave this set behind, which
+# is the failure this set was one edit away from: a second CLI subscription
+# whose id nobody remembered to add here would have been handed a dollar cap
+# it can never sanely trip, the "control that silently does not exist" §5 opens
+# with. The literals that remain are ids §5's table names and this build has no
+# route for; they stay so a database written by hand, or by a future route,
+# still lands on the wall-clock ceiling.
+_UNROUTED_SUBSCRIPTION_BACKENDS = frozenset({"codex", "gemini-cli"})
+SUBSCRIPTION_BACKENDS = _UNROUTED_SUBSCRIPTION_BACKENDS | frozenset(
+    route.id for route in routes.ROUTES.values() if not route.metered
+)
 
 # §5's substitute unit on a subscription backend, and a backstop everywhere.
 # Deliberately generous: §5 says that on a subscription run "stall detection
@@ -191,7 +205,13 @@ def is_metered(backend: str | None) -> bool:
     --output-format json`` returns ``total_cost_usd``) that is a notional API
     equivalent, not a charge: the subscription is paid either way. Unknown ids
     stay metered, per ``SUBSCRIPTION_BACKENDS``.
+
+    A shipped route answers for itself (`routes.Route.metered`); the set is the
+    fallback for ids no route claims.
     """
+    route = routes.get(backend)
+    if route is not None:
+        return route.metered
     return backend not in SUBSCRIPTION_BACKENDS
 
 

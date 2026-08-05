@@ -9,11 +9,16 @@ checklist that give it items to build.
 
 The CLI returns text, not structured tool calls, so this asks for the call's
 arguments as a lone JSON object and synthesizes the `ToolCall`. That is
-structured output over a text channel — weaker than a tool-calling API, and
-adequate here because both call sites already validate every field and refuse
-malformed arguments (`MalformedSpecCall`, `MalformedChecklistCall`). The
-harness's own validation is what makes the weaker channel safe, not trust in
-the reply.
+structured output over a text channel, weaker than a tool-calling API. What
+makes it safe is `structured.synthesize`, which refuses a reply the tool's own
+``input_schema`` does not admit before any `ToolCall` exists. It used to be the
+call sites: LATER.md's note said the trick was "safe only because both call
+sites already validate every field", which was true of the two that existed and
+was a precondition nothing stated, so the third call site (``emit_growth``) and
+every one after it inherited the trick without inheriting the obligation. That
+argument now lives one level down, where a new call site cannot forget it. The
+call sites still validate (they refuse a *plan* this refuses a *shape*), and
+both refusals are cheap.
 
 Deliberately narrow: one tool per call, no multi-turn tool loop. Anything
 needing a real call → observe → repeat loop belongs in `DelegateExecutor`,
@@ -23,76 +28,25 @@ which hands the whole loop to Claude.
 from __future__ import annotations
 
 import json
-import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from plimsoll import safety
+from plimsoll import safety, structured
 from plimsoll.executor import DELEGATE_STEP_TIMEOUT_S
-from plimsoll.turn import Response, ToolCall, Usage
+from plimsoll.turn import Response, Usage
 
-_FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
+# Re-exported under their historical names: this module was the only home of
+# the trick and its tests name these. `structured` is now the one implementation
+# and every route without native tool calling shares it.
+_REQUERY = structured.REQUERY
+_extract_json = structured.extract_json
+_render = structured.render_prompt
 
 
 class DelegateBackendError(Exception):
-    """The CLI failed, or its reply carried no usable JSON object."""
-
-
-def _extract_json(text: str) -> dict[str, Any]:
-    """Pull the arguments object out of a text reply.
-
-    Tries the whole reply, then a fenced block, then the outermost braces —
-    in that order, because a model told to emit bare JSON usually does, and
-    the fallbacks exist for the times it wraps it anyway.
-    """
-    candidates = [text.strip()]
-    fenced = _FENCE.search(text)
-    if fenced:
-        candidates.append(fenced.group(1).strip())
-    start, end = text.find("{"), text.rfind("}")
-    if start != -1 and end > start:
-        candidates.append(text[start : end + 1])
-    for candidate in candidates:
-        if not candidate:
-            continue
-        try:
-            parsed = json.loads(candidate)
-        except ValueError:
-            continue
-        if isinstance(parsed, dict):
-            return parsed
-    raise DelegateBackendError("reply carried no JSON object")
-
-
-# Appended verbatim on the one requery. Names the form rather than repeating
-# the ask, per 1b-9: the first reply proved the instruction was read and the
-# *shape* was the thing missed, so restating "reply with JSON" louder is not
-# the correction — saying what was wrong with the last reply is.
-_REQUERY = (
-    "\n\n---\n"
-    "Your previous reply could not be parsed. It must be ONE JSON object and\n"
-    "nothing else: no prose before or after it, no ``` fence, no explanation,\n"
-    "no trailing commentary. Start the reply with { and end it with }.\n"
-    "If the object would be long, that is expected — emit all of it and stop.\n"
-)
-
-
-def _render(messages: list[dict[str, Any]], tool: dict[str, Any]) -> str:
-    """Flatten the seam's history into one prompt asking for the arguments."""
-    body = "\n\n".join(
-        str(m.get("content") or "") for m in messages if m.get("role") != "assistant"
-    )
-    schema = json.dumps(tool.get("input_schema") or {}, indent=2, sort_keys=True)
-    return (
-        f"{body}\n\n"
-        f"---\n"
-        f"Reply with a single JSON object and nothing else — no prose, no code\n"
-        f"fence, no commentary. It is the arguments to `{tool['name']}`\n"
-        f"({tool.get('description', '')}) and must satisfy this schema:\n\n"
-        f"{schema}\n"
-    )
+    """The CLI failed, or its reply carried no usable ``emit_*`` call."""
 
 
 @dataclass
@@ -115,26 +69,30 @@ class DelegateBackend:
             # model to choose, which is what DelegateExecutor is for.
             raise DelegateBackendError(f"expected exactly 1 tool, got {len(tools)}")
         tool = tools[0]
-        prompt = _render(messages, tools[0])
+        prompt = structured.render_prompt(messages, tool)
         report = self._ask(prompt)
         try:
-            arguments = _extract_json(str(report.get("result") or ""))
-        except DelegateBackendError:
+            call = structured.synthesize(
+                tool, str(report.get("result") or ""), call_id="delegate-1"
+            )
+        except structured.MalformedStructuredReply as first_exc:
             # 1b-9's rule, which the loop's step path has and this one did not:
-            # an extraction that yields nothing is an error, so requery once
+            # a reply that yields nothing usable is an error, so requery once
             # naming the form, and if that fails too keep the raw on record.
             # A crash that discards the reply destroys the only artifact that
             # says whether the model refused, wrapped it in prose, or ran out
             # of room mid-object — three failures with the same traceback.
             first, first_report = str(report.get("result") or ""), report
-            report = self._ask(prompt + _REQUERY)
+            report = self._ask(prompt + structured.requery_suffix(first_exc))
             try:
-                arguments = _extract_json(str(report.get("result") or ""))
-            except DelegateBackendError as exc:
+                call = structured.synthesize(
+                    tool, str(report.get("result") or ""), call_id="delegate-1"
+                )
+            except structured.MalformedStructuredReply as exc:
                 path = self._record(tool["name"], first_report, report)
                 raise DelegateBackendError(
-                    f"no JSON object from {tool['name']} after one requery"
-                    f" (replies of {len(first)} and"
+                    f"no usable {tool['name']} arguments after one requery"
+                    f" ({exc}; replies of {len(first)} and"
                     f" {len(str(report.get('result') or ''))} chars, both on"
                     f" record at {path})"
                 ) from exc
@@ -142,15 +100,13 @@ class DelegateBackend:
             # whatever the reply was worth (§12 price honesty): report both.
             return Response(
                 text="",
-                tool_calls=(
-                    ToolCall(id="delegate-1", name=tool["name"], arguments=arguments),
-                ),
+                tool_calls=(call,),
                 finish_reason="tool_calls",
                 usage=_add(_usage(first_report), _usage(report)),
             )
         return Response(
             text="",
-            tool_calls=(ToolCall(id="delegate-1", name=tool["name"], arguments=arguments),),
+            tool_calls=(call,),
             finish_reason="tool_calls",
             usage=_usage(report),
         )

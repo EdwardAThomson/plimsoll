@@ -81,12 +81,53 @@ class Response:
     usage: Usage
 
 
+class ModelTierUnsupported(Exception):
+    """A per-step model was asked for on a backend that cannot change model.
+
+    Raised rather than silently ignored, and that is the whole point of the
+    class. ``Turn.model`` is carried for the record and is *not* what any
+    backend sends: `LiveBackend` and `OpenRouterBackend` each hold their own
+    ``model``, fixed when they were constructed. So a per-step tier that only
+    set ``Turn.model`` would produce a run whose events say COMMIT ran on
+    haiku, whose bill says it ran on opus, and whose operator has no way to
+    tell: the "control that silently does not exist" shape, applied to money.
+    """
+
+
 class Backend(Protocol):
     def complete(
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
     ) -> Any: ...
+
+
+def backend_for_model(backend: Any, model: str | None) -> Any:
+    """``backend``, or a copy of it bound to ``model``.
+
+    The seam's answer to per-step model tiering (`tiering.py`). A backend that
+    already speaks ``model`` is returned untouched, so the ordinary
+    no-tiering path constructs nothing and behaves exactly as it did. A
+    backend that can be rebound declares ``with_model``; one that cannot gets
+    a `ModelTierUnsupported` rather than quietly running the wrong model.
+
+    ``with_model`` is a two-line method on every backend in this package and is
+    deliberately not part of the `Backend` Protocol: an adapter that only ever
+    serves one model is a legitimate backend, and the refusal above is a better
+    contract for it than a method it would have to implement dishonestly.
+    """
+    if model is None:
+        return backend
+    current = getattr(backend, "model", None)
+    if current == model:
+        return backend
+    rebind = getattr(backend, "with_model", None)
+    if rebind is None:
+        raise ModelTierUnsupported(
+            f"{type(backend).__name__} serves {current!r} and cannot be rebound"
+            f" to {model!r}: it declares no with_model()"
+        )
+    return rebind(model)
 
 
 def _normalize(raw: Any) -> Response:

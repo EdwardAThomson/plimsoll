@@ -119,6 +119,47 @@ def delegate_tool_argv(step: str) -> tuple[str, ...]:
     return ("--tools", DELEGATE_NO_TOOLS)
 
 
+# ``codex exec --help`` on the installed CLI (codex-cli 0.130.0):
+#
+#     -s, --sandbox <SANDBOX_MODE>
+#             Select the sandbox policy to use when executing model-generated
+#             shell commands
+#             [possible values: read-only, workspace-write, danger-full-access]
+#
+# Codex has no ``--tools``: there is no flag that removes a tool from its
+# built-in set. So the one statement this table makes that crosses into every
+# delegate vocabulary (*a step that declares no tools gets none*) crosses
+# here as a filesystem policy instead of a tool list.
+CODEX_WRITE_SANDBOX = "workspace-write"
+CODEX_READ_ONLY_SANDBOX = "read-only"
+
+
+def codex_sandbox_for(step: str) -> str:
+    """``STEP_TOOLS[step]``, as a ``codex exec --sandbox`` policy (SPEC.md §16).
+
+    The same crossing ``delegate_tool_argv`` makes, into the other CLI's
+    vocabulary, and it has to be made rather than assumed: a route that ran
+    every step ``workspace-write`` would hand COMMIT a session that can still
+    edit the run root *after* the receipt gate has passed, which is precisely
+    the defect the Claude route shipped for months and which `_unaccounted_writes`
+    now backstops.
+
+    It is not a translation of the *tools*, and does not pretend to be. Codex's
+    built-in set spans this module's two doors and neither, exactly as Claude's
+    does, and §16 concedes per-step tool granularity to any delegate. What is
+    not conceded is the empty set, and ``read-only`` is that statement made
+    about the filesystem: a session under it cannot write, so it cannot do the
+    thing the empty tuple exists to prevent.
+
+    Read from the table at call time, so giving COMMIT a tool in ``STEP_TOOLS``
+    stops this restricting it, which a constant local to the Codex module
+    would not do.
+    """
+    if STEP_TOOLS.get(step):
+        return CODEX_WRITE_SANDBOX
+    return CODEX_READ_ONLY_SANDBOX
+
+
 def _masked_refusal(rel: str, tool: str) -> str:
     """Why a masked secret is refused, in terms of the door being knocked on.
 
