@@ -5,7 +5,7 @@ is the answer), and axis 4 is the constraint: the payload is closed, so
 anything pinned into it has to be a pure function of the tree or a step stops
 being reproducible.
 
-Four kinds of control here, and the ``control`` in their names is what
+Five kinds of control here, and the ``control`` in their names is what
 ``-k "repomap and control"`` selects:
 
 - **determinism**, including a build in a fresh interpreter under a different
@@ -15,9 +15,19 @@ Four kinds of control here, and the ``control`` in their names is what
   failure this project keeps filing;
 - **degradation on non-Python trees**, because a map that read nothing and
   said nothing would look exactly like a map of a repository with no structure;
+- **the create run**, reconstructed from r_4ee74497d0f8's own trees, because
+  scope that names files the item has not written yet is not an edge case of a
+  from-scratch build, it is every item of one, and the map claimed a ranking it
+  had not done on seven items out of eight;
 - **reaching**, from `loop.run_item`, because `docs/PARALLEL-BUILD.md`'s rule 2
   is that the failure mode of this codebase is unreachable machinery and a
   correct map no payload carries is thirteen-and-counting.
+
+Every control in the fourth group has a negative control beside it. A header
+that printed the new "nothing matched yet" sentence unconditionally, or a
+section that named files where the directory grouping is right, or a caveat
+dropped on a tree whose code this map genuinely cannot read, would each trade
+one wrong sentence for another and pass a one-sided test.
 """
 
 from __future__ import annotations
@@ -128,6 +138,128 @@ def python_tree(tmp_path):
 
 
 @pytest.fixture
+def create_run_tree(tmp_path):
+    """Run r_4ee74497d0f8's tree at item 6's base commit, rebuilt.
+
+    That item's whole job was writing ``tests/test_properties.py``, and its
+    declared scope was that one path. On a run whose disposition is ``create``
+    the scope names what the item is *about to write*, so it matched nothing:
+    the tree here holds the four sibling test modules already written, the
+    five-module ``tmpl`` package they exercise, and the run's own documents.
+
+    Structurally faithful rather than byte-faithful. The import graph is the
+    real one (every stage imports ``errors``, the package imports the
+    renderer, no test module is imported by anything), ``tmpl/renderer.py``
+    declares ``render(source, context=...)`` because that signature never
+    reaching the step writing tests for it is the finding, and the root holds
+    only documents so that the tree at item 0's base can be cut from the same
+    fixture.
+    """
+    root = tmp_path / "tmpl-target"
+    _write(
+        root,
+        "tmpl/__init__.py",
+        '"""tmpl: a small text template engine in pure Python."""\n'
+        "from tmpl.errors import TemplateError\n"
+        "from tmpl.renderer import render\n",
+    )
+    _write(
+        root,
+        "tmpl/errors.py",
+        '"""Error types shared by every stage of the pipeline."""\n\n\n'
+        "class TemplateError(Exception):\n"
+        "    def __init__(self, message, position=0):\n"
+        "        self.position = position\n\n"
+        "    def __repr__(self):\n"
+        "        return 'TemplateError'\n\n\n"
+        "class TemplateSyntaxError(TemplateError):\n    pass\n\n\n"
+        "class MissingLookupError(TemplateError):\n    pass\n",
+    )
+    _write(
+        root,
+        "tmpl/lexer.py",
+        '"""Stage one: template source to a flat token stream."""\n'
+        "from tmpl.errors import TemplateSyntaxError\n\n\n"
+        "class Token:\n"
+        "    def __init__(self, kind, text, position):\n        self.kind = kind\n\n"
+        "    def __eq__(self, other):\n        return False\n\n\n"
+        "def tokenize(source):\n    return []\n\n\n"
+        "def _read_delimited(scanner, kind, opener, closer):\n    return None\n",
+    )
+    _write(
+        root,
+        "tmpl/parser.py",
+        '"""Stage two: token stream to syntax tree."""\n'
+        "from tmpl.errors import TemplateSyntaxError\n"
+        "from tmpl.lexer import tokenize\n\n\n"
+        + "".join(
+            f"class {name}:\n    def __init__(self, position):\n"
+            "        self.position = position\n\n\n"
+            for name in (
+                "Node",
+                "TextNode",
+                "InterpolationNode",
+                "IfNode",
+                "ForNode",
+                "BlockNode",
+            )
+        )
+        + "def parse(source):\n    return []\n",
+    )
+    _write(
+        root,
+        "tmpl/renderer.py",
+        '"""Stage three: syntax tree plus context to output text."""\n'
+        "from tmpl.errors import MissingLookupError\n"
+        "from tmpl.parser import parse\n\n\n"
+        "def render_tree(nodes, context=None):\n    return ''\n\n\n"
+        "def render(source, context=None):\n    return render_tree(parse(source))\n\n\n"
+        "def _render_nodes(nodes, scopes, chunks):\n    return None\n\n\n"
+        "def _render_for(node, scopes, chunks):\n    return None\n\n\n"
+        "def _lookup(name, scopes):\n    return None\n\n\n"
+        "def _stringify(value):\n    return str(value)\n",
+    )
+    for module, title in (
+        ("conditionals", "Conditionals: ``{% if %}`` / ``{% else %}`` / ``{% endif %}``."),
+        ("errors", "Malformed templates: what the engine refuses, and where it blames."),
+        ("interpolation", "Interpolation: ``{{ name }}`` against a context."),
+        ("loops", "Loops: ``{% for item in items %} ... {% endfor %}``."),
+    ):
+        _write(
+            root,
+            f"tests/test_{module}.py",
+            f'"""{title}"""\n'
+            "import pytest\n"
+            "from tmpl import render\n\n\n"
+            + "".join(
+                f"def test_{module}_case_{i}():\n    assert render('', {{}}) == ''\n\n\n"
+                for i in range(12)
+            ),
+        )
+    for name in ("ASSUMPTIONS.md", "MEMORY.md", "SPEC.md", "README.md", "DEVLOG.md"):
+        _write(root, name, f"# {name}\n\nProse about the target, not code.\n")
+    _write(root, "checklist.yaml", "items:\n  - statement: build it\n")
+    return root
+
+
+@pytest.fixture
+def frozen_checklist_tree(tmp_path):
+    """The same run's tree at item 0's base: documents and a checklist, no code.
+
+    Four files, 823 characters of map, and the one section it rendered was
+    ``(root)`` 4 files, naming none of them. The header also warned against
+    reading the absence of symbols as an absence of structure, on the first
+    item of a from-scratch Python build where the absence is exactly what it
+    is.
+    """
+    root = tmp_path / "frozen"
+    for name in ("ASSUMPTIONS.md", "MEMORY.md", "SPEC.md"):
+        _write(root, name, f"# {name}\n\nProse about the target, not code.\n")
+    _write(root, "checklist.yaml", "items:\n  - statement: build the tmpl package\n")
+    return root
+
+
+@pytest.fixture
 def node_tree(tmp_path):
     """A tree with no Python in it at all, which is the degradation case."""
     root = tmp_path / "node"
@@ -176,7 +308,18 @@ class TestDeterminism:
             python_tree, reversed_in, scope_patterns=("filters/",)
         )
 
-    @pytest.mark.parametrize("tree,patterns", [("python_tree", "filters/"), ("big_tree", "pkg/mod_001.py")])
+    @pytest.mark.parametrize(
+        "tree,patterns",
+        [
+            ("python_tree", "filters/"),
+            ("big_tree", "pkg/mod_001.py"),
+            # The create-run shape: scope matches nothing, so the sibling tier
+            # and the tail tier's signatures are what the map is made of, and
+            # both are new collections on the way to the output.
+            ("create_run_tree", "tests/test_properties.py"),
+            ("frozen_checklist_tree", "tmpl/*.py"),
+        ],
+    )
     def test_control_a_fresh_interpreter_builds_the_same_bytes(
         self, tree, patterns, request
     ):
@@ -442,6 +585,308 @@ class TestSelection:
 
     def test_an_empty_tree_produces_no_map_at_all(self, tmp_path):
         assert repomap.build_map(tmp_path, ()) == ""
+
+
+# ---------------------------------------------------------------------------
+# 4b. The create run: declared scope that names files that do not exist yet
+#
+# Reconstructed from run r_4ee74497d0f8, whose eight items were a from-scratch
+# Python build. On seven of them the declared scope named the item's own output
+# and therefore matched nothing in the tree, which is not an edge case of a
+# create run, it is a create run.
+# ---------------------------------------------------------------------------
+
+
+ITEM_6_SCOPE = ("tests/test_properties.py",)
+ITEM_7_SCOPE = ("tests/", "tmpl/", "conftest.py", "pytest.ini", "tmpl/renderer.py")
+
+# The sentence a map may only print when the top tier actually has files in it.
+CLAIMS_A_RANKING = "Ranked by this item's declared scope"
+CLAIMS_NO_SCOPE = "This item declared no scope"
+ADMITS_NO_MATCH = "no file in this tree matches it yet"
+# The caveat that is right for a Node or a Rust target and wrong for a tree
+# with nothing in it but prose.
+CLAIMS_UNSEEN_STRUCTURE = (
+    "Do not read the absence of symbols below as an absence of structure"
+)
+
+
+class TestScopeThatMatchedNothing:
+    def test_control_the_header_does_not_claim_a_ranking_that_did_not_happen(
+        self, create_run_tree
+    ):
+        """Item 6's real case: the tier did no work and the header said it did.
+
+        `_rank` returns an empty focus tuple, `_compose` drops a section whose
+        ``total`` is zero, and the header branched on ``bool(patterns)``, so
+        the step read "Ranked by this item's declared scope" above a map with
+        no declared-scope section in it. Indistinguishable, from inside the
+        prompt, from a scope section cut for budget.
+        """
+        built = repomap.build_map(
+            create_run_tree, _paths(create_run_tree), scope_patterns=ITEM_6_SCOPE
+        )
+
+        assert "### In this item's declared scope" not in built
+        assert CLAIMS_A_RANKING not in built
+        # Nor is it the unscoped state, which is the other thing this case was
+        # previously impossible to tell itself apart from.
+        assert CLAIMS_NO_SCOPE not in built
+        assert ADMITS_NO_MATCH in built
+        # And it names what did not match, which is the one fact this state
+        # knows and the whole reason it is worth a sentence.
+        assert "`tests/test_properties.py`" in built
+        assert "not because it was cut for space" in built
+
+    def test_control_the_three_states_are_three_different_sentences(
+        self, create_run_tree
+    ):
+        """No scope; scope that matched; scope that matched nothing.
+
+        The negative control for the test above: without it an implementation
+        that printed the third sentence unconditionally would pass, and would
+        be lying on every item whose scope really did match.
+        """
+        paths = _paths(create_run_tree)
+        unscoped = repomap.build_map(create_run_tree, paths)
+        matched = repomap.build_map(
+            create_run_tree, paths, scope_patterns=("tmpl/renderer.py",)
+        )
+        missed = repomap.build_map(
+            create_run_tree, paths, scope_patterns=ITEM_6_SCOPE
+        )
+
+        assert CLAIMS_NO_SCOPE in unscoped
+        assert CLAIMS_A_RANKING not in unscoped and ADMITS_NO_MATCH not in unscoped
+
+        assert CLAIMS_A_RANKING in matched
+        assert CLAIMS_NO_SCOPE not in matched and ADMITS_NO_MATCH not in matched
+
+        assert ADMITS_NO_MATCH in missed
+        assert CLAIMS_A_RANKING not in missed and CLAIMS_NO_SCOPE not in missed
+
+    def test_control_a_step_whose_scope_matched_nothing_is_shown_signatures(
+        self, create_run_tree
+    ):
+        """The map's most valuable output, gated behind a tier a create run empties.
+
+        `_rest_lines` is the only tier this item has, and item 6's entire job
+        was writing tests for ``tmpl.render``. Its map named nine Python files
+        and not one signature among them.
+        """
+        built = repomap.build_map(
+            create_run_tree, _paths(create_run_tree), scope_patterns=ITEM_6_SCOPE
+        )
+
+        assert "def render(source, context=...)" in built
+        assert "def tokenize(source)" in built
+        # Bounded and counted, not dumped: the cap is lower than the focus
+        # tier's and what it leaves out is still tallied honestly.
+        assert "(+2 more top-level declarations)" in built
+        assert len(built) <= repomap.BUDGET_CHARS
+
+    def test_control_the_tail_tier_stays_one_line_when_the_scope_did_match(
+        self, create_run_tree
+    ):
+        """The cost gate on the test above, and it is the reason for the gate.
+
+        Every character is pinned and re-billed per step (SPEC.md §4). When
+        the declared-scope tier matched, the files the item is about already
+        render in full and the tail is background; enriching it there would
+        buy nothing and be paid on every step of every attempt.
+        """
+        built = repomap.build_map(
+            create_run_tree,
+            _paths(create_run_tree),
+            scope_patterns=("tests/test_loops.py",),
+        )
+
+        assert "### In this item's declared scope (1 of 1 shown)" in built
+        tail = built[built.index("### Elsewhere in this tree") :]
+        assert "`tmpl/renderer.py`" in tail
+        assert "def render(source, context=...)" not in tail
+
+    def test_control_sibling_files_are_not_ranked_below_the_whole_tree(
+        self, create_run_tree
+    ):
+        """In-degree cannot see the files this item most needed to imitate.
+
+        Item 6 was writing ``tests/test_properties.py``; its four sibling test
+        modules sorted dead last, because a test module is imported by nothing
+        and scores zero however relevant it is. They are a separate tier rather
+        than a bonus added to the in-degree, so the number "imported by 8"
+        still means only what it always meant.
+        """
+        built = repomap.build_map(
+            create_run_tree, _paths(create_run_tree), scope_patterns=ITEM_6_SCOPE
+        )
+
+        siblings = built.index("### Beside this item's declared paths")
+        elsewhere = built.index("### Elsewhere in this tree")
+        assert siblings < elsewhere
+        block = built[siblings:elsewhere]
+        for module in ("conditionals", "errors", "interpolation", "loops"):
+            assert f"`tests/test_{module}.py`" in block
+        # No fabricated score: the siblings carry no in-degree mark at all,
+        # and the pipeline modules below keep the number they always had.
+        assert "(imported by" not in block
+        assert "`tmpl/errors.py` (imported by 4)" in built[elsewhere:]
+
+    def test_control_an_unscoped_item_gets_no_sibling_tier(self, create_run_tree):
+        """The tier is derived from declared scope and from nothing else."""
+        built = repomap.build_map(create_run_tree, _paths(create_run_tree))
+        assert "### Beside this item's declared paths" not in built
+
+    def test_a_root_only_pattern_implies_no_sibling_directory(self, create_run_tree):
+        """``README.md`` would imply the repository root, which is the tree.
+
+        Item 1 of the same run declared exactly that, and "every file here is
+        a sibling" is not a ranking. The header must not promise the tier
+        either.
+        """
+        built = repomap.build_map(
+            create_run_tree, _paths(create_run_tree), scope_patterns=("conftest.py",)
+        )
+        assert ADMITS_NO_MATCH in built
+        assert "### Beside this item's declared paths" not in built
+        assert "the directories those patterns name" not in built
+
+    def test_control_a_matched_scope_renders_exactly_as_it_did(self, create_run_tree):
+        """Item 7's shape: the map doing its job, and the regression risk here.
+
+        A scope that matches ten files, full signatures at the focus tier's own
+        cap, honest per-file overflow counts, no sibling tier because a
+        directory grant already covers everything under it, and inside budget.
+        """
+        built = repomap.build_map(
+            create_run_tree, _paths(create_run_tree), scope_patterns=ITEM_7_SCOPE
+        )
+
+        assert "### In this item's declared scope (9 of 9 shown)" in built
+        assert "def render(source, context=...)" in built
+        assert "class Token: __init__, __eq__" in built
+        # Twelve test functions, ten shown at `MAX_SYMBOLS_PER_FILE`, and the
+        # remainder counted rather than dropped.
+        assert "def test_loops_case_9()" in built
+        assert "def test_loops_case_10()" not in built
+        assert "(+2 more top-level declarations)" in built
+        assert "### Beside this item's declared paths" not in built
+        assert CLAIMS_A_RANKING in built
+        assert len(built) <= repomap.BUDGET_CHARS
+
+    def test_control_the_bound_holds_when_the_sibling_tier_is_the_map(self, big_tree):
+        """A create-shaped scope over a tree far larger than the budget.
+
+        ``pkg/new_module.py`` matches nothing, so all 398 remaining modules in
+        ``pkg/`` become siblings and the tier that has to be cut is the new
+        one. What it drops is counted the same way every other tier's is.
+        """
+        built = repomap.build_map(
+            big_tree, _paths(big_tree), scope_patterns=("pkg/new_module.py",)
+        )
+
+        assert len(built) <= repomap.BUDGET_CHARS
+        assert "### Beside this item's declared paths (same directory, not in its scope) (" in built
+        assert " of 400 shown)" in built
+        assert "### Not in this map" in built
+        assert "of 460 tracked files are not listed above" in built
+
+
+class TestATreeWithNothingInIt:
+    def test_control_a_tree_of_documents_is_not_told_it_is_missing_structure(
+        self, frozen_checklist_tree
+    ):
+        """Items 0 and 1 of run r_4ee74497d0f8, and the sentence they were sent.
+
+        "Do not read the absence of symbols below as an absence of structure in
+        the code" is right for a Node or a Rust target and wrong here: on the
+        first item of a from-scratch Python build there is no structure, and
+        that sentence tells the step there is some it cannot see.
+        """
+        built = repomap.build_map(
+            frozen_checklist_tree,
+            _paths(frozen_checklist_tree),
+            scope_patterns=("tmpl/", "tmpl/*.py"),
+        )
+
+        assert CLAIMS_UNSEEN_STRUCTURE not in built
+        assert "**No source code is tracked in this tree.**" in built
+        assert len(built) <= repomap.BUDGET_CHARS
+
+    def test_control_a_tree_with_unreadable_code_in_it_keeps_the_caveat(
+        self, node_tree
+    ):
+        """The other direction, without which the fix trades one wrong sentence
+        for another.
+
+        ``.ts`` is source this map cannot read, so the warning is exactly
+        right and must survive.
+        """
+        built = repomap.build_map(
+            node_tree, _paths(node_tree), scope_patterns=("src/",)
+        )
+
+        assert CLAIMS_UNSEEN_STRUCTURE in built
+        assert "**No source code is tracked in this tree.**" not in built
+
+    def test_control_an_unrecognised_suffix_counts_as_code_it_could_not_read(
+        self, tmp_path
+    ):
+        """The list is stale the day it is written, so it fails safe.
+
+        Membership downgrades the warning, so an unknown suffix and a file
+        with no suffix at all both keep it. Being told to look harder at an
+        empty tree costs a sentence; being told a Rust tree is empty costs the
+        step its orientation.
+        """
+        root = tmp_path / "unknown"
+        _write(root, "README.md", "# thing\n")
+        _write(root, "Makefile", "all:\n\t@true\n")
+        _write(root, "src/main.zig", "pub fn main() void {}\n")
+
+        built = repomap.build_map(root, _paths(root), scope_patterns=("nothing/here.py",))
+
+        assert CLAIMS_UNSEEN_STRUCTURE in built
+        assert "**No source code is tracked in this tree.**" not in built
+
+    def test_control_a_map_that_is_only_shape_names_its_files(
+        self, frozen_checklist_tree
+    ):
+        """823 characters of a 6000 budget, and it named no file in the tree.
+
+        `_shape_rows` groups by directory, which is right when the grouping is
+        summarising a remainder and wrong when it is the entire map: a flat
+        tree collapsed to one ``(root)`` row is a map of a repository that
+        names nothing in it. Four paths cost about sixty characters.
+        """
+        built = repomap.build_map(
+            frozen_checklist_tree,
+            _paths(frozen_checklist_tree),
+            scope_patterns=("tmpl/", "tmpl/*.py"),
+        )
+
+        assert "`(root)` 4 files" not in built
+        for name in ("ASSUMPTIONS.md", "MEMORY.md", "SPEC.md", "checklist.yaml"):
+            assert f"- `{name}` (" in built
+        # Still counted, and still not claiming files it did not list.
+        assert "### Not read for symbols (4 of 4 files shown)" in built
+        assert "### Not in this map" not in built
+
+    def test_control_the_grouping_survives_where_it_is_summarising_a_remainder(
+        self, create_run_tree
+    ):
+        """The negative control: naming files is for the map that is only shape.
+
+        Item 6's tree has six documents at the root and nine ranked Python
+        files above them. There the section is a remainder and the directory
+        row is what it is for.
+        """
+        built = repomap.build_map(
+            create_run_tree, _paths(create_run_tree), scope_patterns=ITEM_6_SCOPE
+        )
+
+        assert "shown, by directory)" in built
+        assert "`(root)` 6 files" in built
 
 
 # ---------------------------------------------------------------------------
