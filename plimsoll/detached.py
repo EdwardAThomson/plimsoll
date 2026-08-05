@@ -588,21 +588,31 @@ def _recorded_config(conn, run_id: str) -> tuple[str | None, str | None]:
     return row[0], row[1]
 
 
-def _resolve_route(flag: str | None, recorded: str | None):
-    """The route this child runs on: the flag, the run row, then the environment.
+def _resolve_route(flag: str | None, recorded: str | None, executor: str | None):
+    """The route this child runs on, most specific source first.
 
-    The flag is what `cli.cmd_run` passes for a fresh detach. The row is what a
-    resume has and the flag does not, and it wins over the environment for the
-    reason `cmd_resume` gives about `executor` and `model`: a run whose
-    transport changed between launch and resume has one set of numbers under
-    two configurations. The environment is the last resort, and it is what
-    every pre-route launch used.
+    ``--route`` is what `cli.cmd_run` passes for a fresh detach and is the
+    operator's explicit answer. Then the run row, which a resume has and the
+    flag does not, and which beats both remaining sources for the reason
+    `cmd_resume` gives about `executor` and `model`: a run whose transport
+    changed between launch and resume has one series of numbers under two
+    configurations. `--executor` comes next because it still names two of the
+    four routes and a caller that passes it has said something; the environment
+    is the last resort, and it is what every pre-route launch used.
+
+    ``--executor`` is deliberately below the row rather than above it. It
+    cannot express `openrouter` (it would map `loop` onto `api`), and
+    `cmd_resume` passes it alongside a row that already agrees with it, so
+    ranking it higher would silently move an OpenRouter run onto Anthropic at
+    its first resume.
     """
     if flag is not None:
         return routes.ROUTES[flag]
     known = routes.get(recorded)
     if known is not None:
         return known
+    if executor is not None:
+        return routes.route_for_executor_kind(executor)
     return routes.select(os.environ)
 
 
@@ -693,7 +703,11 @@ def main(argv: list[str] | None = None) -> int:
     # launched with.
     recorded_backend, recorded_tiers = _recorded_config(conn, args.run_id)
     step_models = tiering.ModelPlan.from_json(args.model, recorded_tiers).as_mapping()
-    route = None if scripted_faux else _resolve_route(args.route, recorded_backend)
+    route = (
+        None
+        if scripted_faux
+        else _resolve_route(args.route, recorded_backend, args.executor)
+    )
     if route is None:
         # A scripted faux backend is a configured route in its own right: the
         # loop path runs it without any key, so neither the environment nor the

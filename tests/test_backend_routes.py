@@ -959,6 +959,22 @@ class TestTheFrontDoor:
         assert "Drop one" in capsys.readouterr().err
 
 
+def test_the_detached_child_resolves_its_route_most_specific_source_first():
+    """`--route`, then the run row, then `--executor`, then the environment.
+
+    The row beats `--executor` deliberately: `cmd_resume` passes `--executor
+    loop` alongside the row, and `loop` maps onto `api`, so ranking the flag
+    higher would move an OpenRouter run onto Anthropic at its first resume and
+    change what its numbers mean halfway through.
+    """
+    from plimsoll.detached import _resolve_route
+
+    assert _resolve_route("codex-cli", "api", "loop").id == "codex-cli"
+    assert _resolve_route(None, "openrouter", "loop").id == "openrouter"
+    assert _resolve_route(None, None, "delegate").id == "claude-cli"
+    assert _resolve_route(None, "an-id-nobody-declared", "loop").id == "api"
+
+
 def test_the_codex_route_is_a_delegate_not_a_third_executor_kind():
     """`run.executor`'s CHECK admits two values; a second CLI needs no third."""
     assert routes.ROUTES["codex-cli"].executor_kind == "delegate"
