@@ -398,25 +398,55 @@ def artifact_exclude_file(root: Path) -> Path | None:
     (`open_work_tree`), so one write at the run root covers every tree an item
     is ever handed, and there is no second file to keep in step.
 
-    Not `_git`, so a directory that is not a repository answers None instead of
-    raising. `run_item` is driven in tests against roots that are repositories
-    and in one or two against roots that are not, and a precondition that
-    crashes the loop where the old behaviour merely committed bytecode would be
-    a worse trade than the defect.
+    **Read off disk, not out of ``git rev-parse --git-common-dir``**, which is
+    what this was first written as. `run_item` calls it once per item, before
+    anything else, and a subprocess there turned out to couple to two things it
+    has no business touching: a test that hands the loop a ``PATH`` with no
+    ``git`` on it got a ``FileNotFoundError`` where the old code merely
+    committed bytecode, and a test that counts `safety.agent_env` calls to
+    toggle a probe's answer had its count shifted by one. Both are the same
+    complaint. The layout being read here is git's own and is stable: a main
+    checkout carries a ``.git`` *directory* which is the common dir, and a
+    linked worktree carries a ``.git`` *file* naming its administrative
+    directory, which holds a ``commondir`` file pointing back at the shared one.
+    `safety._is_harness_worktree` already reads the same ``gitdir`` by hand.
+
+    A root that is not a repository *top* answers None, including a
+    subdirectory of one. That is narrower than ``rev-parse`` was and is the
+    right width: every other precondition in the harness keys on ``root/.git``
+    existing (`cli._ensure_repo`, `safety.assert_not_main_checkout`), so a run
+    pointed inside somebody's repository is already outside what this project
+    supports, and silently writing into the enclosing repository's ``.git``
+    would be the wrong way to find that out.
     """
     root = Path(root)
-    found = subprocess.run(
-        ["git", "-C", str(root), "rev-parse", "--git-common-dir"],
-        capture_output=True,
-        text=True,
-        env=safety.agent_env(dict(os.environ)),
-    )
-    if found.returncode != 0 or not found.stdout.strip():
+    git = root / ".git"
+    if git.is_dir():
+        common: Path = git
+    elif git.is_file():
+        try:
+            pointer = git.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            return None
+        if not pointer.startswith("gitdir:"):
+            return None
+        admin = Path(pointer.split(":", 1)[1].strip())
+        if not admin.is_absolute():
+            admin = root / admin
+        try:
+            # Present only in a linked worktree's admin dir, and usually the
+            # relative ``../..``. Absent for a plain ``gitdir:`` redirect (a
+            # submodule, a separate git dir), where the admin dir *is* the
+            # common dir and the fallback below is right.
+            relative = (admin / "commondir").read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            common = admin
+        else:
+            pointed = Path(relative)
+            common = pointed if pointed.is_absolute() else admin / pointed
+    else:
         return None
-    common = Path(found.stdout.strip())
-    if not common.is_absolute():
-        common = root / common
-    return common / "info" / "exclude"
+    return Path(os.path.normpath(common)) / "info" / "exclude"
 
 
 def ensure_artifact_excludes(root: Path) -> tuple[str, ...]:

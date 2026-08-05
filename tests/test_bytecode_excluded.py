@@ -299,6 +299,34 @@ def test_bytecode_exclude_block_is_appended_once(repo_root):
     assert exclude.read_text(encoding="utf-8") == once
 
 
+def test_bytecode_exclude_reaches_the_work_worktree(repo_root, tmp_path):
+    """One write at the run root has to cover the tree the work phase runs in.
+
+    PREPARE and EXECUTE run in a linked worktree under
+    ``.plimsoll/worktrees/<item>`` (`repo.open_work_tree`), and the hand-off out
+    of it is a patch built by `repo.content_tree`, which is a ``git add -A``
+    *there*. A linked worktree shares the common dir, so ``info/exclude`` is one
+    file for both and there is no second one to keep in step. That resolution is
+    read off git's own layout rather than asked of ``git rev-parse``, so it is
+    pinned here: it is the kind of thing that works until git's ``commondir``
+    file is somewhere else.
+    """
+    repo.ensure_artifact_excludes(repo_root)
+    linked = tmp_path / "linked"
+    subprocess.run(
+        ["git", "-C", str(repo_root), "worktree", "add", "-q", str(linked)],
+        capture_output=True,
+        check=True,
+    )
+
+    assert repo.artifact_exclude_file(linked) == repo.artifact_exclude_file(repo_root)
+    assert repo.ensure_artifact_excludes(linked) == ()
+    (linked / "pkg" / "__pycache__").mkdir(parents=True)
+    (linked / "pkg" / "__pycache__" / "m.cpython-312.pyc").write_bytes(b"bc")
+
+    assert "__pycache__" not in _git(linked, "status", "--porcelain")
+
+
 def test_bytecode_exclude_is_a_no_op_outside_a_repository(tmp_path):
     """A root that is not a git repository is answered, not raised at.
 
