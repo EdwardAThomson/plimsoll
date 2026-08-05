@@ -42,10 +42,18 @@ NOW = 1_753_747_200
 
 # The shape of the live failure: a verify that compiles the item's source and
 # leaves bytecode beside it, in a directory the item never declared.
+#
+# The `todo/scratch.log` line was added on 2026-08-05 and is not from the run.
+# `repo.ensure_artifact_excludes` now keeps bytecode out of git entirely, so the
+# `.pyc` above no longer reaches `repo.footprint` and so is no longer something
+# this sweep can be seen to discard. The sweep is still the general rule and the
+# log file is what still exercises it: an out-of-scope file a verify made, which
+# is not on anybody's ignore list and never will be.
 COMPILING_VERIFY = (
     "test -f todo/storage.py"
     " && mkdir -p todo/__pycache__"
     " && printf 'bytecode' > todo/__pycache__/storage.cpython-312.pyc"
+    " && printf 'ran the compile\\n' > todo/scratch.log"
 )
 
 
@@ -154,7 +162,17 @@ def _exceeded(events) -> list[str]:
 def test_a_file_the_harness_s_own_verify_left_is_not_committed(
     conn, repo, tmp_path
 ):
-    """The commit is the item's work, not the checking of it."""
+    """The commit is the item's work, not the checking of it.
+
+    Two files now, discarded by two different mechanisms, and the difference is
+    worth reading. ``todo/scratch.log`` is *deleted*: it is out of the item's
+    declared scope, so this sweep calls it the harness's own dropping and takes
+    it off disk. The ``.pyc`` is merely *invisible*: it is on
+    `repo.DERIVED_ARTEFACT_PATTERNS`, so no ``git add`` the harness makes can
+    see it, it never enters `repo.footprint`, and this sweep is not the thing
+    keeping it out of the commit. It is still sitting in the worktree
+    afterwards, which is the point of the last assertion.
+    """
     state, committed, _ = _drive(
         conn, tmp_path, repo, ("todo/storage.py",), COMPILING_VERIFY
     )
@@ -162,7 +180,9 @@ def test_a_file_the_harness_s_own_verify_left_is_not_committed(
     assert state == "done"
     assert "todo/storage.py" in committed
     assert not [p for p in committed if p.endswith(".pyc")]
-    assert not (repo / "todo/__pycache__/storage.cpython-312.pyc").exists()
+    assert "todo/scratch.log" not in committed
+    assert not (repo / "todo/scratch.log").exists()
+    assert (repo / "todo/__pycache__/storage.cpython-312.pyc").exists()
 
 
 def test_the_item_is_not_accused_of_the_harness_s_own_footprint(
@@ -267,15 +287,26 @@ def test_an_item_that_declared_no_scope_is_left_exactly_as_it_was(
 
     With no declared scope there is no statement in the system about what the
     item was supposed to touch, so nothing here can call a file a dropping
-    without a filename blacklist — which would be wrong for some project on
-    its first day. `scope.item_patterns` returning nothing already means
-    "nothing to exceed, no event"; it now also means nothing to discard, and
-    such an item commits its bytecode exactly as before.
+    without a filename blacklist, which would be wrong for some project on its
+    first day. `scope.item_patterns` returning nothing already means "nothing to
+    exceed, no event"; it now also means nothing to discard, and such an item
+    commits the log file exactly as before.
+
+    **The bytecode half of this sentence stopped being true on 2026-08-05.**
+    This test used to assert that the same item commits its ``.pyc``, and the
+    assertion was the honest consequence of the rule above: with nothing
+    declared there was nothing to measure a dropping against. What changed is
+    that `repo.ensure_artifact_excludes` does not measure against anything. It
+    is a fixed list of derived-artefact names in ``.git/info/exclude``, it does
+    not ask what the item declared, and so it reaches exactly the case this
+    limit could not. The limit itself is unchanged and is still pinned, by the
+    log file, which is what the sweep alone was ever going to be able to judge.
     """
     state, committed, events = _drive(conn, tmp_path, repo, (), COMPILING_VERIFY)
 
     assert state == "done"
-    assert "todo/__pycache__/storage.cpython-312.pyc" in committed
+    assert "todo/scratch.log" in committed
+    assert not [p for p in committed if p.endswith(".pyc")]
     assert _exceeded(events) == []
 
 
@@ -384,14 +415,19 @@ def test_a_verify_s_own_bytecode_no_longer_expires_its_own_receipt(
     Two verify commands, both exit 0, both leaving ``__pycache__`` behind them
     in a repository with no ``.gitignore``. Before the fix the first command's
     receipt named a tree the second command had already replaced and the tick
-    was refused ``stale`` — a passing verify thrown away because the harness
-    ran it. It must tick, and the bytecode must be in neither the tree nor the
-    commit afterwards.
+    was refused ``stale``: a passing verify thrown away because the harness ran
+    it. It must tick, and the bytecode must not be in the commit afterwards.
+
+    It *is* on disk afterwards, and that assertion is deliberate rather than
+    slack. Since 2026-08-05 the bytecode is excluded from git rather than swept
+    off the filesystem (`repo.ensure_artifact_excludes`), so a run of this test
+    that found the worktree clean would mean the verify never wrote any, and the
+    reconstruction would have reconstructed nothing.
     """
     state, error = _drive_filters(conn, tmp_path, repo)
 
     assert state == "done", error
-    assert not list(repo.glob("**/__pycache__/*.pyc"))
+    assert list(repo.glob("**/__pycache__/*.pyc"))
     committed = _git(repo, "show", "--name-only", "--format=", "HEAD").split()
     assert "filters/wc.py" in committed
     assert not [p for p in committed if p.endswith(".pyc")]
@@ -702,24 +738,87 @@ def test_a_directory_scoped_item_ticks_though_its_own_verify_moved_the_tree(
 
     Before this fix the gate compared every receipt to the tree at gate time
     and refused the first one ``stale``, and the item spent both its attempts
-    on a verify that had passed twice. The receipts still record two different
-    trees afterwards, and the assertion below insists on it: a reconstruction
-    in which the tree happened not to move would prove nothing at all.
+    on a verify that had passed twice.
+
+    **What this reconstruction stopped proving on 2026-08-05, and why it is
+    kept anyway.** It used to assert that the two receipts record two different
+    trees, on the ground that a reconstruction in which the tree held still
+    proves nothing. Both of this item's commands move the tree by *bytecode and
+    nothing else*, and `repo.ensure_artifact_excludes` has taken bytecode out of
+    every tree the harness measures, so the two receipts now name one tree and
+    the assertion is inverted below. That is the fix working one level under the
+    window: item 10 could not have failed the way it did.
+
+    The window is not therefore untested. It is a rule about any mid-sequence
+    write, not about bytecode, and the test immediately below drives a verify
+    that moves the tree with a file no exclusion covers. This one is kept
+    because it is the run's own commands and it pins the fact that they no
+    longer move anything, which is the property that would silently rot if the
+    exclusion were later narrowed.
     """
     state, error = _drive_package(conn, tmp_path, repo)
 
     assert state == "done", error
     trees = _receipt_trees(conn)
     assert [exit_code for exit_code, _ in trees] == [0, 0]
-    assert len({tree for _, tree in trees}) == 2, "the tree held still; nothing tested"
-    # And the bytecode is in the commit, because a directory grant says it is
-    # the item's own. That is the discard rule's consequence, not this fix's,
-    # and it is pinned here so that changing it stays a decision:
+    assert len({tree for _, tree in trees}) == 1, "bytecode moved a measured tree"
+    # And the bytecode is out of the commit even though a directory grant says
+    # it is the item's own, which the discard rule alone could never have done:
     # `test_an_item_that_declared_no_scope_is_left_exactly_as_it_was` is the
-    # same sentence read from the other end.
+    # same sentence read from the other end. It is still on disk, unswept.
     committed = _git(repo, "show", "--name-only", "--format=", "HEAD").split()
     assert "filters/wc.py" in committed
-    assert [p for p in committed if p.endswith(".pyc")]
+    assert not [p for p in committed if p.endswith(".pyc")]
+    assert list(repo.glob("filters/__pycache__/*.pyc"))
+
+
+def test_the_window_still_ticks_when_a_verify_moves_the_tree_in_scope(
+    conn, repo, tmp_path
+):
+    """The window's own property, with a mover no exclusion reaches.
+
+    `receipts.check_gate` measures against the tree the verify sequence closed
+    on rather than demanding the tree hold still between commands (`732beed`,
+    SCHEMA.md §1). Bytecode was the observed way a sequence moved its own tree
+    and is no longer able to, so the property needs a mover that is neither a
+    dropping nor an artefact: a verify writing a collection listing *inside* the
+    item's declared directory, which the evlog run's own checklist did
+    (``pytest --collect-only -q > ...``) and which is a deliverable by every rule
+    this project has.
+
+    Two commands, both exit 0, and it is the *second* that writes: the first
+    command's receipt is bound to a tree that no longer exists by the time the
+    gate looks, which is the exact shape the gate used to refuse ``stale``. Two
+    receipts, two different trees, and a tick.
+    """
+    _mk_multi(
+        conn,
+        ("filters/", "tests/"),
+        (
+            f"cd {repo} && test -f filters/wc.py && test -f tests/test_wc.py",
+            f"cd {repo} && printf 'wc\\ncut\\nuniq\\n' > tests/collected.txt",
+        ),
+    )
+    state = loop.run_item(
+        conn,
+        events_path(tmp_path / "state"),
+        ITEM,
+        backend=None,
+        root=repo,
+        now=NOW,
+        executor=ScriptedExecutor(writes=dict(PACKAGE_SOURCES)),
+    )
+    error = conn.execute(
+        "SELECT error FROM attempt WHERE item_id = ? ORDER BY seq DESC LIMIT 1",
+        (ITEM,),
+    ).fetchone()[0]
+
+    assert state == "done", error
+    trees = _receipt_trees(conn)
+    assert [exit_code for exit_code, _ in trees] == [0, 0]
+    assert len({tree for _, tree in trees}) == 2, "the tree held still; nothing tested"
+    committed = _git(repo, "show", "--name-only", "--format=", "HEAD").split()
+    assert "tests/collected.txt" in committed
 
 
 def test_stale_control_an_agent_edit_after_the_verify_is_refused(
