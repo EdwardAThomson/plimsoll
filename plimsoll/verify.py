@@ -251,6 +251,14 @@ def run_verify(
     module it is checking writes bytecode, and there is no ``.gitignore`` on a
     project's first day, so this refuses most Python work.
 
+    The second clause of that sentence stopped being true on 2026-08-05:
+    `repo.ensure_artifact_excludes` gives the run root a repository-local
+    exclude for bytecode, so a Python verify's ``.pyc`` no longer moves any tree
+    this module measures. ``tidy`` stays, and stays here, because the rule it
+    carries is about droppings in general and not about bytecode (see
+    `loop._verify_artifacts`); what changed is that on a Python target it will
+    usually find nothing left to do.
+
     The receipts and the gate have to reason about the *same* tree, and the
     only tree they can both name is the one with the harness's own droppings
     already out of it. Discarding once, after the gate, cannot do that: by then

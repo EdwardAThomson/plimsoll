@@ -338,6 +338,30 @@ def _verify_artifacts(
     stopped requiring the tree to hold still *during* a verify sequence and
     now measures the tree the sequence closed on (`receipts.check_gate`).
 
+    **What this is still for, now that bytecode never reaches it** (2026-08-05).
+    `repo.ensure_artifact_excludes` puts ``__pycache__``, ``*.pyc`` and
+    ``.pytest_cache/`` in the run root's ``.git/info/exclude``, so they are
+    outside every ``git add`` the harness makes and therefore outside
+    ``repo.footprint``, which is what this reads. The three cases that made this
+    function get written are all of them bytecode, so the sweep will now find
+    nothing on most Python runs. It is not redundant and is not being removed.
+    Two reasons, and they are different reasons:
+
+    - The exclusion is a **fixed list of derived-artefact names**, and this is a
+      **statement of what the item was for**. A verify that writes a scratch
+      file, a coverage report, a log, a ``node_modules/`` or a ``target/`` is
+      still the harness dirtying the tree, and none of those is or should be in
+      that list. This is the general answer and the exclusion is the specific
+      one; the specific one exists because the general one cannot reach a
+      dropping *inside* a directory grant, which is the whole of
+      ``r_bb72cd6e0801`` and ``r_96187080b710``.
+    - The watcher on ``r_96187080b710`` observed that `_unaccounted_writes`
+      never saw the bytecode churn only because this ran first, so a newer
+      protection was resting on an older one. That is now untrue in the
+      direction that matters: bytecode is invisible to `receipts.worktree_sha`
+      by exclusion, not by having been deleted in time, so the two checks no
+      longer share a dependency on this function's placement.
+
     Idempotent by construction and safe to call repeatedly: it names the files
     that are on disk now and are not in ``before``, so a second call over a
     tree it has already swept finds nothing and does nothing.
@@ -496,6 +520,13 @@ def run_item(
     they came to be unreadable without it.
     """
     root = Path(root)
+    # Before anything measures or stages this tree. `repo.ensure_artifact_excludes`
+    # is idempotent and after the first item is a single file read, and it is
+    # here rather than only at run start because this is the function every path
+    # that commits an item goes through: serial, parallel, detached and resumed
+    # alike. A run whose exclude was written by an entry point some later caller
+    # forgot is the drift this project keeps refusing.
+    repo.ensure_artifact_excludes(root)
     if executor is None:
         # Imported here, not at module top: executor.py wraps this module's
         # run_step, so a top-level import would be circular.

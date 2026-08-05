@@ -46,6 +46,7 @@ from plimsoll import (
     memory,
     presets,
     queue,
+    repo,
     safety,
     watcher,
 )
@@ -88,13 +89,25 @@ def _git(root: Path, *args: str) -> str:
 
 
 def _ensure_repo(root: Path) -> None:
-    """A run commits per item, so the target must be a repo before item 1."""
+    """A run commits per item, so the target must be a repo before item 1.
+
+    The exclude runs on **both** paths, the adopted repository included, and it
+    runs before `_commit_preamble`. That ordering is the whole of why it is
+    here as well as in `loop.run_item`: the preamble's own ``git add -A`` is the
+    run's first commit, and on an ``adopt`` run against a target the operator
+    has been running tests in, the ``__pycache__`` is already sitting there
+    before item 1 exists. It writes into ``.git/info/exclude``, never into the
+    operator's ``.gitignore``, which is the same rule the `commit.gpgsign` line
+    below follows: configure our own side, edit nothing of theirs.
+    """
     if (root / ".git").exists():
+        repo.ensure_artifact_excludes(root)
         return
     _git(root, "init", "-q")
     # §9: agent commits are unsigned and carry a distinct identity. Set at
     # repo scope so the operator's global signing config is untouched.
     _git(root, "config", "commit.gpgsign", "false")
+    repo.ensure_artifact_excludes(root)
 
 
 def _commit_preamble(root: Path, run_id: str) -> None:
