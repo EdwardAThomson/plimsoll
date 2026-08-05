@@ -48,14 +48,48 @@ a Rust target:
 - the declared-scope tier still works, because scope patterns are paths and
   paths are language-neutral.
 
+That sentence in the first bullet is "do not read the absence of symbols as an
+absence of structure", and it is true of a Node target and false of a tree
+that holds four markdown files and a checklist, which is what the first item
+of a from-scratch Python build is looking at. Telling that step there is
+structure it cannot see is the same instrument-that-lies shape in the other
+direction, so the two cases are separated (``_no_code_here``): a suffix this
+module recognises as prose, configuration or data is not code it failed to
+read, and *unknown* suffixes count as code, so the warning is the fail-safe
+side. A tree that small also gets its files named rather than counted
+(``MAX_NAMED_FILES``), because a map whose every ranked tier is empty and
+whose one remaining section says "``(root)`` 4 files, 47 kB" has named no
+file in the repository at all.
+
 **The ranking signal this harness has and aider does not** is the item's own
 declared scope (``item_scope`` rows, `plimsoll/scope.py`). A map for an item
 that declared ``filters/`` does not have to guess what the step is about. The
 tiers below are, in order: the files in declared scope, what those files
-import, what imports those files, then everything else by how many repository
-modules import it. An item that declared no scope has no first tier and falls
-straight to centrality, which is honest and worse, and the header says which
-of the two happened.
+import, what imports those files, what sits in the directories that scope
+names, then everything else by how many repository modules import it.
+
+**Declared scope has three states, not two, and run r_4ee74497d0f8 is why.**
+On a run whose disposition is ``create``, an item's declared scope names the
+files it is *about to write*, so on seven of that run's eight items the scope
+matched nothing in the tree and the top tier was empty. The header said
+"Ranked by this item's declared scope" anyway, because it branched on whether
+patterns existed rather than on whether any file matched them, and a reader
+could not tell that case from "no scope declared" or from "cut for budget".
+So the header now distinguishes all three, and two things follow from the
+empty-top-tier case being the *normal* early state of a create run rather
+than an edge:
+
+- **the sibling tier** (``_implied_directories``). ``tests/test_properties.py``
+  does not exist yet, but ``tests/`` does, and the modules already in it are
+  what the step has to imitate. They are invisible to centrality, because a
+  test module is imported by nothing and scores zero forever; the tier exists
+  precisely because in-degree cannot see them. This is not a fudge of the
+  in-degree number, which would make the one integer in the ranking mean two
+  things: it is a separate set with its own heading saying what it is.
+- **symbols reach the tail tier when the top one is empty**
+  (``MAX_SYMBOLS_UNFOCUSED``). Otherwise a create-run item writing tests for
+  ``tmpl.render`` is shown every path in the tree and not one signature, which
+  is the map's most valuable output withheld in exactly the case that needs it.
 
 **The budget is a hard character bound on the whole rendered section**
 (``BUDGET_CHARS``). Every character here is pinned context and is therefore
@@ -110,6 +144,42 @@ MAX_PARSE_BYTES = 1 << 20
 MAX_SYMBOLS_PER_FILE = 10
 MAX_METHODS_PER_CLASS = 6
 
+# Declarations listed for one file in the tail tier, and *only* when the
+# declared-scope tier is empty.
+#
+# Both halves of that are the cost argument. Run r_4ee74497d0f8's item 6 was
+# writing tests for `tmpl.render` and its map named nine Python files without
+# one signature among them, because signatures were gated behind a tier that a
+# create run leaves empty. Ungating them unconditionally is the wrong fix: this
+# is pinned context, re-billed on every step of every attempt (SPEC.md §4), and
+# when the top tier *did* match, the files the item is about already render at
+# `MAX_SYMBOLS_PER_FILE` and the tail is background that a path, an in-degree
+# and a docstring line describe well enough.
+#
+# Four rather than ten for the same reason. What the tail tier has to answer
+# when it is the whole map is "what is this module for and is the thing I came
+# for in it", which the first few declarations and the honest `(+N more)`
+# overflow answer; ten would be quoting an interface the step has not asked
+# for. On item 6's tree the enrichment costs about 900 characters against a
+# 6000 bound that the map was spending 1548 of.
+MAX_SYMBOLS_UNFOCUSED = 4
+
+# Entries the sibling tier may contribute. Between the neighbour cap and the
+# tail cap: a sibling is more relevant than a distant central module and less
+# so than a direct import edge, and a directory with more than ten files in it
+# has a convention visible in ten of them.
+MAX_SIBLING_ENTRIES = 10
+
+# Declared patterns named in the header when none of them matched. They are the
+# one thing that case knows and the paths are short, but an item may declare
+# twenty and the header is not a scope listing.
+MAX_LISTED_PATTERNS = 6
+
+# How many files the "not read for symbols" section names one by one instead of
+# counting by directory. Only reached when no ranked tier has anything in it at
+# all; see `_render`.
+MAX_NAMED_FILES = 12
+
 # Where a one-line summary is cut. Module docstrings in this codebase open with
 # a full sentence and often run past a hundred characters.
 MAX_SUMMARY_CHARS = 110
@@ -137,6 +207,33 @@ MAX_NEIGHBOUR_ENTRIES = 8
 MAX_REST_ENTRIES = 20
 
 _PY_SUFFIX = ".py"
+
+# Suffixes that are prose, configuration or data rather than a program.
+#
+# Used for one sentence and nothing else: whether a tree with no Python in it
+# is a tree whose code this map cannot read, or a tree with no code in it yet.
+# A list like this is stale the day it is written, so it is arranged to fail in
+# the safe direction. Membership is what *downgrades* the warning, so an
+# unrecognised suffix, and any file with no suffix at all, counts as code and
+# keeps the "structure you cannot see" caveat. Being told to look harder at an
+# empty tree costs a sentence; being told a Rust tree is empty costs the step
+# its orientation.
+_NOT_CODE_SUFFIXES = frozenset(
+    {
+        ".cfg",
+        ".csv",
+        ".ini",
+        ".json",
+        ".lock",
+        ".markdown",
+        ".md",
+        ".rst",
+        ".toml",
+        ".txt",
+        ".yaml",
+        ".yml",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -465,17 +562,41 @@ def _with_imports(f: FileFacts, imported: tuple[str, ...]) -> FileFacts:
 # ---------------------------------------------------------------------------
 
 
+def _implied_directories(patterns: tuple[str, ...]) -> tuple[str, ...]:
+    """The directory each declared pattern names, as directory grants.
+
+    ``tests/test_properties.py`` implies ``tests/``. On a create run the file
+    itself does not exist yet, so the pattern matches nothing and the top tier
+    is empty; what does exist is the directory it will be written into, and the
+    modules already there are the ones the step has to imitate.
+
+    A pattern with no ``/`` left in it after its own trailing slash is dropped,
+    and that covers both of the cases where the derivation would be useless.
+    ``tests/`` is a grant, so everything under it is already in the top tier and
+    the sibling set would be empty anyway; ``conftest.py`` would imply the
+    repository root, and "every file in the tree" is not a group of siblings,
+    it is the tree.
+    """
+    out: set[str] = set()
+    for pattern in patterns:
+        trimmed = pattern.rstrip("/")
+        if "/" in trimmed:
+            out.add(trimmed.rsplit("/", 1)[0] + "/")
+    return tuple(sorted(out))
+
+
 @dataclass(frozen=True)
 class _Tiers:
     focus: tuple[str, ...]
     imported_by_focus: tuple[str, ...]
     importing_focus: tuple[str, ...]
+    siblings: tuple[str, ...]
     rest: tuple[str, ...]
     indegree: dict[str, int]
 
 
 def _rank(facts: tuple[FileFacts, ...], patterns: tuple[str, ...]) -> _Tiers:
-    """The four tiers, every one of them a sorted tuple of paths.
+    """The five tiers, every one of them a sorted tuple of paths.
 
     Integer keys throughout, path as the tie-break. The centrality signal is
     in-degree over the resolved import graph: how many other modules in this
@@ -483,6 +604,17 @@ def _rank(facts: tuple[FileFacts, ...], patterns: tuple[str, ...]) -> _Tiers:
     computed with no arithmetic that can round, and it separates the module
     everything depends on from the leaf that depends on everything, which is
     the distinction a step orienting itself actually needs.
+
+    The sibling tier is what in-degree structurally cannot rank. Run
+    r_4ee74497d0f8's item 6 was writing ``tests/test_properties.py``, and the
+    sibling test modules it most needed to copy sorted to the very bottom
+    of the tail tier, because nothing imports a test module and its in-degree
+    is zero however relevant it is. The fix is not to add a bonus to the
+    in-degree: that would make the one integer in this ranking mean two
+    different things, and picking the size of the bonus is exactly the
+    arbitrary float-shaped judgement the module refuses at the top. It is a
+    separate set, above the tail and below the import edges, under a heading
+    that says what it is, so nothing about the number "imported by 3" changes.
     """
     python = [f for f in facts if f.is_python]
     indegree = {f.path: 0 for f in facts}
@@ -513,7 +645,16 @@ def _rank(facts: tuple[FileFacts, ...], patterns: tuple[str, ...]) -> _Tiers:
             if importer not in near
         }
     )
-    placed = near | set(importing_focus)
+    connected = near | set(importing_focus)
+    sibling_dirs = _implied_directories(patterns)
+    # ``facts`` is sorted by path on the way in, so this is sorted by
+    # construction and no set is iterated to produce it.
+    siblings = tuple(
+        f.path
+        for f in facts
+        if f.path not in connected and scope.in_scope(f.path, sibling_dirs)
+    )
+    placed = connected | set(siblings)
     rest = sorted(
         (f.path for f in facts if f.path not in placed),
         key=lambda p: (-indegree.get(p, 0), p),
@@ -522,6 +663,7 @@ def _rank(facts: tuple[FileFacts, ...], patterns: tuple[str, ...]) -> _Tiers:
         focus=focus,
         imported_by_focus=tuple(imported_by_focus),
         importing_focus=tuple(importing_focus),
+        siblings=siblings,
         rest=tuple(rest),
         indegree=indegree,
     )
@@ -571,9 +713,25 @@ def _brief_line(f: FileFacts) -> str:
     return f"- `{f.path}`{_tail(f)}"
 
 
-def _rest_line(f: FileFacts, indegree: int) -> str:
+def _rest_lines(f: FileFacts, indegree: int, *, with_symbols: bool) -> list[str]:
+    """The tail tier's entry: one line, or a signature block when it is the map.
+
+    ``with_symbols`` is set when the declared-scope tier came out empty, which
+    on a create run is most of the time. See ``MAX_SYMBOLS_UNFOCUSED`` for why
+    it is conditional and why the cap is lower than the focus tier's; the
+    ``(+N more)`` line is the same honest overflow count either way, derived
+    from ``symbols_total`` rather than from what was shown.
+    """
     mark = f" (imported by {indegree})" if indegree else ""
-    return f"- `{f.path}`{mark}{_tail(f)}"
+    head = f"- `{f.path}`{mark}{_tail(f)}"
+    if not with_symbols or not f.symbols:
+        return [head]
+    shown = f.symbols[:MAX_SYMBOLS_UNFOCUSED]
+    out = [head, *(f"    {symbol}" for symbol in shown)]
+    extra = f.symbols_total - len(shown)
+    if extra > 0:
+        out.append(f"    (+{extra} more top-level declarations)")
+    return out
 
 
 def _shape_rows(others: list[FileFacts]) -> tuple[tuple[str, int], ...]:
@@ -607,6 +765,47 @@ def _shape_rows(others: list[FileFacts]) -> tuple[tuple[str, int], ...]:
     return rows
 
 
+def _named_rows(others: list[FileFacts]) -> tuple[tuple[str, int], ...]:
+    """The same section, one row per file instead of one row per directory.
+
+    Used only where the directory grouping would name nothing: `_render` picks
+    this when no ranked tier has a single entry in it, which is the whole of a
+    from-scratch run's first item. ``ASSUMPTIONS.md MEMORY.md SPEC.md
+    checklist.yaml`` grouped by directory is "``(root)`` 4 files, 47 kB", a
+    map of a repository that names no file in it, rendered at 823 characters
+    against a 6000 bound. Naming the four costs about sixty.
+
+    Same row shape as `_shape_rows`, a line and the number of files it stands
+    for, so the budget shrink and the footer's arithmetic are unchanged; here
+    the number is always one.
+    """
+    return tuple(
+        (f"- `{f.path}` ({_size(f.size)})", 1)
+        for f in sorted(others, key=lambda f: f.path)[:MAX_NAMED_FILES]
+    )
+
+
+def _no_code_here(facts: tuple[FileFacts, ...]) -> bool:
+    """True when nothing tracked here is a program in any language.
+
+    Fail-safe by construction: see ``_NOT_CODE_SUFFIXES``. Only asked when the
+    tree holds no Python, and only to choose between two sentences.
+    """
+    for f in facts:
+        dot = f.path.rfind(".")
+        slash = f.path.rfind("/")
+        suffix = f.path[dot:].lower() if dot > slash + 1 else ""
+        if suffix not in _NOT_CODE_SUFFIXES:
+            return False
+    return True
+
+
+def _listed_patterns(patterns: tuple[str, ...]) -> str:
+    shown = ", ".join(f"`{p}`" for p in patterns[:MAX_LISTED_PATTERNS])
+    extra = len(patterns) - MAX_LISTED_PATTERNS
+    return f"{shown} and {extra} more" if extra > 0 else shown
+
+
 @dataclass(frozen=True)
 class _Section:
     """One tier, already cut to its entry cap but still knowing its true size.
@@ -622,7 +821,23 @@ class _Section:
     total: int
 
 
-def _header(facts: tuple[FileFacts, ...], scoped: bool, budget: int) -> str:
+def _header(
+    facts: tuple[FileFacts, ...],
+    patterns: tuple[str, ...],
+    matched: int,
+    siblings: int,
+    budget: int,
+) -> str:
+    """The four sentences above the tiers, and the two branches that lie easily.
+
+    ``matched`` is the size of the declared-scope tier, not ``bool(patterns)``,
+    and the difference is the whole point. Scope that matched nothing is a
+    third state: it is not "unscoped", and it is not "ranked by scope", and
+    before r_4ee74497d0f8 it rendered as the second of those on seven of eight
+    items. A step that reads "ranked by this item's declared scope" above a map
+    with no declared-scope section in it has been told the ranking did work it
+    did not do, and cannot tell that from a section cut for budget.
+    """
     total = len(facts)
     python = sum(1 for f in facts if f.is_python)
     lines = [
@@ -632,7 +847,16 @@ def _header(facts: tuple[FileFacts, ...], scoped: bool, budget: int) -> str:
         " was run. Signatures are what the code declares, not what it does;"
         " read a file before relying on one.",
     ]
-    if python == 0:
+    if python == 0 and _no_code_here(facts):
+        lines.append(
+            "**No source code is tracked in this tree.** No file here is"
+            " Python, and every tracked file carries a documentation,"
+            " configuration or data suffix, so there is no source in any"
+            " language for this map to have failed to read. It names no symbols"
+            " because there are none to name, not because it could not parse"
+            " them. What the tree holds is listed below."
+        )
+    elif python == 0:
         lines.append(
             "**No Python file is tracked here, so this map names no symbols at"
             " all.** Only Python is parsed (the harness has no dependencies and"
@@ -646,15 +870,35 @@ def _header(facts: tuple[FileFacts, ...], scoped: bool, budget: int) -> str:
             " symbols; every other language is listed by path and size, with no"
             " symbols and no summary, because only Python is parsed here."
         )
-    lines.append(
-        "Ranked by this item's declared scope, then by what those files import"
-        " and what imports them, then by how many modules in this tree import"
-        " each file."
-        if scoped
-        else "This item declared no scope, so the ranking is by how many"
-        " modules in this tree import each file and nothing more. It does not"
-        " know what you are working on."
-    )
+    if not patterns:
+        lines.append(
+            "This item declared no scope, so the ranking is by how many"
+            " modules in this tree import each file and nothing more. It does"
+            " not know what you are working on."
+        )
+    elif matched:
+        lines.append(
+            "Ranked by this item's declared scope, then by what those files"
+            " import and what imports them, then by how many modules in this"
+            " tree import each file."
+        )
+    else:
+        lines.append(
+            "**This item declared scope and no file in this tree matches it"
+            f" yet:** {_listed_patterns(patterns)}. There is no declared-scope"
+            " section below because nothing exists at those paths, not because"
+            " it was cut for space and not because the item is unscoped; that"
+            " is the ordinary state of an item whose job is to write the files"
+            " it declared. Nothing below was ranked by that scope."
+            + (
+                " What is ranked is the tree around it: what sits in the"
+                " directories those patterns name, then everything else by how"
+                " many modules in this tree import it."
+                if siblings
+                else " What is ranked instead is the rest of the tree, by how"
+                " many modules in this tree import each file."
+            )
+        )
     lines.append(f"Capped at {budget} characters; what did not fit is counted below.")
     return "\n".join(lines)
 
@@ -666,6 +910,9 @@ def _render(
     tiers = _rank(facts, patterns)
     unreadable = [p for p in tiers.rest if not by_path[p].is_python]
     rest_python = [p for p in tiers.rest if by_path[p].is_python]
+    # The declared-scope tier came out empty, so the tail tier is the only
+    # place a symbol can reach the step. See ``MAX_SYMBOLS_UNFOCUSED``.
+    unfocused = not tiers.focus
 
     sections = [
         _Section(
@@ -693,30 +940,54 @@ def _render(
             len(tiers.importing_focus),
         ),
         _Section(
+            "Beside this item's declared paths (same directory, not in its scope)",
+            tuple(
+                (_brief_line(by_path[p]),)
+                for p in tiers.siblings[:MAX_SIBLING_ENTRIES]
+            ),
+            len(tiers.siblings),
+        ),
+        _Section(
             "Elsewhere in this tree, most-imported first",
             tuple(
-                (_rest_line(by_path[p], tiers.indegree.get(p, 0)),)
+                tuple(
+                    _rest_lines(
+                        by_path[p],
+                        tiers.indegree.get(p, 0),
+                        with_symbols=unfocused,
+                    )
+                )
                 for p in rest_python[:MAX_REST_ENTRIES]
             ),
             len(rest_python),
         ),
     ]
-    shape_rows = _shape_rows([by_path[p] for p in unreadable])
-    header = _header(facts, bool(patterns), budget)
+    others = [by_path[p] for p in unreadable]
+    # Name the files one by one only where grouping them by directory would
+    # name none of them: every ranked tier above is empty, so this section is
+    # the entire map, and a whole-tree row is not a map of the tree. Once any
+    # tier has an entry the map has already named files and the grouping is
+    # doing its intended job of summarising what is left.
+    named = not any(s.total for s in sections) and 0 < len(unreadable) <= MAX_NAMED_FILES
+    shape_rows = _named_rows(others) if named else _shape_rows(others)
+    header = _header(facts, patterns, len(tiers.focus), len(tiers.siblings), budget)
 
     # The order the character budget takes entries away in: the least useful
     # tier first. ``None`` is the directory-shape section, which is small,
     # language-neutral and the *only* structure a non-Python tree gets, so it
     # gives way after the ranked tail and before anything about the item's own
     # files. The declared-scope tier is last of all: an item shown nothing
-    # about its own files has been handed a map of somewhere else.
-    order: tuple[int | None, ...] = (3, None, 2, 1, 0)
+    # about its own files has been handed a map of somewhere else. The sibling
+    # tier sits between the shape rows and the import edges: on a create run it
+    # is the closest thing to the item's own files that exists, but an edge in
+    # the import graph is a fact about the code and a shared directory is not.
+    order: tuple[int | None, ...] = (4, None, 3, 2, 1, 0)
     taken = [len(s.lines) for s in sections]
     shape_taken = len(shape_rows)
     while True:
         out = _compose(
             header, sections, taken, shape_rows, shape_taken,
-            len(unreadable), len(facts),
+            len(unreadable), len(facts), named,
         )
         if len(out) <= budget:
             return out
@@ -744,6 +1015,7 @@ def _compose(
     shape_taken: int,
     unreadable_total: int,
     total_files: int,
+    named: bool = False,
 ) -> str:
     blocks = [header]
     listed = 0
@@ -758,13 +1030,18 @@ def _compose(
         shown = shape_rows[:shape_taken]
         covered = sum(count for _, count in shown)
         hidden = unreadable_total - covered
+        grouping = "" if named else ", by directory"
         heading = (
             f"### Not read for symbols ({covered} of {unreadable_total} file"
-            f"{'s' if unreadable_total != 1 else ''} shown, by directory)"
+            f"{'s' if unreadable_total != 1 else ''} shown{grouping})"
         )
         rows = [row for row, _ in shown]
         if hidden:
-            rows.append(f"- (+{hidden} more in directories not shown)")
+            rows.append(
+                f"- (+{hidden} more not listed)"
+                if named
+                else f"- (+{hidden} more in directories not shown)"
+            )
         blocks.append("\n".join([heading, *rows]))
         listed += covered
     missing = total_files - listed
