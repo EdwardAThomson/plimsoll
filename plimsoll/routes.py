@@ -155,7 +155,7 @@ ROUTES: dict[str, Route] = {
         native_tool_calls=False,
         metered=False,
         key_env=(),
-        default_model="gpt-5.1-codex",
+        default_model="gpt-5.5",
         description="`codex exec` on a subscription; the delegate owns the tool loop",
     ),
 }

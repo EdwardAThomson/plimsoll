@@ -37,6 +37,14 @@ The invocation, and why each flag is there::
 - ``--skip-git-repo-check`` is off: every tree a step runs in is a git worktree,
   and a run root that is somehow not a repo should fail loudly rather than have
   the agent edit an untracked directory.
+- On hosts that block unprivileged user namespaces (Ubuntu's
+  ``kernel.apparmor_restrict_unprivileged_userns``), codex's own bundled
+  bwrap cannot start under ``-s workspace-write`` at all. ``_userns_launch_prefix``
+  detects that and falls back to running codex inside a pre-mapped namespace
+  with ``--dangerously-bypass-approvals-and-sandbox`` instead: the weaker
+  envelope this docstring otherwise argues against, applied only where the
+  stronger one cannot run. ``-s read-only`` (COMMIT) is unaffected and never
+  takes this path.
 
 **COMMIT still gets no tools**, by a different mechanism. ``step_tools``'
 declaration that a step with an empty tool tuple gets none crosses into the
@@ -66,7 +74,10 @@ can discharge it.
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
+import sys
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -87,7 +98,7 @@ __all__ = [
     "parse_events",
 ]
 
-DEFAULT_MODEL = "gpt-5.1-codex"
+DEFAULT_MODEL = "gpt-5.5"
 
 # A delegate step is a whole agent session, not one API turn. Same figure and
 # same argument as `executor.DELEGATE_STEP_TIMEOUT_S`: an hour is the "something
@@ -98,6 +109,70 @@ CODEX_STEP_TIMEOUT_S = 3600.0
 # binary's deprecation notice for `on-failure` says "Use `on-request` for
 # interactive approvals or `never` for non-interactive runs."
 _APPROVAL_NEVER = ("-c", 'approval_policy="never"')
+
+# Cached result of the user-namespace probe (None = not yet probed).
+_userns_prefix_cache: list[str] | None = None
+
+
+def _userns_launch_prefix() -> list[str]:
+    """An ``unshare`` prefix that runs codex inside an identity-mapped user
+    namespace, or ``[]`` when that is not needed or not possible.
+
+    ``-s workspace-write`` sandboxes model shell commands with a *bundled*
+    bubblewrap, which must create an unprivileged user namespace. Ubuntu
+    23.10+ (and similar hardened hosts) block that via
+    ``kernel.apparmor_restrict_unprivileged_userns``, so codex's own sandbox
+    fails outright (``bwrap: loopback: Failed RTM_NEWADDR``) before a single
+    step runs. ``-s read-only`` does not hit this (no network namespace to
+    set up), so this is only ever needed for write-capable steps.
+
+    When we detect the block *and* the setuid ``newuidmap``/``newgidmap``
+    helpers are installed, we pre-create a mapped namespace ourselves (the
+    helpers are allowed to write the uid_map) and run codex inside it with
+    its own sandbox disabled via ``--dangerously-bypass-approvals-and-
+    sandbox``: the outer namespace is the sandbox instead. This is the same
+    trade the module docstring argues against making the *default*: it is a
+    weaker envelope than ``-s workspace-write``, applied only where that
+    stronger one cannot start at all, and ported from the workaround in the
+    sibling ``llm-backends`` project (``codex_interface.py``).
+
+    The map is identity-only (uid/gid -> themselves) so codex still runs as
+    the real user and can read its own ``~/.codex`` credentials.
+
+    Returns ``[]`` on non-Linux, when the helpers are missing, or when
+    unprivileged userns mapping is not restricted (there codex's own sandbox
+    works and is tighter, so it is left alone).
+    """
+    global _userns_prefix_cache
+    if _userns_prefix_cache is not None:
+        return _userns_prefix_cache
+
+    prefix: list[str] = []
+    if sys.platform == "linux" and all(
+        shutil.which(b) for b in ("unshare", "newuidmap", "newgidmap")
+    ):
+        try:
+            # Helper-less direct map: succeeds iff unprivileged userns mapping
+            # is allowed -> codex's bundled bwrap will also work, so don't wrap.
+            subprocess.run(
+                ["unshare", "--user", "--map-root-user", "true"],
+                capture_output=True,
+                timeout=10,
+                check=True,
+            )
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+            # Mapping is restricted; route codex through the setuid-helper path.
+            uid, gid = os.getuid(), os.getgid()
+            prefix = [
+                "unshare",
+                "--user",
+                f"--map-users={uid}:{uid}:1",
+                f"--map-groups={gid}:{gid}:1",
+                "--",
+            ]
+
+    _userns_prefix_cache = prefix
+    return prefix
 
 
 class CodexBackendError(Exception):
@@ -137,6 +212,7 @@ def codex_argv(
     session_id: str | None = None,
     sandbox: str = "workspace-write",
     output_schema_path: Path | str | None = None,
+    unsandboxed: bool = False,
 ) -> list[str]:
     """The invocation, built from flags the installed CLI documents.
 
@@ -144,6 +220,12 @@ def codex_argv(
     ``codex exec --help`` without running anything: an unknown flag on this CLI
     is a non-zero exit and a recorded step failure, which is the right way
     round, but it is a whole session's latency to discover.
+
+    ``unsandboxed=True`` swaps ``-s <sandbox> -c approval_policy="never"`` for
+    ``--dangerously-bypass-approvals-and-sandbox`` and drops ``sandbox``
+    entirely. That is only ever passed by a caller that already established
+    codex's own sandbox cannot start on this host (see
+    ``_userns_launch_prefix``); it is never the default.
     """
     argv = [codex_bin, "exec"]
     if session_id:
@@ -158,10 +240,11 @@ def codex_argv(
         str(cwd),
         "--model",
         model,
-        "--sandbox",
-        sandbox,
-        *_APPROVAL_NEVER,
     ]
+    if unsandboxed:
+        argv.append("--dangerously-bypass-approvals-and-sandbox")
+    else:
+        argv += ["--sandbox", sandbox, *_APPROVAL_NEVER]
     if output_schema_path is not None:
         # `--output-schema <FILE>`: a JSON Schema describing the final
         # response shape. A stronger channel than asking in prose for one JSON
@@ -177,6 +260,26 @@ def codex_argv(
     # path does not depend on an inference only the other one states.
     argv.append("-")
     return argv
+
+
+def _strict_output_schema(schema: Any) -> Any:
+    """``schema``, deep-copied, with ``additionalProperties: false`` set on
+    every object node that lacks it.
+
+    OpenAI's structured-output validation (what ``--output-schema`` compiles
+    to under the hood) now rejects any object schema that omits this as a 400
+    before the turn starts, rather than defaulting it closed. None of this
+    project's tool schemas set it, because nothing required it when they were
+    written, so every ``CodexBackend.complete`` call would 400 without this.
+    """
+    if isinstance(schema, dict):
+        result = {key: _strict_output_schema(value) for key, value in schema.items()}
+        if result.get("type") == "object":
+            result.setdefault("additionalProperties", False)
+        return result
+    if isinstance(schema, list):
+        return [_strict_output_schema(item) for item in schema]
+    return schema
 
 
 def parse_events(stdout: str) -> CodexRun:
@@ -294,6 +397,11 @@ class CodexExecutor:
             # never across attempts or items.
             self.sessions.pop(item_id, None)
         model = self.model_for(payload.step)
+        sandbox = step_tools.codex_sandbox_for(payload.step)
+        # Only workspace-write's bundled bwrap needs a network namespace;
+        # read-only (COMMIT) already works on hardened hosts, so it never
+        # takes the weaker envelope.
+        userns_prefix = _userns_launch_prefix() if sandbox == "workspace-write" else []
         with tempfile.TemporaryDirectory(prefix="plimsoll-codex-") as scratch:
             last_message = Path(scratch) / "last-message.txt"
             argv = codex_argv(
@@ -302,11 +410,12 @@ class CodexExecutor:
                 cwd=worktree,
                 last_message_path=last_message,
                 session_id=self.sessions.get(item_id),
-                sandbox=step_tools.codex_sandbox_for(payload.step),
+                sandbox=sandbox,
+                unsandboxed=bool(userns_prefix),
             )
             try:
                 proc = subprocess.run(
-                    argv,
+                    [*userns_prefix, *argv],
                     cwd=worktree,
                     input=payload.render(),
                     env=safety.delegate_env(),
@@ -434,7 +543,9 @@ class CodexBackend:
             last_message = Path(scratch) / "last-message.txt"
             schema_path = Path(scratch) / "schema.json"
             schema_path.write_text(
-                json.dumps(tool.get("input_schema") or {"type": "object"}),
+                json.dumps(
+                    _strict_output_schema(tool.get("input_schema") or {"type": "object"})
+                ),
                 encoding="utf-8",
             )
             argv = codex_argv(

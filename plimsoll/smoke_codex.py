@@ -187,7 +187,7 @@ _SMOKE_TOOL = {
         "type": "object",
         "required": ["files", "summary"],
         "properties": {
-            "files": {"type": "array"},
+            "files": {"type": "array", "items": {"type": "string"}},
             "summary": {"type": "string"},
         },
     },
