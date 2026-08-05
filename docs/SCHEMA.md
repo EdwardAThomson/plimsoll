@@ -1253,7 +1253,11 @@ from "I stopped receiving" is the failure P6 names.
 > `create` run a criterion that *passes* here has asserted nothing about the
 > work, which is SPEC.md §3 rule 3's negative control asked of the run's own
 > goal; the ids of those criteria reach the ending as `passed_at_freeze` on
-> `run.ended`'s `acceptance` key and are printed at the terminal. It is
+> `run.ended`'s `acceptance` key, are printed at the terminal, and are
+> rendered by `plimsoll progress` directly under the verdict they qualify
+> (`progress._freeze_pass_lines`, joined to the criterion text on
+> `acceptance.baseline`). The terminal alone was not enough: a detached run's
+> operator never sees it, and detached is the normal way to run. It is
 > **never a refusal**: on an `adopt` or `extend` run against an existing tree
 > passing at freeze is the ordinary case. It is a separate type rather than
 > `acceptance.ran` because that type's declared meaning is the execution that

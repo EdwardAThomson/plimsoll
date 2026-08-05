@@ -123,17 +123,108 @@ class TransferConflict(RuntimeError):
         self.paths = paths
 
 
-# ``error: patch failed: plimsoll/loop.py:717`` and
-# ``error: plimsoll/loop.py: patch does not apply`` are the two shapes git
-# uses; both name the file first, which is the only part worth keeping.
-_APPLY_ERROR = re.compile(r"^error: (?:patch failed: )?([^:]+)(?::|$)", re.MULTILINE)
+# One line of ``git apply``'s stderr. ``.`` does not match a newline, so a
+# capture inside a body can never run past the end of its own line, which is
+# most of what was wrong with the parser this replaces: it used ``[^:]+`` for
+# the path, ``[^:]`` *does* match a newline, and on git's binary refusal (no
+# colon after the ``error: `` prefix) the capture swallowed the rest of the
+# line, the newline, and the next line's ``error`` as well.
+_ERROR_LINE = re.compile(r"^error: (?P<body>.*)$", re.MULTILINE)
+
+# The shapes git writes, read off git rather than recalled. A scratch
+# repository, a patch made the way `transfer` makes one (``git diff --binary
+# --no-renames`` between two tree objects), applied into a tree diverged in
+# each way an item's landing can meet it: text modify, add over a file that is
+# already there, delete of a changed file, a path git cannot find, each of
+# those again in binary, a mode change, a symlink over a file, a corrupt
+# patch, and a path with a colon and a space in its name. What git 2.43.0
+# said, one line per refusal it had:
+#
+#   error: patch failed: a.txt:1
+#   error: a.txt: patch does not apply
+#   error: new.txt: already exists in working directory
+#   error: a.txt: No such file or directory
+#   error: the patch applies to 't.pyc' (bedfd814...), which does not match
+#     the current contents.
+#   error: unable to write file 'thing' mode 100644: Directory not empty
+#   error: No valid patches in input (allow with "--allow-empty")
+#
+# Cross-checked against the format strings in the shipped git binary, which
+# names a dozen more the ``--index``/``--3way``/submodule paths can reach and
+# this invocation cannot. They fall into the same three families below, and
+# the last of them falls into none: it names no file at all, and neither does
+# ``corrupt patch at line 3``.
+#
+# None of this is a stable interface. The strings are translated (git ships
+# ``po/``), they have changed between versions, and the errno text in the
+# fourth is the C library's. So the parser knows what it knows and says
+# nothing about the rest; see `_conflicting_paths`.
+
+# Family 1: git delimits the path with words of its own, so the path may hold
+# colons and spaces and still come out whole. The trailing ``:%ld`` on the
+# first is a line number, and ``.+`` being greedy is what makes a path that
+# itself ends in ``:12`` parse.
+_DELIMITED = (
+    # ``patch failed: %s:%ld``
+    re.compile(r"^patch failed: (?P<path>.+):\d+$"),
+    # ``%s: patch does not apply`` and its neighbours; the index ones are
+    # unreachable from `transfer` and cost one alternation each to know.
+    re.compile(
+        r"^(?P<path>.+): (?:patch does not apply"
+        r"|already exists in working directory"
+        r"|already exists in index"
+        r"|does not match index"
+        r"|does not exist in index"
+        r"|wrong type)$"
+    ),
+)
+
+# Family 2: a message written as a sentence puts its path in single quotes,
+# and every quoted run in git's apply messages is a path. Exactly one run, so
+# a path with a quote in its own name produces four quotes, fails to match,
+# and is reported as unknown rather than as its first fragment.
+_QUOTED = re.compile(r"^[^']*'(?P<path>[^']+)'[^']*$")
+
+# Family 3: ``error_errno("%s", path)``, which prints the path, a colon, and
+# whatever the C library called the errno. The message half cannot be
+# enumerated, so the path half carries the whole burden of recognition: no
+# whitespace and no quote in it. That is the line between a path and a
+# sentence when nothing else distinguishes them, and it costs a real path
+# that has a space in it, which is reported as unknown rather than guessed.
+_ERRNO = re.compile(r"^(?P<path>[^\s'\"]+): \S")
+
+
+def _path_named_by(body: str) -> str | None:
+    """The path in one ``error: `` line of git's, or ``None`` if it names none.
+
+    ``None`` is a real answer and the reason this is a function. An unknown
+    shape reported as a path becomes a filename in `TransferConflict.paths`,
+    in the ``landing.files`` on the failed edge, and in what
+    `progress.conflicting_paths` prints under "conflicting paths"; run
+    ``r_96187080b710`` put a whole English sentence with a newline in the
+    middle of it through all three. Nothing is a better answer than that:
+    the caller's message already says "no file named by git" when this finds
+    none, and ``landing.detail`` carries git's own words for the reader who
+    needs them.
+    """
+    for shape in (*_DELIMITED, _QUOTED, _ERRNO):
+        match = shape.match(body)
+        if match is not None:
+            return match.group("path")
+    return None
 
 
 def _conflicting_paths(stderr: str) -> tuple[str, ...]:
-    """The files ``git apply`` named, in the order it named them, deduplicated."""
+    """The files ``git apply`` named, in the order it named them, deduplicated.
+
+    Every ``error: `` line is read, not the first: git's binary refusal is two
+    lines about one file and its second line is the one that names the file
+    plainly, so a parser that gave up on the first threw away the only usable
+    half. The dedup is what keeps that pair one entry.
+    """
     seen: list[str] = []
-    for match in _APPLY_ERROR.finditer(stderr):
-        name = match.group(1).strip()
+    for match in _ERROR_LINE.finditer(stderr):
+        name = _path_named_by(match.group("body").strip())
         if name and name not in seen:
             seen.append(name)
     return tuple(seen)

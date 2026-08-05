@@ -611,6 +611,7 @@ def _exhaustion_is_current(conn: sqlite3.Connection, run_id: str) -> bool:
 GOAL_PREVIEW_CHARS = 240
 STATEMENT_PREVIEW_CHARS = 110
 CLAIM_PREVIEW_CHARS = 160
+CRITERION_PREVIEW_CHARS = 160
 
 
 WRAP_COLS = 88
@@ -711,6 +712,72 @@ def harness_line(root: str | None) -> str:
     return line
 
 
+def _freeze_pass_lines(
+    conn: sqlite3.Connection, run_id: str, full: bool = False
+) -> list[str]:
+    """Which of the criteria behind the verdict were already true at freeze.
+
+    Under the verdict and never anywhere else, because it is a qualification
+    of the verdict and means nothing apart from it. A criterion that passed
+    before any item ran asserted nothing about the work the run then did
+    (`interpret.freeze_baseline`), so a `goal_verified` standing on thirteen
+    criteria one of which was true of an empty tree is thirteen criteria in
+    the count and twelve in evidence, and the count is what an operator
+    reads.
+
+    The freeze baseline shipped saying this twice at the terminal and not
+    once in a rendering: `cli.cmd_run` prints the baseline's own count at
+    freeze, half an hour before the verdict and on the near side of
+    ``--detach``, and `cli._report_unverified` prints the ending's copy of it
+    only when the run ended `goal_unverified`. So the verdict this qualifies
+    most, a `goal_verified` resting partly on a criterion that was already
+    true, is the one ending that printed nothing about it at all. Run
+    ``r_96187080b710`` is that run: 13 criteria, one vacuous, recorded on
+    ``run.ended`` and reachable by no reader of ``plimsoll progress``.
+
+    Read back from ``run.ended`` rather than recomputed from the baseline
+    events, for `_report_unverified`'s reason: what is printed is then what
+    the run recorded about itself, not a later opinion about the same rows.
+    The criterion text is joined on from ``acceptance.baseline``, which is the
+    only place it exists, and a criterion whose text cannot be found is still
+    named by id rather than dropped.
+    """
+    row = conn.execute(
+        "SELECT data FROM event WHERE run_id = ? AND type = 'run.ended'"
+        " ORDER BY seq DESC LIMIT 1",
+        (run_id,),
+    ).fetchone()
+    acceptance = (json.loads(row[0]).get("acceptance") or {}) if row else {}
+    passed_at_freeze = acceptance.get("passed_at_freeze") or ()
+    if not passed_at_freeze:
+        # Silent on the healthy run and on every run frozen before schema v24,
+        # which had no baseline pass to record.
+        return []
+    criteria = {}
+    for (data,) in conn.execute(
+        "SELECT data FROM event WHERE run_id = ? AND type = 'acceptance.baseline'"
+        " ORDER BY seq",
+        (run_id,),
+    ):
+        entry = json.loads(data)
+        criteria[entry.get("criterion_id")] = entry.get("criterion") or ""
+    total = acceptance.get("criteria")
+    lines = _wrap(
+        f"{len(passed_at_freeze)} of {total} acceptance criteria also passed at"
+        " freeze, before any item ran, so they attest to nothing this run"
+        " built:",
+        "    ",
+    )
+    for criterion_id in passed_at_freeze:
+        text = criteria.get(criterion_id) or "(criterion text not recorded)"
+        lines += _wrap(
+            f"{criterion_id} : {_clip(text, CRITERION_PREVIEW_CHARS, full)}",
+            "      ",
+            "        ",
+        )
+    return lines
+
+
 def _header(
     conn: sqlite3.Connection,
     run: sqlite3.Row,
@@ -731,6 +798,7 @@ def _header(
     lines.append(f"  started {_fmt_ts(run['started_at'])}, {age} ago")
     if run["ended_at"] is not None:
         lines.append(f"  ended {_fmt_ts(run['ended_at'])} ({run['end_reason']})")
+        lines += _freeze_pass_lines(conn, run["id"], full)
     if root is not None:
         # Omitted rather than guessed when there is no root to probe, the same
         # way the last-commit line is omitted without a repo.

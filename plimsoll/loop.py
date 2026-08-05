@@ -1590,16 +1590,28 @@ def _land_phase(
     # touches the tree in between. See `_verify_artifacts` for what is then
     # done with that fact.
     before_verify = repo.footprint(root)
-    # Every discard this landing makes, in the order it made them, so the one
-    # sentence an operator reads still names every file however many verify
-    # commands the item owns. `_verify_artifacts` names only what is on disk
-    # now and absent from `before_verify`, so a path cannot be counted twice.
+    # Every file this landing discarded, named once, in the order it was first
+    # discarded, so the one sentence an operator reads names every file however
+    # many verify commands the item owns and counts each of them once.
+    #
+    # Deduplicated here because it cannot be deduplicated inside
+    # `_verify_artifacts`: that runs once per verify command against a
+    # ``before_verify`` captured once, and a ``.pyc`` that every command in the
+    # sequence recreates is genuinely absent-then-present on every call, so
+    # every call is individually right to name it. The comment that stood here
+    # asserted the opposite invariant ("a path cannot be counted twice") and
+    # was a false statement about a real one: the dedup held within a call and
+    # not across calls. Run ``r_96187080b710`` items ``i_6a848435049a`` and
+    # ``i_859e0b09db78`` each reported "discarded 4 file(s)" and then named one
+    # file four times, once per verify command in the sequence.
     discarded: list[str] = []
 
     def tidy() -> None:
-        discarded.extend(
-            _verify_artifacts(conn, root, item_id, before_verify, item_scope)
-        )
+        for name in _verify_artifacts(
+            conn, root, item_id, before_verify, item_scope
+        ):
+            if name not in discarded:
+                discarded.append(name)
 
     # The live clock, for the reason every attempt timestamp now reads it: the
     # receipt's ``ran_at`` is what `progress` shows an operator as "verify last
