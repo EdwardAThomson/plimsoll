@@ -607,7 +607,7 @@ def _rank(facts: tuple[FileFacts, ...], patterns: tuple[str, ...]) -> _Tiers:
 
     The sibling tier is what in-degree structurally cannot rank. Run
     r_4ee74497d0f8's item 6 was writing ``tests/test_properties.py``, and the
-    two sibling test modules it most needed to copy sorted to the very bottom
+    sibling test modules it most needed to copy sorted to the very bottom
     of the tail tier, because nothing imports a test module and its in-degree
     is zero however relevant it is. The fix is not to add a bonus to the
     in-degree: that would make the one integer in this ranking mean two
