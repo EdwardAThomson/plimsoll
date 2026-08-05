@@ -264,8 +264,15 @@ def _run_item_with(conn, tmp_path, root, commands: tuple[str, ...]) -> str:
     )
 
 
-PYC = "todo/__pycache__/storage.cpython-312.pyc"
-OTHER_PYC = "todo/__pycache__/other.cpython-312.pyc"
+# Not bytecode, though `i_6a848435049a`'s droppings were. `repo.DERIVED_ARTEFACT
+# _PATTERNS` now keeps `__pycache__/` out of every tree the harness hashes
+# (`ensure_artifact_excludes`, 2026-08-05), so a `.pyc` never reaches
+# `_verify_artifacts` at all and there is nothing left for it to count. The
+# defect these two pin is the counting across repeated `tidy()` calls, which is
+# indifferent to what the dropping is; a coverage file and a log are what the
+# sweep is still for now that the fixed list covers the bytecode.
+DROPPING = "todo/coverage.xml"
+OTHER_DROPPING = "todo/pytest-output.log"
 
 
 def test_instrument_one_dropping_recreated_by_every_verify_is_counted_once(
@@ -278,7 +285,7 @@ def test_instrument_one_dropping_recreated_by_every_verify_is_counted_once(
     itself is unchanged and still happens before every receipt's tree SHA;
     what is fixed is the sentence that describes it.
     """
-    state = _run_item_with(item_db, tmp_path, repo_root, (_drop(PYC), _drop(PYC)))
+    state = _run_item_with(item_db, tmp_path, repo_root, (_drop(DROPPING), _drop(DROPPING)))
     reported = [
         line
         for line in capsys.readouterr().err.splitlines()
@@ -288,7 +295,7 @@ def test_instrument_one_dropping_recreated_by_every_verify_is_counted_once(
     assert state == "done"
     assert len(reported) == 1
     assert "discarded 1 file(s)" in reported[0]
-    assert reported[0].count(PYC) == 1
+    assert reported[0].count(DROPPING) == 1
 
 
 def test_instrument_two_distinct_droppings_are_both_still_named_control(
@@ -301,7 +308,7 @@ def test_instrument_two_distinct_droppings_are_both_still_named_control(
     delete two. Both are swept and both are named.
     """
     state = _run_item_with(
-        item_db, tmp_path, repo_root, (_drop(PYC), _drop(OTHER_PYC))
+        item_db, tmp_path, repo_root, (_drop(DROPPING), _drop(OTHER_DROPPING))
     )
     reported = [
         line
@@ -312,9 +319,9 @@ def test_instrument_two_distinct_droppings_are_both_still_named_control(
     assert state == "done"
     assert len(reported) == 1
     assert "discarded 2 file(s)" in reported[0]
-    assert PYC in reported[0] and OTHER_PYC in reported[0]
-    assert not (repo_root / PYC).exists()
-    assert not (repo_root / OTHER_PYC).exists()
+    assert DROPPING in reported[0] and OTHER_DROPPING in reported[0]
+    assert not (repo_root / DROPPING).exists()
+    assert not (repo_root / OTHER_DROPPING).exists()
 
 
 # --- 3. a criterion that proved nothing, inside a verified ending ------------
