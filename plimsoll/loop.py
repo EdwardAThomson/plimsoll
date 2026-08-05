@@ -101,6 +101,7 @@ from plimsoll import (
     queue,
     receipts,
     repo,
+    repomap,
     safety,  # noqa: F401 — re-export
     scope,
     survey,
@@ -673,7 +674,35 @@ def run_item(
     # `consecutive_failures` was last moved by the previous attempt's
     # recorder. PREPARE and EXECUTE share this context; COMMIT gets its own
     # `_pinned` below, without it.
-    pinned = _pinned(conn, run_id, item_id, root, _prior_attempt(conn, item_id))
+    pinned = _pinned(
+        conn,
+        run_id,
+        item_id,
+        root,
+        _prior_attempt(conn, item_id),
+        # COMPARISON.md axis 19's gap, closed here: the structural map that
+        # tells PREPARE and EXECUTE which of this tree's files their item is
+        # about. Composed at this call site rather than inside `_pinned`
+        # because that function reads rows and this reads the tree; see
+        # `PinnedContext.repo_map`.
+        #
+        # Built from the run root, before the worktree is opened a few lines
+        # below, and the two are the same tree at this moment: the worktree is
+        # seeded from the run root's content and nothing has run in it yet. The
+        # run root is also the only tree available to a parallel item, whose
+        # "worktree" is the run root itself.
+        #
+        # Deliberately not wrapped in a try. `repo.tracked_files` is the same
+        # `git ls-files` `_orientation` already makes against the same tree,
+        # and `repomap.build_map` turns every per-file failure it can meet into
+        # a rendered reason rather than an exception, so a raise here is a
+        # broken run root and not a broken map.
+        repo_map=repomap.build_map(
+            root,
+            repo.tracked_files(root),
+            scope_patterns=repomap.focus_patterns(conn, item_id),
+        ),
+    )
     # An item is confined to a part directory or given a worktree, never both
     # and never neither: `isolation.scope_of` decides, and that module's
     # docstring says why the two units are not rivals. A parallel item's

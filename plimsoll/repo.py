@@ -1287,3 +1287,19 @@ def commit_item(
 
 def _orientation(root: Path) -> str:
     return "Tracked files in the worktree:\n" + _git(root, "ls-files")
+
+
+def tracked_files(root: Path) -> tuple[str, ...]:
+    """Every tracked path, repo-relative POSIX, sorted, unquoted.
+
+    What `plimsoll/repomap.py` builds its map from, and the reason it is not
+    ``_orientation``'s call: ``git ls-files`` without ``-z`` applies
+    ``core.quotePath`` and hands back ``"caf\\303\\251.py"`` for a path with a
+    non-ASCII byte in it, which is fine to show a human and wrong to open. The
+    ``-z`` form is the raw bytes, so a path here is a path that can be read.
+
+    Sorted here as well as by git, because the map's tie-break is the path and
+    a caller's ordering must not be able to decide the map's.
+    """
+    out = _git(root, "ls-files", "-z")
+    return tuple(sorted(part for part in out.split("\0") if part))

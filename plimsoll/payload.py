@@ -178,6 +178,33 @@ class PinnedContext:
     # document, the agent would write the shared file because that is what the
     # statement asks for, and every landing would be refused.
     assembles: tuple[tuple[str, str], ...] = ()
+    # `plimsoll/repomap.py`'s rendered section: a bounded, ranked structural
+    # map of the tree this step works in (COMPARISON.md axis 19, SPEC.md §4's
+    # "Repo context" paragraph, which has asked for one since the first draft).
+    #
+    # **Pinned rather than carried, and that is the decision worth defending.**
+    # ``carry`` is the obvious home: it already holds "repo orientation for
+    # PREPARE", it is free text, and putting the map there would change no
+    # field and no default. It is also the wrong home, twice over. First,
+    # ``carry`` is *step-specific*, and PREPARE's is the only one that is about
+    # the repository: EXECUTE's carry is PREPARE's returned note, so a map in
+    # ``carry`` reaches the step that plans and not the step that writes the
+    # code. Second, ``carry`` is not in §4's exempt set, so the one field
+    # holding the step's orientation to the codebase would be the first thing a
+    # condenser could summarise away, and an agent working from a summarised
+    # map would be working from a description of an index rather than an index.
+    #
+    # What the choice costs is real and is the reason for the default: this is
+    # a change to what every step is guaranteed. Every construction site that
+    # predates it keeps rendering exactly as it did, because ``""`` renders
+    # nothing at all, which is also what an empty tree and a caller with no run
+    # root produce.
+    #
+    # Built by the caller, not here. `_pinned` below reads rows; the map is a
+    # function of the *tree*, and this module runs no tool and touches no
+    # filesystem (see the module docstring). `loop.run_item` composes
+    # `repo.tracked_files` with `repomap.build_map` and hands the result down.
+    repo_map: str = ""
 
 
 @dataclass(frozen=True)
@@ -217,6 +244,7 @@ class StepPayload:
             f"[{self.pinned.state}] — {self.pinned.statement}\n\n"
             f"## Verify\n{verify}\n\n"
             f"{self._memory_block()}"
+            f"{self._repo_map_block()}"
             f"{self._assembles_block()}"
             f"{self._prior_attempt_block()}"
             f"## Open blocked items (do not re-attempt)\n{blocked}\n\n"
@@ -301,6 +329,28 @@ class StepPayload:
         if not self.pinned.memory_index:
             return ""
         return f"## Memory\n{self.pinned.memory_index}\n\n"
+
+    def _repo_map_block(self) -> str:
+        """The structural map of the tree, for the steps that can act on it.
+
+        Carries its own ``## Repository map`` heading, unlike every other block
+        here, and deliberately: the heading's neighbouring lines state what the
+        map read, what it did not read, how it ranked and what it left out, and
+        those caveats have to move with the builder that makes them true. A
+        heading written here and a body written in `plimsoll/repomap.py` is two
+        places for one claim, which is how the claim and the code drift apart.
+
+        Empty for COMMIT, following `_assembles_block` and
+        `_prior_attempt_block`. COMMIT has no tools on either executor path
+        (`step_tools.delegate_tool_argv`), runs after the verify has passed and
+        summarizes work already written; a map of the codebase can change
+        nothing it does, and every line here is re-billed per step (SPEC.md
+        §4). That is also the arithmetic behind `repomap.BUDGET_CHARS`, which
+        is costed against two steps an attempt rather than three.
+        """
+        if not self.pinned.repo_map or self.step == "COMMIT":
+            return ""
+        return f"{self.pinned.repo_map}\n\n"
 
     def _assembles_block(self) -> str:
         """Where this item's contribution to a shared document actually goes.
@@ -661,7 +711,14 @@ def _pinned(
     item_id: str,
     root: Path | None = None,
     prior_attempt: PriorAttempt | None = None,
+    repo_map: str = "",
 ) -> PinnedContext:
+    # ``repo_map`` arrives already rendered rather than being built from
+    # ``root`` here, and the module docstring is the reason: nothing in this
+    # file runs a tool or reads the filesystem, and the map needs both a ``git
+    # ls-files`` and a read of every Python file in the tree. Defaulting to
+    # ``""`` also means the COMMIT payload, which is not shown the map, does
+    # not pay a tree scan to build one that will not be rendered.
     goal, statement, state, mode = conn.execute(
         "SELECT r.goal, i.statement, i.state, r.mode FROM item i"
         " JOIN run r ON r.id = i.run_id WHERE i.id = ?",
@@ -709,4 +766,5 @@ def _pinned(
             (document, assembly.fragment_relpath(item_id, document))
             for document in assembly.documents_for(conn, item_id)
         ),
+        repo_map=repo_map,
     )
