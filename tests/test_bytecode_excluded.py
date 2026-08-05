@@ -327,6 +327,84 @@ def test_bytecode_exclude_reaches_the_work_worktree(repo_root, tmp_path):
     assert "__pycache__" not in _git(linked, "status", "--porcelain")
 
 
+def _venv(root: Path) -> None:
+    """The shape of an operator-provided virtual environment, in miniature.
+
+    ``pyvenv.cfg`` plus a ``bin/python`` and one thing under ``lib/`` is enough
+    for git to see a directory tree it would otherwise stage; the real one at
+    ``r_82a8ccd47e77``'s target was 52 MB across several thousand files, and the
+    count is not what the exclusion keys on.
+    """
+    (root / ".venv" / "bin").mkdir(parents=True)
+    (root / ".venv" / "lib" / "python3.12" / "site-packages" / "pygame").mkdir(
+        parents=True
+    )
+    (root / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (root / ".venv" / "bin" / "python").write_text("#!/bin/sh\n", encoding="utf-8")
+    (root / ".venv" / "lib" / "python3.12" / "site-packages" / "pygame" / "-.so").write_bytes(  # noqa: E501
+        b"\x7fELF"
+    )
+
+
+def test_a_target_s_own_virtualenv_is_not_staged(repo_root):
+    """`r_82a8ccd47e77`: the preamble commit takes ``.venv/`` before item 1.
+
+    Fails on ``main``, where `DERIVED_ARTEFACT_PATTERNS` stops at the bytecode
+    entries. The interpreter in that target was the operator's, pinned in the
+    prompt as the one every verify was to use, and it was excluded by hand to
+    get the run started at all. Driven through `cli._commit_preamble` rather
+    than a bare ``git add -A`` because that is the commit that took it: it runs
+    in the foreground before any item exists, so no item's declared scope and
+    no verify-artefact rule is anywhere near it.
+    """
+    from plimsoll import cli
+
+    _venv(repo_root)
+    repo.ensure_artifact_excludes(repo_root)
+    (repo_root / "SPEC.md").write_text("the goal\n", encoding="utf-8")
+
+    cli._commit_preamble(repo_root, RUN_ID)
+
+    committed = _git(repo_root, "show", "--name-only", "--format=", "HEAD").split()
+    assert "SPEC.md" in committed, "the preamble must still commit its own files"
+    assert [p for p in committed if p.startswith(".venv")] == []
+    assert ".venv" not in _git(repo_root, "status", "--porcelain")
+    # The environment is still on disk and still usable. An exclusion that
+    # deleted or moved it would break every verify command in the run.
+    assert (repo_root / ".venv" / "bin" / "python").exists()
+
+
+def test_a_stale_exclude_block_gains_a_later_pattern(repo_root):
+    """The file outlives the run, so the marker cannot be the idle check.
+
+    ``info/exclude`` is in the *target's* ``.git``. A repository the harness
+    ran against before `.venv/` was added carries the three-entry block, and
+    keying on `_EXCLUDE_MARKER` alone would have declared it finished and left
+    every repeat target unprotected. Fails on ``main`` for that reason and not
+    for the tuple's contents.
+    """
+    exclude = repo.artifact_exclude_file(repo_root)
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    exclude.write_text(
+        "scratch/\n"
+        f"{repo._EXCLUDE_MARKER}\n"
+        "# In git's own info/exclude, so this is never committed and your\n"
+        "__pycache__/\n*.pyc\n.pytest_cache/\n",
+        encoding="utf-8",
+    )
+
+    added = repo.ensure_artifact_excludes(repo_root)
+
+    assert added == (".venv/",), "only the missing pattern, not the whole tuple"
+    lines = exclude.read_text(encoding="utf-8").splitlines()
+    assert ".venv/" in lines
+    assert lines.count(repo._EXCLUDE_MARKER) == 1, "one heading, not a second block"
+    assert lines.count("__pycache__/") == 1
+    assert lines[0] == "scratch/", "the operator's own entry is untouched"
+    # And now idle again.
+    assert repo.ensure_artifact_excludes(repo_root) == ()
+
+
 def test_bytecode_exclude_is_a_no_op_outside_a_repository(tmp_path):
     """A root that is not a git repository is answered, not raised at.
 
