@@ -168,6 +168,14 @@ def codex_argv(
         # object, and still not a tool call, so the harness validates the reply
         # against the same schema either way (`structured.synthesize`).
         argv += ["--output-schema", str(output_schema_path)]
+    # The prompt arrives on stdin, and this says so explicitly rather than
+    # relying on it being inferred from the absence of a positional. The two
+    # subcommands document that differently: `codex exec`'s help says the
+    # prompt is read from stdin "if not provided as an argument (or if `-` is
+    # used)", while `codex exec resume`'s says only "If `-` is used, read from
+    # stdin". Passing `-` is the form both of them document, so the resume
+    # path does not depend on an inference only the other one states.
+    argv.append("-")
     return argv
 
 

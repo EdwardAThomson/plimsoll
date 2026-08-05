@@ -635,6 +635,10 @@ def test_codex_argv_matches_the_installed_cli_help():
     # The two positional facts the argv depends on.
     assert "resume" in help_text
     assert "read-only, workspace-write, danger-full-access" in help_text
+    # The prompt arrives on stdin, and the argv says so with `-` rather than
+    # relying on an inference only the non-resume subcommand documents.
+    assert argv[-1] == "-"
+    assert "is used, read from stdin" in help_text or "read from stdin" in help_text
 
 
 def test_backend_control_codex_commit_step_gets_no_write_sandbox():
