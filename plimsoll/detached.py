@@ -56,16 +56,17 @@ import errno
 import fcntl
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
 
-from plimsoll import inhibit, lifecycle, safety
+from plimsoll import inhibit, lifecycle, routes, safety, tiering
 from plimsoll.db import ensure_state_dir, open_db, state_dir
 from plimsoll.events import events_path, read_events
-from plimsoll.executor import DelegateExecutor, select_executor
+from plimsoll.executor import DelegateExecutor, LoopExecutor, select_executor
 from plimsoll.faux_backend import FauxResponse, text_response, tool_call_response
 from plimsoll.turn import Backend
 
@@ -151,6 +152,7 @@ def child_argv(
     script: str | Path | None = None,
     model: str = "faux-1",
     executor: str | None = None,
+    route: str | None = None,
     max_parallel: int = 1,
 ) -> list[str]:
     """The real child entry — absolute paths only (#16b supervisor lesson).
@@ -182,6 +184,8 @@ def child_argv(
         argv += ["--script", str(Path(script).resolve())]
     if executor is not None:
         argv += ["--executor", executor]
+    if route is not None:
+        argv += ["--route", route]
     return argv
 
 
@@ -195,6 +199,7 @@ def start(
     script: str | Path | None = None,
     model: str = "faux-1",
     executor: str | None = None,
+    route: str | None = None,
     max_parallel: int = 1,
     env: dict[str, str] | None = None,
 ) -> int:
@@ -221,7 +226,7 @@ def start(
             raise ValueError("start needs run_id to build the default child argv")
         argv = child_argv(
             root, run_id, state_root=state_root, backend=backend,
-            script=script, model=model, executor=executor,
+            script=script, model=model, executor=executor, route=route,
             # Dropped here for the whole life of the feature. `child_argv`
             # rendered the flag correctly and had a test proving it;
             # `start` took the parameter, ignored it, and defaulted the
@@ -563,6 +568,44 @@ def _build_backend(kind: str, script: str | None, model: str) -> Backend:
     return LiveBackend(model=model)
 
 
+def _recorded_config(conn, run_id: str) -> tuple[str | None, str | None]:
+    """``(run.backend, run.model_tiers)`` for this run, or ``(None, None)``.
+
+    Tolerant of a missing row and of a database older than v26: every unit
+    test that drives the child without inserting a run row must not be made to
+    insert one, and a pre-v26 database truthfully has no tiering. Both are read
+    here rather than passed on argv, which is the difference between them and
+    `--max-parallel` (`cmd_resume`).
+    """
+    try:
+        row = conn.execute(
+            "SELECT backend, model_tiers FROM run WHERE id = ?", (run_id,)
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None, None
+    if row is None:
+        return None, None
+    return row[0], row[1]
+
+
+def _resolve_route(flag: str | None, recorded: str | None):
+    """The route this child runs on: the flag, the run row, then the environment.
+
+    The flag is what `cli.cmd_run` passes for a fresh detach. The row is what a
+    resume has and the flag does not, and it wins over the environment for the
+    reason `cmd_resume` gives about `executor` and `model`: a run whose
+    transport changed between launch and resume has one set of numbers under
+    two configurations. The environment is the last resort, and it is what
+    every pre-route launch used.
+    """
+    if flag is not None:
+        return routes.ROUTES[flag]
+    known = routes.get(recorded)
+    if known is not None:
+        return known
+    return routes.select(os.environ)
+
+
 def _record_executor(conn, run_id: str, executor: str) -> None:
     """Record the executor choice on the run row (core-plan-1b 1b-5).
 
@@ -616,6 +659,15 @@ def main(argv: list[str] | None = None) -> int:
         help="who owns the tool loop (SPEC.md §16); default: 'loop' iff an"
         " API key or OpenRouter route is configured, else 'delegate'",
     )
+    parser.add_argument(
+        "--route",
+        choices=tuple(routes.ROUTES),
+        default=None,
+        help="which transport carries the bytes and who is billed. Absent, the"
+        " child reads `run.backend` off the row it was pointed at, so a"
+        " resumed run cannot change transport by having been launched"
+        " differently.",
+    )
     args = parser.parse_args(argv)
 
     # First line in run.log, before anything that can fail. `-P` decides which
@@ -632,38 +684,42 @@ def main(argv: list[str] | None = None) -> int:
 
     root = Path(args.root)
     state_root = Path(args.state_root) if args.state_root else root
-    executor_kind = args.executor
-    if executor_kind is None:
-        if args.backend == "faux" and args.script is not None:
-            # A scripted faux backend is a configured route: the loop path
-            # runs it without any key, so the environment has no say.
-            executor_kind = "loop"
-        else:
-            executor_kind = select_executor(os.environ)
-    if executor_kind == "delegate":
-        # The delegate owns the loop; no transport backend exists to build,
-        # and run_item never touches ``backend`` when an executor is given.
-        backend = None
-        # --model must reach the delegate: DelegateExecutor() took the field's
-        # default, so a run's model was whatever the CLI happened to be
-        # configured to regardless of what the operator asked for.
-        executor = DelegateExecutor(model=args.model)
-        # Frontier growth is a harness-side model call of PLAN's shape rather
-        # than an item step, so it needs a transport even where the delegate
-        # owns the tool loop. Same class `cli.cmd_run` builds for INTERPRET
-        # and PLAN on this path; without it an open delegate run reaches its
-        # growth boundary with nobody to ask and ends on the checklist it
-        # froze, which is the defect this parameter exists to close.
-        from plimsoll.delegate_backend import DelegateBackend
-
-        planner = DelegateBackend(model=args.model, cwd=root)
-    else:
+    scripted_faux = args.backend == "faux" and args.script is not None
+    conn = open_db(state_root)
+    # Read before anything is built. Both of these are the run's own record of
+    # how it is configured (`cmd_resume`'s rule: a setting on argv only is a
+    # setting a resumed run silently changes), and the transport has to be
+    # built from them rather than from what this process happened to be
+    # launched with.
+    recorded_backend, recorded_tiers = _recorded_config(conn, args.run_id)
+    step_models = tiering.ModelPlan.from_json(args.model, recorded_tiers).as_mapping()
+    route = None if scripted_faux else _resolve_route(args.route, recorded_backend)
+    if route is None:
+        # A scripted faux backend is a configured route in its own right: the
+        # loop path runs it without any key, so neither the environment nor the
+        # run row has a say.
+        executor_kind = args.executor or "loop"
         backend = _build_backend(args.backend, args.script, args.model)
         planner = backend
-        # executor=None: run_item builds the default LoopExecutor — the
-        # pre-seam path, byte-identical (test_executor_protocol.py).
-        executor = None
-    conn = open_db(state_root)
+        executor = (
+            LoopExecutor(backend=backend, model=args.model, step_models=step_models)
+            if step_models
+            else None
+        )
+    else:
+        executor_kind = route.executor_kind
+        # Every route needs a planner backend: growth is a harness-side model
+        # call of PLAN's shape rather than an item step, so it needs a
+        # transport even where a delegate owns the tool loop. Without it an
+        # open delegate run reaches its growth boundary with nobody to ask and
+        # ends on the checklist it froze.
+        planner = routes.build_backend(route, model=args.model, root=root)
+        # `run_item` never touches ``backend`` when an executor is given, and
+        # the delegate has no transport of ours to touch.
+        backend = None if executor_kind == "delegate" else planner
+        executor = routes.build_executor(
+            route, model=args.model, step_models=step_models, backend=backend
+        )
     try:
         _record_executor(conn, args.run_id, executor_kind)
         # Held for exactly the run's duration (1b-10, SPEC §7): a suspended

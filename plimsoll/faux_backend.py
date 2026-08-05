@@ -117,6 +117,17 @@ class FauxBackend:
     model: str = "faux-1"
     calls: list[dict[str, Any]] = field(default_factory=list)
 
+    def with_model(self, model: str) -> FauxBackend:
+        """A view of this backend under another model name (`turn.backend_for_model`).
+
+        Shares the script *and* the call log by reference, deliberately: a
+        tiered run alternates between two views of one scripted backend, and a
+        copy with its own log would restart the script at response one every
+        time the tier changed. Determinism here is the whole value of this
+        class, so the shared list is the correct object, not an oversight.
+        """
+        return FauxBackend(script=self.script, model=model, calls=self.calls)
+
     def complete(
         self,
         messages: list[dict[str, Any]],

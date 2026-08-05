@@ -230,6 +230,50 @@ loop. Added by migration, so on disk it lands last; it reads here beside
 > being one copy rather than by a hand-off that can be forgotten. `cmd_resume`
 > prints it so an operator is told which regime they are resuming under.
 
+> **Amendment, 2026-08-05 (`run.model_tiers`).** The `run` block above stands
+> as written and gains one further column, `model_tiers` (schema v26). Same
+> `ADD COLUMN` shape as `verify_shell` at v20, nullable rather than defaulted:
+>
+> ```sql
+> ALTER TABLE run ADD COLUMN model_tiers TEXT;
+> ```
+>
+> **What it is for.** `run.model` is one model for the whole run, and the calls
+> a run makes are not all the same kind of call. `plimsoll/tiering.py` lets the
+> operator point one step of every item at a cheaper model
+> (`--step-model COMMIT=claude-haiku-4-5`, repeatable); this column holds that
+> policy as a JSON object of `{step: model}` and is the fifth member of the
+> family `executor`, `model`, `verify_shell` and `on_foreign_commit` belong to,
+> for the reason `cli.cmd_resume` gives about all four: a setting a run does
+> not record is a setting nobody can identify afterwards, so two runs stop
+> being comparable and a resumed run silently changes regime.
+>
+> **NULL means no tiering, and `'{}'` is not the same value.** A run whose
+> operator set no tier has no policy; a reader must be able to tell that from
+> one who set a policy that happened to be empty. This is §5's "no ceiling is
+> not a ceiling of infinity" applied to a different column, and
+> `tiering.ModelPlan.to_json` returns `None` rather than `'{}'` for that reason.
+> Every run before v26 has NULL, which is truthful: none of them could tier.
+>
+> **What the column may not contain.** Only `PREPARE` and `COMMIT`.
+> `tiering.refuse_untierable` rejects `INTERPRET`, `PLAN`, growth and `EXECUTE`
+> by name, with the reason, before the run root exists, with the same "nothing
+> created, retype one flag" placement `_ceiling_from_args` has. The first three
+> author the spec, the checklist, every verify and every negative control, and
+> `EXECUTE` writes what gets committed: a cheaper model deciding what counts as
+> proof does not buy a cheaper answer, it buys a cheaper lie, and the receipt
+> still reads as a receipt. `ModelPlan.from_json` filters on the same tuple when
+> reading the column back, so a row edited by hand cannot tier a call the CLI
+> refuses to.
+>
+> **The policy is intent; `step.model` (§3) is observation.** This column says
+> what was asked for. What each step actually ran on is an event, for the same
+> reason `attempt.model_served` exists beside `attempt.model`.
+>
+> **On resume it is read, not re-specified,** exactly as `on_foreign_commit` is,
+> and it is not handed to the detached child on argv: `detached.main` reads it
+> off this row. One copy, inherited by there being nothing else to inherit.
+
 ```sql
 CREATE TABLE item (
   id             TEXT PRIMARY KEY,       -- i_<12 hex>
@@ -1137,6 +1181,37 @@ from "I stopped receiving" is the failure P6 names.
 | `acceptance.baseline` | criterion, command, exit_code, ran, shell, ran_at, output_tail, output_truncated, criterion_id, phase | one acceptance criterion executed at freeze, before any item has done work |
 | `acceptance.amended` | criterion_id, supersedes, criterion, command, superseded_command, justified_by, negative_control, negative_control_exit, replacement_exit, after_run_ended, amended_at | an acceptance criterion the run proved wrong was replaced |
 | `acceptance.rechecked` | criteria, passed, verified, shell, failed, unrunnable, would_be, amendments, rechecked_at | the corrected criteria were executed again; `run.end_reason` is **not** moved by this |
+| `step.model` | step, model_requested, model_served, input_tokens, output_tokens, cost_usd | which model produced one step of one item |
+
+> **Amendment, 2026-08-05 (schema v26).** `step.model` is new and is the row
+> directly above, and it is `attempt.model` / `attempt.model_served`'s
+> intent-versus-observation split moved one level down, for the reason that
+> split was made in v10: a model silently resolving elsewhere must leave a
+> trace in the column whose whole purpose is making runs comparable.
+>
+> Both existing columns are per *attempt*, and an attempt is PREPARE, EXECUTE
+> and COMMIT. Once `plimsoll run --step-model` can point one of those steps at
+> a cheaper model (`plimsoll/tiering.py`), "which model did this attempt use"
+> has more than one true answer and `attempt.model_served` can only hold the
+> comma-separated list of them, which says *that* two models ran and never
+> *which one ran which step*. This event is that missing fact, and without it
+> a tiered run and an untiered one produce bills that cannot be compared,
+> which is the whole reason for offering tiering at all.
+>
+> Emitted once per step by `attempt.ItemAttempt.step_done`, not by the
+> executors. That placement is the point: `step_done` is the one funnel every
+> executor's result already passes through, so an executor added later reports
+> which model ran without anyone remembering to wire it: the failure mode
+> LATER.md calls "unreachable machinery, not broken machinery", arriving at a
+> new call site. `StepResult` carries `step` and `model_requested` to make that
+> possible; both default to blank, and a result naming no step emits nothing,
+> so a caller-supplied `StepResult` in a unit test is not required to.
+>
+> `model_served` is NULL where the route reported no model, never backfilled
+> from intent, on the same rule `attempt.model_served` follows: a guess that
+> agrees with the request erases the only signal a substitution could produce.
+> `cost_usd` is NULL on a subscription route, where the dollars are notional.
+> 0.0 would be a lie, as everywhere else in this schema.
 
 > **Amendment, 2026-08-04 (schema v23, ROADMAP item 6).** `growth.turn` is
 > new and is the row directly above. `plan.consider_growth` makes a real

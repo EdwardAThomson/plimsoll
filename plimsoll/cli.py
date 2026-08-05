@@ -47,10 +47,13 @@ from plimsoll import (
     presets,
     queue,
     repo,
+    routes,
     safety,
+    tiering,
     watcher,
 )
 from plimsoll import environment as env_probe
+from plimsoll import turn as turn_module
 from plimsoll import verify as verify_shell
 from plimsoll.db import open_db
 from plimsoll.events import events_path
@@ -153,7 +156,43 @@ def _commit_preamble(root: Path, run_id: str) -> None:
 # stays literally true on the delegate path — the harness parses the CLI's
 # JSON itself rather than through `claude_cli_interface`, which drops the
 # usage this project exists to record, but the transport is the same one.
+#
+# Kept as the meaning of ``--executor``, which names two of the four routes.
+# `routes.ROUTES` is the authority now, and everything that used to read this
+# dict reads a `routes.Route` instead: the mapping only ever answered "which
+# backend id" and three other questions had to be asked elsewhere (does this
+# route return real tool calls, does it charge in dollars, what model by
+# default), which is how a fourth route would have arrived with a dollar
+# ceiling it cannot measure.
 _BACKEND_ID = {"loop": "api", "delegate": "claude-cli"}
+
+
+def _route_from_args(
+    route_id: str | None, executor_kind: str | None
+) -> routes.Route:
+    """The route this run takes, from ``--route``, ``--executor``, or the env.
+
+    ``--executor`` predates routes and still means what it meant: ``loop`` is
+    Anthropic's API, ``delegate`` is ``claude -p``. Naming both is allowed only
+    where they agree: a run launched as ``--route codex-cli --executor loop``
+    has asked for two incompatible things, and picking one of them silently is
+    how a run comes to record a configuration nobody chose.
+    """
+    if route_id is not None and executor_kind is not None:
+        route = routes.ROUTES[route_id]
+        if route.executor_kind != executor_kind:
+            raise CliError(
+                f"--route {route_id!r} owns its tool loop as {route.executor_kind!r},"
+                f" and --executor {executor_kind!r} says otherwise. Drop one:"
+                " --route is the finer of the two and --executor names only"
+                " 'api' (loop) and 'claude-cli' (delegate)"
+            )
+        return route
+    if route_id is not None:
+        return routes.ROUTES[route_id]
+    if executor_kind is not None:
+        return routes.route_for_executor_kind(executor_kind)
+    return routes.select(os.environ)
 
 
 def _ceiling_from_args(
@@ -210,6 +249,8 @@ def _insert_run_row(
     ceiling_value: float | None = None,
     verify_shell: str | None = None,
     on_foreign_commit: str = bounds.DEFAULT_FOREIGN_COMMIT_POLICY,
+    backend_id: str | None = None,
+    model_tiers: str | None = None,
 ) -> None:
     """The run row at run start, `backend` and `executor` kept distinct.
 
@@ -235,17 +276,24 @@ def _insert_run_row(
     nobody can identify afterwards, so two runs stop being comparable and a
     resumed run silently changes regime. `--max-parallel` is what that costs
     when it is left on argv only (`tests/test_resume_parallel.py`).
+
+    `model_tiers` (schema v26) is the fifth of that family and the newest
+    reason for it: once the steps of one item may run on different models, the
+    only thing that makes two runs' bills comparable is knowing which policy
+    each ran under. NULL means no tiering, which is what every run before v26
+    had. `backend_id` is the route's own id, passed rather than derived,
+    because there are now four routes and only two executor kinds.
     """
     with conn:
         conn.execute(
             "INSERT INTO run (id, prompt, mode, goal, disposition, backend,"
             " model, preset, executor, started_at, ceiling_unit, ceiling_value,"
-            " verify_shell, on_foreign_commit)"
-            " VALUES (?, ?, 'closed', '', 'create', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " verify_shell, on_foreign_commit, model_tiers)"
+            " VALUES (?, ?, 'closed', '', 'create', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 run_id,
                 prompt,
-                _BACKEND_ID[executor_kind],
+                backend_id or _BACKEND_ID[executor_kind],
                 model,
                 preset,
                 executor_kind,
@@ -254,6 +302,7 @@ def _insert_run_row(
                 ceiling_value,
                 verify_shell,
                 on_foreign_commit,
+                model_tiers,
             ),
         )
 
@@ -351,17 +400,23 @@ def _print_criterion_id(entry: dict) -> None:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    executor_kind = args.executor or detached.select_executor(os.environ)
-    model = args.model or (
-        DEFAULT_DELEGATE_MODEL if executor_kind == "delegate" else DEFAULT_LOOP_MODEL
-    )
+    route = _route_from_args(getattr(args, "route", None), args.executor)
+    executor_kind = route.executor_kind
+    model = args.model or route.default_model
+    # Refused here, with nothing created, for the reason the ceiling check
+    # below is: the operator retypes one flag instead of cleaning up after a
+    # run that should never have started. A step that decides what counts as
+    # proof is not tierable at any price (`tiering.UNTIERABLE_CALLS`).
+    try:
+        step_models = tiering.parse_step_model_args(getattr(args, "step_model", None))
+    except tiering.UntierableCall as exc:
+        raise CliError(str(exc)) from exc
+    plan = tiering.ModelPlan(base=model, steps=step_models)
     # Ahead of the directory, the repo and the database: a ceiling this backend
-    # cannot measure is refused with nothing created, so the operator retypes
-    # one flag instead of cleaning up after a run that should never have
-    # started. The backend id follows from the executor kind alone, so the
-    # check needs no database read.
+    # cannot measure is refused with nothing created. The route knows what it
+    # charges in, so the check needs no database read.
     ceiling_unit, ceiling_value = _ceiling_from_args(
-        args.ceiling_unit, args.ceiling_value, _BACKEND_ID[executor_kind]
+        args.ceiling_unit, args.ceiling_value, route.id
     )
     if args.notify_cmd is not None and not args.detach:
         # Refused here rather than ignored there. An attached run has an
@@ -384,22 +439,42 @@ def cmd_run(args: argparse.Namespace) -> int:
     now = int(time.time())
     generated_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    if executor_kind == "delegate":
-        from plimsoll.delegate_backend import DelegateBackend
-
-        # INTERPRET and PLAN validate a tool call, so they need a Backend even
-        # on the delegate path — §16 assumed str -> str was enough and it was
-        # not. This backend exists for exactly those two calls.
-        backend = DelegateBackend(model=model, cwd=root)
-        executor = DelegateExecutor(model=model)
-    else:
-        from plimsoll.live_backend import LiveBackend
-
-        backend = LiveBackend(model=model)
-        executor = None  # run_item builds the default LoopExecutor
+    # INTERPRET, PLAN and growth validate a tool call, so every route needs a
+    # Backend. §16 assumed str -> str was enough on the delegate path and it
+    # was not (LATER.md). `routes.build_backend` is the one constructor; the
+    # executor is `None` on a loop route, where `run_item` builds the default
+    # LoopExecutor over the backend.
+    backend = routes.build_backend(route, model=model, root=root)
+    executor = routes.build_executor(
+        route, model=model, step_models=plan.as_mapping(), backend=backend
+    )
+    if executor is None and plan.as_mapping():
+        # The tier has to reach the transport, not merely the record. On a
+        # loop route that means rebinding the backend per step, which a
+        # backend declares by carrying `with_model`; a backend that does not
+        # would run every step on its own model while the event stream said
+        # otherwise. Checked here, before the run row, for the same reason the
+        # ceiling unit is.
+        for step, tier in plan.as_mapping().items():
+            try:
+                turn_module.backend_for_model(backend, tier)
+            except turn_module.ModelTierUnsupported as exc:
+                raise CliError(
+                    f"--step-model {step}={tier} cannot be honoured on route"
+                    f" {route.id!r}: {exc}"
+                ) from exc
 
     _ensure_repo(root)
-    print(f"run {run_id}  executor={executor_kind}  model={model}\n  {root}", flush=True)
+    tier_note = (
+        "  tiers=" + ",".join(f"{k}:{v}" for k, v in sorted(plan.as_mapping().items()))
+        if plan.as_mapping()
+        else ""
+    )
+    print(
+        f"run {run_id}  route={route.id}  executor={executor_kind}"
+        f"  model={model}{tier_note}\n  {root}",
+        flush=True,
+    )
 
     conn = open_db(root)
     # Before SURVEY, because the window this closes opens here. Everything
@@ -446,6 +521,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             ceiling_value=ceiling_value,
             verify_shell=shell,
             on_foreign_commit=args.on_foreign_commit,
+            backend_id=route.id,
+            model_tiers=plan.to_json(),
         )
 
         interp = interpret(
@@ -580,6 +657,14 @@ def cmd_run(args: argparse.Namespace) -> int:
                 backend="live" if executor_kind == "loop" else "faux",
                 model=model,
                 executor=executor_kind,
+                # The child builds its own transport, so it has to be told
+                # which of the four; ``--backend live|faux`` above predates
+                # routes and cannot say. The tier policy is deliberately *not*
+                # passed: the child reads `run.model_tiers` off the row, so
+                # there is one copy of it and a resumed run inherits it by
+                # there being nothing else to inherit. That is the difference
+                # between this and `--max-parallel`.
+                route=route.id,
                 max_parallel=args.max_parallel,
             )
             print(f"detached, pid {pid}. Follow with: plimsoll progress {root}")
@@ -732,6 +817,19 @@ def _recorded_foreign_policy(run) -> str:
     return recorded or bounds.DEFAULT_FOREIGN_COMMIT_POLICY
 
 
+def _recorded_tiers(run) -> str | None:
+    """The run row's `model_tiers`, for reporting only, tolerant of pre-v26.
+
+    Same shape and same reason as `_recorded_foreign_policy` above: the loop
+    reads the column itself, and a resume of an old run is exactly when a row
+    without this column turns up.
+    """
+    try:
+        return run["model_tiers"]
+    except (KeyError, IndexError):
+        return None
+
+
 def cmd_resume(args: argparse.Namespace) -> int:
     """Restart a detached loop over an existing run's queue.
 
@@ -788,6 +886,12 @@ def cmd_resume(args: argparse.Namespace) -> int:
 
     executor_kind = run["executor"]
     model = run["model"]
+    # Not re-specified and not re-derived: the child reads `run.backend` and
+    # `run.model_tiers` off this row. A resume that picked its route from the
+    # environment would silently move a run between transports, which is the
+    # same class of mistake `--model` and `--executor` are withheld here for.
+    route_id = run["backend"]
+    tiers = tiering.ModelPlan.from_json(model, _recorded_tiers(run)).as_mapping()
     pid = detached.start(
         root,
         run_id=run["id"],
@@ -796,8 +900,14 @@ def cmd_resume(args: argparse.Namespace) -> int:
         executor=executor_kind,
         max_parallel=args.max_parallel,
     )
+    tier_note = (
+        "  tiers=" + ",".join(f"{k}:{v}" for k, v in sorted(tiers.items()))
+        if tiers
+        else ""
+    )
     print(
-        f"resumed {run['id']}  executor={executor_kind}  model={model}"
+        f"resumed {run['id']}  route={route_id}  executor={executor_kind}"
+        f"  model={model}{tier_note}"
         f"  max-parallel={args.max_parallel}"
         f"  on-foreign-commit={_recorded_foreign_policy(run)}\n"
         f"detached, pid {pid}. Follow with: plimsoll progress {root}"
@@ -1290,6 +1400,35 @@ def build_parser() -> argparse.ArgumentParser:
         f" delegate, {DEFAULT_LOOP_MODEL!r} on the loop.",
     )
     run.add_argument("--executor", choices=("loop", "delegate"), default=None)
+    run.add_argument(
+        "--route",
+        choices=tuple(routes.ROUTES),
+        default=None,
+        help="which transport carries the bytes and who is billed. "
+        + "; ".join(f"{r.id}: {r.description}" for r in routes.ROUTES.values())
+        + ". Default: the first route whose credential is in the environment,"
+        " else claude-cli. Finer than --executor, which names only 'api'"
+        " (loop) and 'claude-cli' (delegate); naming both is allowed only"
+        " where they agree.",
+    )
+    run.add_argument(
+        "--step-model",
+        action="append",
+        default=None,
+        metavar="STEP=MODEL",
+        help="run one step of every item on a different model, e.g."
+        " --step-model COMMIT=claude-haiku-4-5. Repeatable. Only"
+        f" {' and '.join(tiering.TIERABLE_STEPS)} are offered, and the refusal"
+        " for everything else is the point rather than an omission: INTERPRET,"
+        " PLAN and growth author the spec, the checklist, every verify and"
+        " every negative control, and EXECUTE writes what gets committed. A"
+        " cheaper model deciding what counts as proof does not buy a cheaper"
+        " answer, it buys a cheaper lie. PREPARE writes a note that nothing"
+        " commits and the verify catches, and COMMIT summarises an"
+        " already-staged diff with no tools at all, after the receipt gate has"
+        " passed. The policy is recorded on the run row and each step's actual"
+        " model in a step.model event, so two runs stay comparable.",
+    )
     run.add_argument(
         "--max-parallel",
         type=int,

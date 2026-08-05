@@ -51,7 +51,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from plimsoll import blocked, detached, safety
+from plimsoll import blocked, detached, safety, tiering
 from plimsoll.db import db_path, open_db
 from plimsoll.events import events_path
 from plimsoll.executor import DELEGATE_STEP_TIMEOUT_S
@@ -207,6 +207,41 @@ def run_executor(run: sqlite3.Row) -> str:
     except (IndexError, KeyError):
         return "loop"
     return value or "loop"
+
+
+def route_line(run: sqlite3.Row) -> str:
+    """Which route carried the bytes, on what model, under which tier policy.
+
+    Two runs of the same prompt are only comparable if a reader can see what
+    each one paid for, and there are now four routes and a per-step model
+    policy. The run row records all of it and, until this line existed, nothing
+    put any of it in front of the operator: the "unreachable machinery" failure
+    LATER.md records, arriving at a new column. `step.model` carries what each
+    step *actually* ran on; this is the intent, which is what a reader wants
+    before the run has produced any steps at all.
+
+    Read defensively for the same reason `run_executor` is: a row from a
+    database predating a column, or one a caller assembled, must not crash the
+    monitor.
+    """
+
+    def field(name: str, default: str = "") -> str:
+        try:
+            return run[name] or default
+        except (IndexError, KeyError):
+            return default
+
+    parts = [
+        f"  route: {field('backend', 'unknown')}",
+        f"executor {run_executor(run)}",
+        f"model {field('model', 'unknown')}",
+    ]
+    tiers = tiering.ModelPlan.from_json(field("model", ""), field("model_tiers") or None)
+    overrides = tiers.as_mapping()
+    if overrides:
+        listed = ", ".join(f"{step} on {model}" for step, model in sorted(overrides.items()))
+        parts.append(f"tiered: {listed}")
+    return ", ".join(parts)
 
 
 def heartbeat_ttl(run: sqlite3.Row) -> int:
@@ -796,6 +831,7 @@ def _header(
     lines = [f"RUN {run['id']}  ({run['mode']} run)"]
     age = _fmt_duration(now - run["started_at"])
     lines.append(f"  started {_fmt_ts(run['started_at'])}, {age} ago")
+    lines.append(route_line(run))
     if run["ended_at"] is not None:
         lines.append(f"  ended {_fmt_ts(run['ended_at'])} ({run['end_reason']})")
         lines += _freeze_pass_lines(conn, run["id"], full)

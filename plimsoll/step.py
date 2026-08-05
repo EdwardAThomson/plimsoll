@@ -66,6 +66,22 @@ class StepResult:
     transport_retries: int  # backoffs survived — never item attempts (§4)
     usages: tuple[Usage, ...]
     ladder: tuple[LadderRecord, ...] = ()  # rungs 2–4 taken (1b-14)
+    # Which step this was, carried on the result rather than remembered by the
+    # caller. `attempt.step_done` needs it to emit `step.model` (schema v26),
+    # and every executor already knows it: the payload names it. Putting it
+    # here rather than adding a parameter to `step_done` means an executor
+    # added later reports which step it ran without anyone having to wire a
+    # second argument through, which is the failure mode LATER.md calls
+    # "unreachable machinery" arriving at a new call site.
+    # Defaults to "" so every existing construction of this type is unchanged;
+    # a blank step means "not reported", never a step named "".
+    step: str = ""
+    # What the executor *asked* this step to run on, which under tiering is
+    # not the run's model. Kept beside the step for the same reason: the
+    # executor is the only object that knows, and `Usage.model` is the other
+    # half of the pair (what answered). Blank falls back to the attempt's
+    # configured model, which is what every pre-tiering run used.
+    model_requested: str = ""
 
 
 # The user-role splice that stands in for a condensed span. A marker, not a
@@ -275,6 +291,8 @@ def run_step(
             transport_retries=transport_retries,
             usages=tuple(turn.usages),
             ladder=tuple(ladder),
+            step=payload.step,
+            model_requested=model,
         )
 
     def autosubmit(reason: str) -> StepResult:

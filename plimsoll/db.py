@@ -28,7 +28,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 25
+SCHEMA_VERSION = 26
 
 STATE_DIR = ".plimsoll"
 # Run roots created before the tool was named carry `.harness/`. They are read
@@ -307,6 +307,20 @@ EVENT_TYPES: tuple[str, ...] = (
     # rule 3's negative control. Recorded, never a refusal: on an `adopt` or
     # `extend` run passing at freeze is the ordinary case.
     "acceptance.baseline",
+    # v26. Which model produced which step. `attempt.model` is what the run
+    # asked for and `attempt.model_served` is what answered, and both are per
+    # *attempt*: an attempt is PREPARE, EXECUTE and COMMIT, and once those may
+    # run on different tiers (`tiering.py`) "which model did this attempt use"
+    # has three answers and the column can only hold the list of them. This is
+    # the per-step fact underneath that list, so a reader comparing two runs
+    # can see that one of them put COMMIT on haiku and where the difference in
+    # the bill came from. Emitted once per step by `attempt.ItemAttempt.step_done`,
+    # so every executor reports it, including one added later, which is the
+    # part a per-executor emission would get wrong. Carries
+    # `{step, model_requested, model_served, input_tokens, output_tokens,
+    # cost_usd}`; `model_served` is NULL where the route reported none, never
+    # backfilled from intent, on the same rule `attempt.model_served` follows.
+    "step.model",
 )
 
 _EVENT_TYPE_SQL = ", ".join(f"'{t}'" for t in EVENT_TYPES)
@@ -1069,6 +1083,33 @@ ALTER TABLE run ADD COLUMN on_foreign_commit TEXT NOT NULL DEFAULT 'record'
   CHECK (on_foreign_commit IN ('record', 'refuse'));
 """
 
+# Schema v26: which model the operator asked for, per step, and which one
+# answered.
+#
+# Two halves of one change, and they are the intent/observation split v10 made
+# for `attempt.model`/`attempt.model_served`, one level down. The column is the
+# *policy*: `run.model_tiers` holds `{"COMMIT": "claude-haiku-4-5"}` or NULL,
+# and it is on the run row rather than on argv for the reason `cmd_resume`
+# gives about `executor`, `model` and `verify_shell`: a setting the run does
+# not record is a setting nobody can identify afterwards, so two runs stop
+# being comparable and a resumed run silently changes regime. The event is the
+# *observation*: `step.model` per step, carrying what was asked for and what
+# the route reported.
+#
+# NULL, not '{}', for a run with no tiering: an operator who set none has no
+# policy, and a reader must be able to tell that from one who set an empty one.
+# The same rule §5's ceiling columns follow.
+#
+# ADD COLUMN plus v8's event rebuild, because the registry admits a new type
+# and the CHECK is baked into the event table. No trigger fires on `run` and
+# none reads the event table's CHECK, so this is the ordinary shape.
+_DDL_V26 = (
+    _DDL_V8
+    + """
+ALTER TABLE run ADD COLUMN model_tiers TEXT;
+"""
+)
+
 _MIGRATIONS: dict[int, str] = {
     1: _DDL_V1,
     2: _DDL_V2,
@@ -1095,6 +1136,7 @@ _MIGRATIONS: dict[int, str] = {
     23: _DDL_V23,
     24: _DDL_V24,
     25: _DDL_V25,
+    26: _DDL_V26,
 }
 
 TABLES = (
