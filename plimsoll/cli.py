@@ -817,17 +817,21 @@ def _recorded_foreign_policy(run) -> str:
     return recorded or bounds.DEFAULT_FOREIGN_COMMIT_POLICY
 
 
-def _recorded_tiers(run) -> str | None:
-    """The run row's `model_tiers`, for reporting only, tolerant of pre-v26.
+def _recorded_field(run, name: str, default: str | None = None) -> str | None:
+    """One run-row column, for reporting only, tolerant of a row that lacks it.
 
-    Same shape and same reason as `_recorded_foreign_policy` above: the loop
-    reads the column itself, and a resume of an old run is exactly when a row
-    without this column turns up.
+    Same shape and same reason as `_recorded_foreign_policy` above, generalised
+    because there are now two of these. A row from a database predating the
+    column, and a row a caller assembled to drive one function, must not turn
+    a *report* into a crash: `cmd_resume`'s job is to restart a run, and it now
+    tells the operator four things about the regime it is restarting under.
+    Every one of those reads has to survive a row that is missing one of them,
+    or a run that could otherwise be resumed cannot be.
     """
     try:
-        return run["model_tiers"]
+        return run[name] or default
     except (KeyError, IndexError):
-        return None
+        return default
 
 
 def cmd_resume(args: argparse.Namespace) -> int:
@@ -890,8 +894,10 @@ def cmd_resume(args: argparse.Namespace) -> int:
     # `run.model_tiers` off this row. A resume that picked its route from the
     # environment would silently move a run between transports, which is the
     # same class of mistake `--model` and `--executor` are withheld here for.
-    route_id = run["backend"]
-    tiers = tiering.ModelPlan.from_json(model, _recorded_tiers(run)).as_mapping()
+    route_id = _recorded_field(run, "backend", "unknown")
+    tiers = tiering.ModelPlan.from_json(
+        model, _recorded_field(run, "model_tiers")
+    ).as_mapping()
     pid = detached.start(
         root,
         run_id=run["id"],

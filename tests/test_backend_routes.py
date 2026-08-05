@@ -959,6 +959,31 @@ class TestTheFrontDoor:
         assert "Drop one" in capsys.readouterr().err
 
 
+def test_backend_control_a_report_only_read_never_stops_a_resume():
+    """`cmd_resume` reports four things about the regime; none may crash it.
+
+    A row from a database predating a column, and a row a test assembled to
+    drive one function, both turn up here: `test_commit_integrity` and
+    `test_resume_parallel` build a `run` table with four columns. Reading the
+    new `backend` and `model_tiers` off such a row directly raised `KeyError`
+    and made a resumable run unresumable, which is a *report* breaking the
+    thing it reports on.
+    """
+    import sqlite3 as _sqlite3
+
+    from plimsoll.cli import _recorded_field
+
+    conn = _sqlite3.connect(":memory:")
+    conn.row_factory = _sqlite3.Row
+    conn.execute("CREATE TABLE run (id TEXT, model TEXT)")
+    conn.execute("INSERT INTO run VALUES ('r_1', 'opus')")
+    row = conn.execute("SELECT * FROM run").fetchone()
+    assert _recorded_field(row, "backend", "unknown") == "unknown"
+    assert _recorded_field(row, "model_tiers") is None
+    assert _recorded_field(row, "model") == "opus"
+    conn.close()
+
+
 def test_the_detached_child_resolves_its_route_most_specific_source_first():
     """`--route`, then the run row, then `--executor`, then the environment.
 
