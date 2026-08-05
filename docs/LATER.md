@@ -867,6 +867,53 @@ spec change and was not that fix's to make.
 > that is not a verify command, indistinguishable from bytecode by anything
 > the harness can measure. Judged the right trade in the same commit.
 
+> **And closed a second time, one level down, 2026-08-05 at `9847e75`.** The
+> window fix above made the *receipt* survivable and left the bytecode in the
+> tree, which is how `r_96187080b710` came to deliver eight `.pyc` files, lose
+> 4.9 minutes and $1.66 to a landing patch that could not apply against a
+> sibling's regenerated `.pyc`, and raise four `scope.exceeded` events every one
+> of which named a `.pyc` path. `repo.ensure_artifact_excludes` writes
+> `__pycache__/`, `*.pyc` and `.pytest_cache/` into the run root's
+> `.git/info/exclude`, which is repository-local and never committed, so they
+> are outside every `git add` the harness makes: the staging, the throwaway
+> index `receipts.worktree_sha` hashes, and the one `repo.content_tree` builds
+> the landing patch from. The directory-grant case is closed by that rather
+> than by anything in `_verify_artifacts`, which cannot reach it and was never
+> going to.
+>
+> One of the candidate fixes was `PYTHONDONTWRITEBYTECODE=1`, and the objection
+> recorded against it elsewhere is wrong on the facts: `compileall` does not
+> consult that variable, writes the `.pyc` regardless, and still exits non-zero
+> on a source file that will not parse, so `r_bf597934b31e`'s verify would have
+> kept working. Verified directly on 2026-08-05. It was refused for a different
+> reason, which is that suppression cannot reach a `__pycache__` that was
+> already on disk when an `adopt` run started.
+
+## The bytecode exclusion covers Python and nothing else
+
+Filed 2026-08-05 with the fix that made it true. `repo.DERIVED_ARTEFACT_PATTERNS`
+is `__pycache__/`, `*.pyc` and `.pytest_cache/`, and the mechanism around it
+(`.git/info/exclude`, written once per run root, shared by the linked work
+worktrees) is language-neutral. The list is not. A Node target's verify runs
+`npm install` or `npx jest` and leaves `node_modules/` and `.jest-cache/`; a
+Rust target's leaves `target/`, which on a release build is hundreds of
+megabytes. Both reach the item's commit by exactly the route the `.pyc` files
+took, and `node_modules/` is the worse case by orders of magnitude:
+`r_96187080b710` shipped 8 files, an npm install ships tens of thousands, and a
+landing patch across those is not a failure anyone wants to watch.
+
+Nothing was shipped for either, on purpose. Neither has been observed on a run,
+`target/` is a name a non-Rust project may legitimately use for its own sources,
+and a list padded with untested entries would make the fix read as finished. The
+extension point is one tuple with a docstring saying what it covers; the cost of
+being wrong is a run that ships it once, which is how the Python entries were
+earned.
+
+A second residual, smaller: an item whose declared deliverable *is* a `.pyc`
+cannot commit it. No per-item override was built, because a directory grant such
+as `filters/` covers `filters/__pycache__/*.pyc`, so honouring declared scope
+over the exclusion would re-open `r_bb72cd6e0801`.
+
 ## `scope.exceeded` fires on almost every item, for a file the harness wrote
 
 Found 2026-08-04 while watching run `r_43aca2c63ab3`, and visible in every

@@ -148,6 +148,22 @@ does not.
 This project has shipped five instruments that lied and fixed each one
 afterwards. These are the two known remaining.
 
+> **Three more, 2026-08-05 (`r_96187080b710`), all fixed.** The count above
+> stands as it was written; this is what has happened since. The conflict path
+> extractor stored a sentence where a filename belongs: git's binary refusal has
+> no colon after `error: `, `[^:]` matches a newline, and the capture ran into
+> the next line, which was the line that named the file plainly. The shapes are
+> now read off git (a scratch repository across text, binary, add, modify,
+> delete, mode, symlink, corrupt patch, colon-in-path; cross-checked against the
+> format strings in the binary) and an unknown shape now yields nothing rather
+> than a confident sentence. The discard count counted `_verify_artifacts`
+> calls, not files, and the comment at the site asserted the failing invariant
+> as if it held. `passed_at_freeze` was recorded and rendered only in a
+> terminal, and only on an *unverified* ending, so the shape it qualifies most,
+> a verified ending resting on a vacuous criterion, printed nothing anywhere;
+> it now renders under the verdict in `progress`. That makes eight shipped and
+> fixed.
+
 ## 5. Suite health
 
 **Kind:** build.
