@@ -949,6 +949,47 @@ model returns native `tool_calls` at all need
 `usage.cost` fails that smoke rather than warning, because the dollar ceiling is
 that route's only bound.
 
+> **Discharged 2026-08-05 on a second machine, and it cost three fixes
+> (`d6c7d6f`).** Both smokes now pass. Every one of the three breaks was
+> invisible to a fixture: `gpt-5.1-codex` is no longer served over a ChatGPT
+> subscription, so the route's default model moved to `gpt-5.5`; OpenAI's
+> structured-output validation now rejects an object schema without
+> `additionalProperties: false` or an array schema without `items` as a 400
+> before the turn starts, so `CodexBackend.complete` rewrites every tool schema
+> before sending it; and on a host that blocks unprivileged user namespaces
+> (Ubuntu's `kernel.apparmor_restrict_unprivileged_userns`), codex's bundled
+> `bwrap` cannot start under `-s workspace-write` at all, so `CodexExecutor`
+> detects that and falls back to a pre-mapped namespace with a narrower
+> envelope, applied only where the stronger one cannot run and only to
+> workspace-write steps. That is the whole argument for keeping the smokes:
+> recorded fixtures pin the shapes the harness sends, and nothing about a
+> vendor's live validation, model catalogue or sandbox interaction.
+
+## A step can install into the harness's own environment, and nothing records it
+
+Found 2026-08-05 on `r_4ee74497d0f8`, watching rather than reasoning. The run
+was launched from a deliberately pinned harness worktree with its own venv, so
+that merges to `main` could not change the code under a live run. Mid-run a
+delegate's shell ran `pip install`, and `pytest`, `pluggy`, `iniconfig`,
+`packaging` and `pygments` appeared in that venv's `site-packages`. The
+acceptance baseline had reported `No module named pytest` and every verify
+command named that interpreter, so the agent installed what its verifies needed.
+
+Not a defect in the wall: the run root is what the harness protects, and the
+venv is outside it. It is a hole in what the pin was *for*. The pin protects the
+code a run executes and does not protect the environment around it, and a run
+whose verify commands name an interpreter outside the run root can reach that
+interpreter. Nothing refuses the reach and nothing records that it happened, so
+an operator reading the run afterwards cannot tell that the harness's own
+environment changed underneath it.
+
+What would close it is not obvious and is deliberately not attempted here.
+Refusing writes outside the run root would need a sandbox the delegate path
+does not have (SPEC §16 concedes the tool loop), and the honest cheap mitigation
+is operator-side: give the target its own interpreter and name that one in the
+prompt, so no verify has a reason to reach out. Recording it is the smaller and
+more tractable half.
+
 ## The bytecode exclusion covers Python and nothing else
 
 Filed 2026-08-05 with the fix that made it true. `repo.DERIVED_ARTEFACT_PATTERNS`

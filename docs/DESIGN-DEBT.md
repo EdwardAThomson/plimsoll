@@ -1984,3 +1984,24 @@ Item 3 costs nothing to decide and is worth more than either. It is also the
 only one of the three that this addendum's single source pushed to the surface,
 and it was found by grepping for callers rather than by reading the skill, which
 is the right level of credit to give a one-source axis.
+
+---
+
+## `repomap._NOT_CODE_SUFFIXES` is a language list in the module that refuses language lists
+
+Filed 2026-08-05, alongside the fix that introduced it.
+
+`repomap.py`'s premise is that the standard library parses Python and nothing
+else, and that everything else in the tree reaches the map as a path and a size
+with no claim to have been understood. The suffix set breaks that premise once,
+for one sentence: whether a tree with no Python is a tree whose code the map
+cannot read, or a tree with no code in it at all. Both sentences are true
+somewhere and the wrong one is actively misleading, which is why the
+distinction is worth making.
+
+It is arranged to fail safe, since membership is what *downgrades* the warning,
+so an unknown suffix and a file with no suffix both keep it. It decides no
+ranking and no selection. It is still the second place in this codebase carrying
+a hand-maintained list of what a language looks like, alongside
+`repo.DERIVED_ARTEFACT_PATTERNS`, and it will go stale. If a third appears they
+should become one table with one owner rather than three that quietly disagree.
