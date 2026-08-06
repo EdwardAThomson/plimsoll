@@ -439,20 +439,38 @@ def rewind_head(root: Path, to: str | None) -> None:
 # module, which is a deliverable, and the pattern that is one keystroke wider
 # would take it.
 #
+# ``.venv/`` (added 2026-08-05, run ``r_82a8ccd47e77``). Not a cache of a
+# committed file, which is what the rest of this list is, and it is here on a
+# stronger fact than the ones above: it is not the run's to deliver at all. That
+# run's target carried an operator-provided interpreter, pinned in the prompt as
+# the one thing every verify was to use, and the preamble's ``git add -A`` would
+# have taken 52 MB of it into the first commit before any item ran. It was
+# excluded by hand to get the run started, which is the manual step this closes.
+# The run's own frozen criteria said the same thing twice over: one required
+# ``.gitignore`` to cover ``.venv/`` and none to be tracked, another scanned for
+# binary assets "anywhere in the repository outside ``.venv/``". A directory the
+# goal itself defines as outside the tree is not a deliverable under any item's
+# scope. Exact name only: ``venv/``, ``env/`` and ``.tox/`` are the same kind of
+# thing and none of them has been observed, so none of them is here.
+#
 # **What this covers is Python.** ``r_96187080b710`` committed eight ``.pyc``
 # files and ``r_b03a05f4933d``/``r_bb72cd6e0801`` each lost a run to the same
 # bytecode moving the tree; ``.pytest_cache/`` was on disk in the first of those
 # targets and reaches the commit by the same route on any run whose verify
 # happens to end after it appears. A Node target's ``node_modules/`` and a Rust
-# target's ``target/`` are the same hole and are **not** closed here: neither
-# has been observed on a run, ``target/`` is not safely excludable by name, and
-# a list padded with entries nobody has tested would make this read as finished
-# when it is not. Extend here when a run produces the evidence, and nowhere
-# else. This tuple is the one enforcement point.
+# target's ``target/`` are the same hole and are **still not** closed here.
+# ``.venv/`` earned its place by costing something on a real run; that argument
+# transfers to ``node_modules/`` the day a Node run pays the same price and not
+# before, and it has never been observed on one. ``target/`` is not safely
+# excludable by name in any case. A list padded with entries nobody has tested
+# would make this read as finished when it is not. Extend here when a run
+# produces the evidence, and nowhere else. This tuple is the one enforcement
+# point.
 DERIVED_ARTEFACT_PATTERNS = (
     "__pycache__/",
     "*.pyc",
     ".pytest_cache/",
+    ".venv/",
 )
 
 # First line of the block `ensure_artifact_excludes` writes, and how it knows on
@@ -466,18 +484,35 @@ DERIVED_ARTEFACT_PATTERNS = (
 # a run that silently proceeded without it would ship the bytecode again.
 _EXCLUDE_MARKER = "# plimsoll: derived artefacts, excluded repository-locally."
 
-_EXCLUDE_BLOCK = "\n".join(
-    (
+def _exclude_block(patterns: tuple[str, ...], *, marker: bool = True) -> str:
+    """The block written into ``info/exclude``, carrying ``patterns``.
+
+    A function rather than a constant because of what happens when
+    ``DERIVED_ARTEFACT_PATTERNS`` grows. The file is in the *target's* ``.git``
+    and outlives the run that wrote it, so a repository the harness has already
+    touched carries whatever the tuple said that day and, under the old
+    marker-only check, would never have been offered a later entry. ``.venv/``
+    is the first entry added since the block shipped and would have been the
+    first to be silently withheld from every repeat target.
+
+    The heading is written once. A later call that finds the marker already
+    there appends only the patterns missing from the file, unheaded, so the
+    file gains a line rather than a second copy of the explanation.
+    """
+    heading = (
         "",
         _EXCLUDE_MARKER,
         "# In git's own info/exclude, so this is never committed and your",
         "# .gitignore is untouched. Without it the harness's own verify commands",
         "# regenerate bytecode and `git add -A` ships it in the item's commit",
-        "# (runs r_b03a05f4933d, r_bb72cd6e0801, r_96187080b710).",
-        *DERIVED_ARTEFACT_PATTERNS,
-        "",
+        "# (runs r_b03a05f4933d, r_bb72cd6e0801, r_96187080b710), and a target's",
+        "# operator-provided .venv/ reaches the preamble commit (r_82a8ccd47e77).",
     )
-)
+    body = (*heading, *patterns, "") if marker else ("", *patterns, "")
+    return "\n".join(body)
+
+
+_EXCLUDE_BLOCK = _exclude_block(DERIVED_ARTEFACT_PATTERNS)
 
 
 def artifact_exclude_file(root: Path) -> Path | None:
@@ -586,8 +621,17 @@ def ensure_artifact_excludes(root: Path) -> tuple[str, ...]:
 
     **Append-only, inside one marked block, written once.** The file may already
     hold the operator's own excludes and those are never rewritten, reordered or
-    read for meaning; the block goes on the end, and a second call finds
-    `_EXCLUDE_MARKER` and does nothing at all.
+    read for meaning; the block goes on the end, and a second call over an
+    unchanged `DERIVED_ARTEFACT_PATTERNS` does nothing at all.
+
+    The idle check is *per pattern*, not on `_EXCLUDE_MARKER` alone, and the
+    difference only shows the day the tuple grows. This file lives in the
+    target's ``.git`` and outlives the run that wrote it, so a repository the
+    harness has run against before carries the block as it stood then; keying
+    on the marker would have declared that file finished and withheld every
+    later entry from exactly the repeat targets that had already proved they
+    generate the artefact. A pattern already present as a whole line, whether
+    this wrote it or the operator did, is left alone.
 
     **What this does not do.** It does not untrack a ``.pyc`` a target already
     committed. An ignore rule has no effect on a tracked path, and untracking
@@ -605,20 +649,22 @@ def ensure_artifact_excludes(root: Path) -> tuple[str, ...]:
         existing = target.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         existing = ""
-    if _EXCLUDE_MARKER in existing.splitlines():
+    lines = existing.splitlines()
+    missing = tuple(p for p in DERIVED_ARTEFACT_PATTERNS if p not in lines)
+    if not missing:
         return ()
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("a", encoding="utf-8") as handle:
             if existing and not existing.endswith("\n"):
                 handle.write("\n")
-            handle.write(_EXCLUDE_BLOCK)
+            handle.write(_exclude_block(missing, marker=_EXCLUDE_MARKER not in lines))
     except OSError:
         # A repository whose `.git` we cannot write is one the operator has
         # locked down on purpose. The run still works; it commits bytecode, as
         # it did before this existed.
         return ()
-    return DERIVED_ARTEFACT_PATTERNS
+    return missing
 
 
 def content_tree(root: Path) -> str:

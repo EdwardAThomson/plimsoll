@@ -729,6 +729,11 @@ class AcceptanceVerdict:
     # nothing already true. See `freeze_baseline` for what it does and does not
     # prove.
     passed_at_freeze: tuple[str, ...] = ()
+    # Criterion ids this verdict does not count, either way (2026-08-05). Set by
+    # `lifecycle.discount_vacuous`, which owns the rule and is the only place
+    # the run's disposition is read; empty here so that a verdict built by hand
+    # counts everything, which is what every test that predates this expects.
+    vacuous: tuple[str, ...] = ()
 
     @property
     def known(self) -> bool:
@@ -738,19 +743,49 @@ class AcceptanceVerdict:
         without INTERPRET (the tests do this constantly). INTERPRET refuses an
         interpretation with no commanded criterion, so a real run started after
         v21 always has some.
+
+        Deliberately about ``results`` and not ``counted``: "this run recorded
+        no criteria" and "this run's criteria all turned out to attest to
+        nothing" are different facts and are answered differently below. The
+        first falls back to ``mode``; the second must not.
         """
         return bool(self.results)
 
     @property
-    def verified(self) -> bool:
-        """Every criterion executed and exited 0.
+    def counted(self) -> tuple[AcceptanceRun, ...]:
+        """The criteria this verdict is made of, vacuous ones removed.
 
-        Vacuously true with no criteria, which is why callers ask ``known``
-        first. A criterion that could not be attempted is not a pass: nothing
-        was proved by it, and the point of this whole path is that an
-        unproved goal is not a verified one.
+        Every result is still recorded, streamed and rendered. This is only
+        which of them the numerator, the denominator and the verdict are built
+        from.
         """
-        return all(result.passed for result in self.results)
+        return tuple(r for r in self.results if r.criterion_id not in self.vacuous)
+
+    @property
+    def judgeable(self) -> bool:
+        """Is there anything left to judge?
+
+        False when a run recorded criteria and every one of them dropped out.
+        """
+        return bool(self.counted)
+
+    @property
+    def verified(self) -> bool:
+        """Every counted criterion executed and exited 0.
+
+        Vacuously true with no criteria at all, which is why callers ask
+        ``known`` first. A criterion that could not be attempted is not a pass:
+        nothing was proved by it, and the point of this whole path is that an
+        unproved goal is not a verified one.
+
+        **Not vacuously true when every criterion was discounted.** That run
+        had criteria, ran them, and is left with nothing that says anything
+        about what it built; reporting success there would be the defect this
+        whole mechanism exists to name, arrived at by a different road.
+        """
+        if self.known and not self.judgeable:
+            return False
+        return all(result.passed for result in self.counted)
 
     def summary(self) -> dict:
         """The `run.ended` payload's ``acceptance`` key.
@@ -759,12 +794,20 @@ class AcceptanceVerdict:
         named in full. Passing criteria are counted and not listed: they are
         the boring case and the stream already has one ``acceptance.ran`` per
         criterion for anyone who wants them all.
+
+        ``criteria`` and ``passed`` are the *counted* ones (2026-08-05), so a
+        discounted criterion leaves both sides of the fraction rather than
+        inflating them equally. It is named in full under ``vacuous``, which
+        appears only when there is one, and the recorded total is therefore
+        ``criteria + len(vacuous)`` rather than a fourth number to keep in step.
         """
-        failed = [r for r in self.results if r.ran and not r.passed]
-        unrunnable = [r for r in self.results if not r.ran]
+        counted = self.counted
+        failed = [r for r in counted if r.ran and not r.passed]
+        unrunnable = [r for r in counted if not r.ran]
+        vacuous = [r for r in self.results if r.criterion_id in self.vacuous]
         summary = {
-            "criteria": len(self.results),
-            "passed": sum(1 for r in self.results if r.passed),
+            "criteria": len(counted),
+            "passed": sum(1 for r in counted if r.passed),
             "verified": self.verified if self.known else None,
             "shell": self.shell,
             "failed": [
@@ -790,6 +833,20 @@ class AcceptanceVerdict:
                 for r in unrunnable
             ],
         }
+        if vacuous:
+            # Named in full, not counted by id: this is the bucket a reader
+            # goes to when the denominator is smaller than the number of
+            # criteria the run froze, and "which six" is the question they
+            # have. `criterion_id` because `amend-acceptance` is what a reader
+            # who thinks the criterion was worth keeping will want next.
+            summary["vacuous"] = [
+                {
+                    "criterion": r.criterion,
+                    "command": r.command,
+                    "criterion_id": r.criterion_id,
+                }
+                for r in vacuous
+            ]
         if self.passed_at_freeze:
             # Only when there is something to say. A key that is `[]` on every
             # healthy run is a key readers learn to skip.
@@ -1153,8 +1210,12 @@ def recheck_acceptance(
     # module, so the reverse edge at import time would close a cycle. The
     # verdict rule is `goal_verdict`'s and is not restated here, because two
     # copies of it would be two answers to "what would this run have earned".
-    from plimsoll.lifecycle import goal_verdict
+    # `discount_vacuous` is the same import for the same reason, and applies
+    # here for the same reason again: a recheck that counted what the ending
+    # discounted would answer that question differently from the ending.
+    from plimsoll.lifecycle import discount_vacuous, goal_verdict
 
+    verdict = discount_vacuous(conn, run_id, verdict)
     mode = conn.execute("SELECT mode FROM run WHERE id = ?", (run_id,)).fetchone()[0]
     append_event(
         conn,

@@ -760,6 +760,20 @@ def _freeze_pass_lines(
     the count and twelve in evidence, and the count is what an operator
     reads.
 
+    That last sentence was the whole of what this rendered, and it was not
+    enough: `r_82a8ccd47e77` printed the qualification under 22 of 22 and the
+    22 stood. On a ``create`` run those criteria now leave the count as well
+    (`lifecycle.discount_vacuous`), and this says which way round it went. Two
+    renderings, driven by the ending's own payload:
+
+    - ``vacuous`` present: they were discounted, the denominator is smaller
+      than the number of criteria the run froze, and this is where a reader
+      finds out why the two numbers differ.
+    - ``vacuous`` absent, ``passed_at_freeze`` present: an ``adopt`` or
+      ``extend`` run, where passing at freeze is the ordinary case against a
+      tree that already held work. Nothing was discounted and the wording does
+      not claim it was; the footnote is what it always was.
+
     The freeze baseline shipped saying this twice at the terminal and not
     once in a rendering: `cli.cmd_run` prints the baseline's own count at
     freeze, half an hour before the verdict and on the near side of
@@ -783,8 +797,9 @@ def _freeze_pass_lines(
         (run_id,),
     ).fetchone()
     acceptance = (json.loads(row[0]).get("acceptance") or {}) if row else {}
+    vacuous = acceptance.get("vacuous") or ()
     passed_at_freeze = acceptance.get("passed_at_freeze") or ()
-    if not passed_at_freeze:
+    if not vacuous and not passed_at_freeze:
         # Silent on the healthy run and on every run frozen before schema v24,
         # which had no baseline pass to record.
         return []
@@ -796,15 +811,37 @@ def _freeze_pass_lines(
     ):
         entry = json.loads(data)
         criteria[entry.get("criterion_id")] = entry.get("criterion") or ""
-    total = acceptance.get("criteria")
-    lines = _wrap(
-        f"{len(passed_at_freeze)} of {total} acceptance criteria also passed at"
-        " freeze, before any item ran, so they attest to nothing this run"
-        " built:",
-        "    ",
-    )
-    for criterion_id in passed_at_freeze:
-        text = criteria.get(criterion_id) or "(criterion text not recorded)"
+    counted = acceptance.get("criteria") or 0
+    if vacuous:
+        # The recorded total is the two added, and it is said that way round
+        # rather than carried as a fourth number: "6 of 22 left, 16 judged"
+        # is the sentence, and a reader who checks the arithmetic can.
+        named = [(e.get("criterion_id"), e.get("criterion") or "") for e in vacuous]
+        head = (
+            f"{len(named)} of {counted + len(named)} acceptance criteria passed"
+            " at freeze, before any item ran, so they attest to nothing this run"
+            f" built and are not counted: the verdict is the other {counted}."
+        )
+        if not counted:
+            head = (
+                f"all {len(named)} acceptance criteria passed at freeze, before"
+                " any item ran, so none of them attests to anything this run"
+                " built and there is nothing left to judge:"
+            )
+    else:
+        named = [
+            (cid, criteria.get(cid) or "(criterion text not recorded)")
+            for cid in passed_at_freeze
+        ]
+        head = (
+            f"{len(named)} of {counted} acceptance criteria also passed at"
+            " freeze, against the tree this run was pointed at rather than"
+            " what it built; on this disposition that is ordinary and they"
+            " are counted:"
+        )
+    lines = _wrap(head, "    ")
+    for criterion_id, text in named:
+        text = text or criteria.get(criterion_id) or "(criterion text not recorded)"
         lines += _wrap(
             f"{criterion_id} : {_clip(text, CRITERION_PREVIEW_CHARS, full)}",
             "      ",
@@ -1295,8 +1332,54 @@ def _render_closed(
     ).fetchone()
     if amendments:
         lines.append(f"verifies amended: {amendments} (superseded ones kept)")
+    lines.extend(_shadowed_oracle_lines(conn, run_id))
     lines.extend(_acceptance_correction_lines(conn, run_id))
     return "\n".join(lines) + "\n"
+
+
+def _shadowed_oracle_lines(conn: sqlite3.Connection, run_id: str) -> list[str]:
+    """Verifies whose ``-m NAME`` resolved to a file inside the run's own tree.
+
+    Every verify in run ``r_82a8ccd47e77`` was ``./.venv/bin/python -m pytest``
+    and every one of them executed ``pytest.py`` in the repository root, which
+    an item of that run had written as a stand-in. It was recorded nowhere and
+    the run read as 17 clean items.
+
+    Grouped by module and file, with the number of executions that stood on
+    it, because "how many ticks rested on this" is the size of the question and
+    one line per execution would bury it. Silent when there is nothing to say,
+    which on a target with no module of that name at its root is always.
+
+    Not an alarm and not phrased as one (`verify.shadowed` is detection only):
+    a project that ships its own runner is the ordinary case, and the line
+    says which of the two this is by naming who wrote the file.
+    """
+    seen: dict[tuple[str, str, str | None], int] = {}
+    for (data,) in conn.execute(
+        "SELECT data FROM event WHERE run_id = ? AND type = 'verify.shadowed'"
+        " ORDER BY seq",
+        (run_id,),
+    ):
+        entry = json.loads(data)
+        key = (entry.get("module") or "", entry.get("path") or "", entry.get("authored_by"))
+        seen[key] = seen.get(key, 0) + 1
+    if not seen:
+        return []
+    lines = _wrap(
+        "verify oracles inside the tree: a verify's `-m NAME` resolves against"
+        " the working directory before the interpreter's own packages, so these"
+        " ran a file in the run root rather than the installed module.",
+        "",
+    )
+    for (module, path, authored), count in seen.items():
+        if authored is None:
+            whose = "predates this run"
+        elif authored == "uncommitted":
+            whose = "written by this run, not yet committed"
+        else:
+            whose = f"written by this run, commit {authored[:7]}"
+        lines.append(f"  -m {module} -> {path} ({whose}); {count} execution(s)")
+    return lines
 
 
 def _acceptance_correction_lines(
@@ -1500,6 +1583,13 @@ def _render_open(
     # The one number that stays absent, with its reason attached. The item
     # tally above is an observation about a frozen checklist; this would be an
     # estimate of an open question, invented by the thing being measured.
+    shadowed = _shadowed_oracle_lines(conn, run_id)
+    if shadowed:
+        # Above DISTANCE TO GOAL rather than after it: that line is the
+        # rendering's last word by design, and an open run's reader stops
+        # there.
+        lines.extend(shadowed)
+        lines.append("")
     lines.append("DISTANCE TO GOAL  unknown (an open run has no denominator)")
     return "\n".join(lines) + "\n"
 

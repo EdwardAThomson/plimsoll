@@ -373,7 +373,18 @@ def _ended_run(tmp_path, criteria: list[tuple[str, str]]):
     # The work the run does between freeze and ending, which is what makes
     # `EARNED` fail at freeze and pass at the end.
     (root / "built.txt").write_text("built\n", encoding="utf-8")
-    verdict = interpret.run_acceptance(conn, events_path(root), RUN_ID, root, now=NOW)
+    # `discount_vacuous` because `run_loop` does it (2026-08-05): a criterion
+    # that passed at freeze and passes again here leaves the arithmetic on a
+    # `create` run. Without this call the fixture would build a verdict no
+    # ending produces any more, which is the one thing its docstring above
+    # promises it is not. What it renders is unchanged in kind: the same
+    # criterion, under the same verdict, saying additionally that it was left
+    # out of the count. See tests/test_acceptance_verdict.py for the rule.
+    verdict = lifecycle.discount_vacuous(
+        conn,
+        RUN_ID,
+        interpret.run_acceptance(conn, events_path(root), RUN_ID, root, now=NOW),
+    )
     lifecycle.end_run(
         conn,
         events_path(root),
