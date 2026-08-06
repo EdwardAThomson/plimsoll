@@ -508,7 +508,8 @@ def _exclude_block(patterns: tuple[str, ...], *, marker: bool = True) -> str:
         "# (runs r_b03a05f4933d, r_bb72cd6e0801, r_96187080b710), and a target's",
         "# operator-provided .venv/ reaches the preamble commit (r_82a8ccd47e77).",
     )
-    return "\n".join(((*heading, *patterns, "") if marker else ("", *patterns, "")))
+    body = (*heading, *patterns, "") if marker else ("", *patterns, "")
+    return "\n".join(body)
 
 
 _EXCLUDE_BLOCK = _exclude_block(DERIVED_ARTEFACT_PATTERNS)
