@@ -171,12 +171,24 @@ class DelegateExecutor:
     returns a bare string and drops the ``usage`` and ``total_cost_usd`` this
     class exists to keep (SPEC.md §16: usage must be parsed, not inherited).
 
-    Session scoping — why the seam carries ``item_id``: the steps of one
-    attempt share one delegate session (the first step's ``session_id`` is
-    captured; later steps of the same item pass ``--resume``), and PREPARE
-    always starts fresh, so a new item — or a retry, whose worktree was just
-    reset to the last commit — never resumes a stale session. Per-*step*
-    freshness is conceded (§16); per-item freshness survives.
+    Session scoping, and why the seam carries ``item_id``: the *work phase*
+    steps of one attempt share one delegate session (PREPARE's ``session_id`` is
+    captured; EXECUTE passes ``--resume``), and PREPARE always starts fresh, so
+    a new item, or a retry whose worktree was just reset to the last commit,
+    never resumes a stale session. Per-*step* freshness is conceded for those
+    two (§16); per-item freshness survives.
+
+    **COMMIT is not one of them, and that is measured rather than tidy.** It
+    starts a fresh session on every route and at every model tier, because
+    re-establishing the accumulated transcript of an item's work cost more than
+    everything else that step did put together: 37% of one run's entire bill
+    for 1.8% of its output, and about half of that was the resume rather than
+    the model. `step_tools.CONTINUES_SESSION` holds the declaration, the
+    numbers and the argument, and both delegate routes read it there, so this
+    is a fact about a step rather than a fact about this class. What COMMIT
+    loses with the transcript it is handed as data instead: `loop._land_phase`
+    puts EXECUTE's closing note in the carry, beside the diff stat and the
+    verify outcome that were already there.
 
     Failure is an answer, never a crash: a non-zero exit, a timeout, a
     missing binary or unparseable JSON returns a ``StepResult`` that records
@@ -237,7 +249,13 @@ class DelegateExecutor:
         # `loop._land_phase` runs in the run root, after the receipt gate has
         # passed) arrived here holding every tool the CLI has.
         argv += step_tools.delegate_tool_argv(payload.step)
-        session = self.sessions.get(item_id)
+        # Asked, not assumed: the step decides whether the id this executor is
+        # holding is one it may continue (`step_tools.session_to_resume`).
+        # COMMIT's answer is no on every route, and it is the step whose resume
+        # was the expensive one.
+        session = step_tools.session_to_resume(
+            payload.step, self.sessions.get(item_id)
+        )
         if session is not None:
             argv += ["--resume", session]
         # The one place in this harness that forks a worker, and therefore the

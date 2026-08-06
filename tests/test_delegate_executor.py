@@ -13,8 +13,8 @@ The claims, per the checklist item:
   carry the §8 git envelope;
 - a timeout (or non-zero exit, or garbage JSON) becomes a failure the item
   state machine absorbs — never a raise;
-- sessions resume within an item's attempt and never across items or
-  attempts (the reason the seam carries ``item_id``).
+- sessions resume within an item attempt's *work phase* and never across items,
+  attempts, or into COMMIT (the reason the seam carries ``item_id``).
 """
 
 from __future__ import annotations
@@ -171,7 +171,7 @@ def test_env_carries_no_key_no_auth_sock_and_the_git_envelope(
 # --- session scoping --------------------------------------------------------
 
 
-def test_session_resumes_within_attempt_never_across(tmp_path):
+def test_session_resumes_within_the_work_phase_never_across(tmp_path):
     script, log = _fake_claude(tmp_path, REPORT)
     executor = DelegateExecutor(claude_bin=str(script))
 
@@ -183,8 +183,13 @@ def test_session_resumes_within_attempt_never_across(tmp_path):
 
     argvs = [call["argv"] for call in _calls(log)]
     assert "--resume" not in argvs[0]  # first step of the item
-    assert argvs[1][-2:] == ["--resume", "sid-1"]  # same attempt resumes
-    assert argvs[2][-2:] == ["--resume", "sid-1"]
+    assert argvs[1][-2:] == ["--resume", "sid-1"]  # same work phase resumes
+    # COMMIT does not, on any route or tier: it is a fresh session handed the
+    # diff stat, the verify outcome and EXECUTE's note as data. Measured, and
+    # the numbers are in `step_tools.CONTINUES_SESSION`;
+    # ``tests/test_commit_session.py`` is where the claim is tested rather than
+    # noted in passing.
+    assert "--resume" not in argvs[2]
     assert "--resume" not in argvs[3]  # a different item never resumes
     assert "--resume" not in argvs[4]  # a new attempt (PREPARE) never resumes
 

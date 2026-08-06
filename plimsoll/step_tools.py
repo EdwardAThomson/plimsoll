@@ -17,6 +17,14 @@ harness-side verify. It does read the *table*, through
 ``delegate_tool_argv``, so ``STEP_TOOLS`` is a fact about a step rather than a
 fact about this module. See that function for how much of the table survives
 the crossing and how much does not.
+
+``CONTINUES_SESSION`` at the foot of the module is the same kind of thing about
+the same steps: a per-step declaration, read at call time by both delegate
+routes, that neither of them decides for itself. It lives here because a
+harness with two rules about what a step may carry, kept in two places, is a
+harness where one of them is eventually only true of one route. That is exactly
+what happened to the tool table, and it is what the measurement in that
+section's comment is a bill for.
 """
 
 from __future__ import annotations
@@ -158,6 +166,65 @@ def codex_sandbox_for(step: str) -> str:
     if STEP_TOOLS.get(step):
         return CODEX_WRITE_SANDBOX
     return CODEX_READ_ONLY_SANDBOX
+
+
+# The steps that continue the session the step before them opened, on the two
+# routes that have a session at all. The API routes hold none: `LoopExecutor`
+# builds a new ``Turn`` from the payload for every step, which is SPEC.md §4's
+# original claim, and this narrows the delegate towards it rather than away.
+#
+# **Measured, not reasoned into.** Two live runs of one prompt on one pinned
+# harness, ``r_82a8ccd47e77`` and ``r_248706c5cd37``, differing in one variable:
+# ``--step-model COMMIT=claude-haiku-4-5``. Haiku is exactly 5x cheaper than
+# Opus on input and on output, so a model swap can move a step's cost by at most
+# 5x. COMMIT's moved by 10.4x ($1.344 to $0.129 a step), and its *input* halved,
+# 136,590 tokens a step to 66,852, which no model swap can do at all. A session
+# is bound to the model it was opened on, so the tiered COMMIT could not resume
+# and started fresh: it stopped paying to re-establish the whole accumulated
+# PREPARE and EXECUTE transcript in order to write two sentences of prose. On
+# the baseline run that transcript was 37% of the entire bill for 1.8% of the
+# output. Roughly half of the observed saving is therefore structural and is
+# available at any model tier, which is what this declaration takes.
+#
+# COMMIT does not need the transcript, and every route that never had one is the
+# evidence: the harness-owned loop has always run COMMIT with no history and
+# writes commit bodies with it. What COMMIT needs is data, and it is handed all
+# of it, pinned (goal, item, verify commands and ids, memory index, findings,
+# blocked items) plus a carry that is the staged diff stat, the verify outcome
+# and EXECUTE's closing note (`loop._land_phase`). The note is the part that had
+# to be added: EXECUTE has always been asked for one and, until this changed,
+# nothing ever read it, because on the one route anybody was watching a resumed
+# session made it look redundant.
+#
+# PREPARE is absent for the older reason, and that reason is untouched: every
+# attempt begins there, so a session opened by a previous attempt (whose
+# worktree has since been reset to the last commit) or by another item is never
+# continued. Per-item freshness survives delegation; what it now means is that
+# an attempt's session spans its work phase and stops at the landing.
+#
+# EXECUTE stays, and the absence of evidence is the argument. PREPARE and
+# EXECUTE share a worktree, a tree they have both just read and one intent;
+# EXECUTE's carry is a summary of PREPARE's plan rather than the plan; and
+# nothing measured says that hand-off is waste. Removing it would be a second,
+# larger change wearing this one's evidence.
+CONTINUES_SESSION: frozenset[str] = frozenset({"EXECUTE"})
+
+
+def session_to_resume(step: str, session_id: str | None) -> str | None:
+    """``session_id`` if ``step`` continues it, ``None`` if it starts fresh.
+
+    Both delegate routes ask this and neither decides for itself. What each
+    then emits is its own vocabulary and stays its own business: ``--resume
+    <id>`` for ``claude -p``, the positional ``exec resume <ID>`` for
+    ``codex``, which is the same split `delegate_tool_argv` and
+    `codex_sandbox_for` make for the tool set.
+
+    Returns the id rather than a boolean so a caller has one value to test and
+    cannot end up resuming an id it read somewhere else, and reads
+    ``CONTINUES_SESSION`` at call time so the declaration moves the
+    invocations rather than being copied into them.
+    """
+    return session_id if step in CONTINUES_SESSION else None
 
 
 def _masked_refusal(rel: str, tool: str) -> str:

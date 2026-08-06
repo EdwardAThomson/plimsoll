@@ -55,9 +55,16 @@ after the receipt gate has passed, and a session that can still mutate that tree
 would invalidate the verify it is reporting on. Read from ``STEP_TOOLS`` at call
 time (`step_tools.codex_sandbox_argv`), so the table stays the one authority.
 
-**Session scoping** matches the Claude route: the steps of one attempt share a
-session (``exec resume <SESSION_ID>``), PREPARE always starts fresh, so a new
-item or a retry never resumes a stale session.
+**Session scoping** matches the Claude route, and is read from the same
+declaration rather than restated here: the *work phase* steps of one attempt
+share a session (``exec resume <SESSION_ID>``), PREPARE always starts fresh so
+a new item or a retry never resumes a stale session, and **COMMIT starts fresh
+too**. That last one is measured on the Claude route and applied on both,
+because the thing measured is not a fact about either CLI: re-establishing an
+item's whole transcript to write two sentences of prose cost 37% of a run's
+bill for 1.8% of its output. `step_tools.CONTINUES_SESSION` carries the numbers
+and the argument; `codex_argv` still takes a session id and knows nothing about
+steps, so the decision is made where the step is known, in `CodexExecutor`.
 
 **Not verified against a live call.** Building this route cost no tokens and
 sent nothing to a network service, which was the instruction. The argv is
@@ -409,7 +416,13 @@ class CodexExecutor:
                 model=model,
                 cwd=worktree,
                 last_message_path=last_message,
-                session_id=self.sessions.get(item_id),
+                # The step decides whether the id this executor holds is one it
+                # may continue (`step_tools.session_to_resume`, the same
+                # declaration the Claude route reads). ``None`` drops the
+                # positional ``resume <SESSION_ID>`` from the argv entirely.
+                session_id=step_tools.session_to_resume(
+                    payload.step, self.sessions.get(item_id)
+                ),
                 sandbox=sandbox,
                 unsandboxed=bool(userns_prefix),
             )

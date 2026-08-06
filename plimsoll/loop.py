@@ -10,8 +10,11 @@ re-billed by every later call (fractal measured that tax at 10×).
 The payload's pinned set (§4, exempt from any future condenser): the frozen
 goal, the current item with its verify and state, and the open blocked items.
 Step-specific carry is an explicit string — EXECUTE gets PREPARE's returned
-note, never its transcript; COMMIT gets the staged diff stat and verify
-outcome only.
+note, never its transcript; COMMIT gets the staged diff stat, the verify
+outcome and EXECUTE's returned note, and no transcript either. COMMIT starts a
+fresh session on the delegate routes as well as this one, which is measured
+rather than assumed: `step_tools.CONTINUES_SESSION` carries the two runs and
+the arithmetic.
 
 No REVIEW step: PLAN.md §5 ships three steps in 1a, deliberately. The COMMIT
 session summarizes for the commit body; the git commit itself is made
@@ -1520,12 +1523,64 @@ def _work_phase(
     except EmptyExtraction as exc:
         return att.record_empty(exc, from_running=True)
     att.step_done(execute)
+    # The one reader EXECUTE's note has ever had. Every step is asked for "a
+    # short plain-text note for the next step" and PREPARE's has always been
+    # carried into EXECUTE; EXECUTE's was dropped on the floor, because on the
+    # delegate route the COMMIT session resumed this one and appeared not to
+    # need it, and on the API routes, which resume nothing, nobody was looking.
+    # COMMIT no longer resumes anything either (`step_tools.CONTINUES_SESSION`),
+    # so the note is now what crosses instead of the transcript. Set before the
+    # ceiling and pause checks below: an attempt that ends here lands nothing
+    # and reads nothing, and an attempt that goes on to land must not depend on
+    # which way those two checks went.
+    att.execute_note = execute.text
     tripped = att.over_ceiling()
     if tripped:
         return att.abort_over_cap(tripped, from_running=True)
     if att.pause_requested():
         return att.pause_item()
     return None
+
+
+def _execute_note_block(note: str) -> str:
+    """What EXECUTE reported, for a COMMIT session that did not watch it work.
+
+    COMMIT starts a fresh session on every route now
+    (`step_tools.CONTINUES_SESSION`, which carries the measurement), so this is
+    the only account of the work it gets beyond the diff stat above it. Two
+    things are said and both are load-bearing.
+
+    The note itself, because a diff stat is a shape and a commit body is about
+    an intent: "3 file(s), +81 -4" cannot say which of two plausible approaches
+    was taken or what was deliberately left alone, and EXECUTE has been writing
+    exactly that sentence into a note nothing read.
+
+    And that this session did not run the other two steps, because the step
+    prompt asks it to summarize *its* work, a resumed session used to have
+    grounds for that reading, and this one does not. Saying so is what stops
+    the body being written from a memory the session does not have. It is a
+    prompt and prompts are not guarantees; what makes the claim checkable is
+    the same thing that always did, that the commit is the harness's and its
+    diff is the tree.
+
+    Bounded by EXECUTE's own answer and not truncated here, following
+    ``carry=prepare.text`` one step earlier: a cap invented at this seam would
+    be a policy on how much a step may say to the next one, which is §4's
+    business and not this call's.
+    """
+    if not note.strip():
+        return (
+            "The EXECUTE step returned no note, so the two lines above are the"
+            " whole of what this step has. Describe the change they name and"
+            " claim nothing beyond it.\n"
+        )
+    return (
+        "You are a fresh session: you did not run PREPARE or EXECUTE and hold"
+        " none of their history. Write the commit body from the two lines"
+        " above and the note below, and describe no work they do not account"
+        " for. The EXECUTE step's closing note, verbatim:\n"
+        f"{note.strip()}\n"
+    )
 
 
 def _land_phase(
@@ -1810,7 +1865,8 @@ def _land_phase(
         carry=(
             f"verify: exit 0 — all {len(pinned.verify_commands)} command(s)"
             " passed\n"
-            f"staged diff: {files} file(s), +{insertions} -{deletions}"
+            f"staged diff: {files} file(s), +{insertions} -{deletions}\n"
+            f"{_execute_note_block(att.execute_note)}"
         ),
     )
     try:
