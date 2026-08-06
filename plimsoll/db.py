@@ -28,7 +28,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 27
+SCHEMA_VERSION = 28
 
 STATE_DIR = ".plimsoll"
 # Run roots created before the tool was named carry `.harness/`. They are read
@@ -1128,6 +1128,60 @@ ALTER TABLE run ADD COLUMN model_tiers TEXT;
 # more string the constraint will accept.
 _DDL_V27 = _DDL_V8
 
+# Schema v28: what a worker actually cost, measured by the run that paid it.
+#
+# `capacity.WORKER_MEMORY_MB` sizes every concurrency decision this harness
+# makes and had never been measured; its own comment said measuring it meant
+# sampling a delegate step's whole process tree "across enough real steps to
+# have a distribution rather than an anecdote", and that a worktree could not
+# do it. This table is where those steps accumulate. `plimsoll/footprint.py`
+# writes one row per sampled delegate step subtree and reads them back as the
+# per-worker reservation once there are enough of them.
+#
+# It lives in `state.db` and therefore in the target repository, which is what
+# makes it work at all: §1's 2026-08-04 amendment records that a second
+# `plimsoll run` against the same directory opens the same database, so a run's
+# observations outlive it and the run after next reads them. It also scopes
+# them correctly without a scoping rule: the steps that inform a target's
+# arithmetic are the steps taken against that target, on that machine, with
+# that verify suite beside them.
+#
+# `source` is not decoration. Only delegate step subtrees are recorded today
+# and only they are read, because a LOOP-executor worker is the harness's own
+# process and a Codex worker is a different program; the column is what stops
+# a route added later from joining its numbers to a distribution that is not
+# about it. `interval_ms` and `samples` travel with each row for the same
+# reason: a peak sampled twice is not the same fact as a peak sampled nine
+# hundred times, and a later change to the sampling interval must be visible in
+# the data rather than silently redefining the older rows.
+#
+# A pure `CREATE TABLE`, v18's pattern, with no event-table rebuild: this adds
+# no event type. What a worker cost is not an occurrence in the run's narrative,
+# it is an accumulating measurement whose whole purpose is to be read by a
+# later run, and `run.started`'s `capacity` key already carries the conclusion
+# the operator would read. The freeze triggers are unaffected by the same
+# construction v18 and v22 argue from: every one of them fires on `item`,
+# `item_dep`, `item_scope`, `verify_cmd` or `attempt`, none on this table, and
+# a foreign key into `item`/`attempt` is a read of an already-frozen row.
+_DDL_V28 = """
+CREATE TABLE worker_footprint (          -- append-only: one sampled subtree
+  id          TEXT PRIMARY KEY,          -- wf_<12 hex>, from (run, attempt, step)
+  run_id      TEXT NOT NULL REFERENCES run(id),
+  item_id     TEXT NOT NULL REFERENCES item(id),
+  attempt_id  TEXT NOT NULL REFERENCES attempt(id),
+  step        TEXT NOT NULL,             -- PREPARE / EXECUTE / COMMIT
+  source      TEXT NOT NULL,             -- what forked the tree; 'delegate' today
+  peak_rss_kb INTEGER NOT NULL,          -- largest summed RSS any instant showed
+  peak_procs  INTEGER NOT NULL,          -- processes summed at that instant
+  samples     INTEGER NOT NULL,          -- instants measured; a peak's credibility
+  interval_ms INTEGER NOT NULL,          -- how far apart, so a later change shows
+  observed_at INTEGER NOT NULL
+);
+
+CREATE INDEX idx_worker_footprint_run_id ON worker_footprint(run_id);
+CREATE INDEX idx_worker_footprint_source ON worker_footprint(source);
+"""
+
 _MIGRATIONS: dict[int, str] = {
     1: _DDL_V1,
     2: _DDL_V2,
@@ -1156,6 +1210,7 @@ _MIGRATIONS: dict[int, str] = {
     25: _DDL_V25,
     26: _DDL_V26,
     27: _DDL_V27,
+    28: _DDL_V28,
 }
 
 TABLES = (

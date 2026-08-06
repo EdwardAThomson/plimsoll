@@ -55,8 +55,11 @@ read at run start is stale by the time a batch is dispatched.
 from __future__ import annotations
 
 import os
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
+
+from plimsoll import footprint
 
 # What one concurrent worker should be assumed to want. A delegate step is a
 # whole `claude -p` session — a node process plus whatever it spawns — and an
@@ -77,6 +80,23 @@ from pathlib import Path
 # pins it beside the reading it was applied to, with `worker_memory_measured`
 # false, so a reader of a narrowed run can see which half of the arithmetic
 # was observed and which half was assumed.
+#
+# **Amendment, 2026-08-06.** Every sentence above still holds and the number is
+# unchanged: nothing here has been tuned, and a value sourced from `free` or a
+# container's own limit would still be a guess wearing a measurement's label.
+# What changed is that the measurement the paragraph describes is now taken, by
+# the only observer that never has to go looking for the processes: the
+# harness itself, which forks them. `plimsoll/footprint.py` samples the peak
+# summed RSS of each delegate step's whole process subtree and records it in
+# `state.db`; `worker_memory` below reads those observations back and returns
+# a measured reservation once there are enough of them, from enough runs, to be
+# a distribution rather than the anecdote the two hand-samples of 2026-08-05
+# admitted they were. Until then this constant is what every run uses, and
+# `worker_memory_measured` stays false and says which.
+#
+# So this is now the *floor of evidence*, not the answer: it is what a run
+# reserves when it has not measured, which is every first run against a target
+# and every run on a machine with no readable `/proc`.
 WORKER_MEMORY_MB = 1024
 WORKER_MEMORY_MEASURED = False
 
@@ -114,23 +134,32 @@ class Capacity:
             return memory
         return f"{memory}\n- cpus: {self.cpus:g}   (probe: {self.cpu_source})"
 
-    def pinned(self) -> dict:
+    def pinned(self, worker: footprint.WorkerEstimate | None = None) -> dict:
         """The run-start record, for ``run.started``'s ``data``.
 
         Both readings and both constants, because the reader's question is
         "was this run throttled", and the reading alone does not answer it:
         whether 2000 MiB was tight depends on what a worker was assumed to
         want and what was held back, and neither of those is in the reading.
-        ``worker_memory_measured`` is false and says so in the record rather
-        than only in a comment nobody reading a run's data will see.
+        ``worker_memory_measured`` says which of the two the run had rather
+        than leaving it to a comment nobody reading a run's data will see.
+
+        ``worker`` is `worker_memory`'s verdict for this run, and omitting it
+        pins the guess with ``worker_memory_measured`` false, which is the
+        answer for every caller with no database in hand, and was the only
+        answer any caller could give before 2026-08-06. Four further keys ride
+        with it (``worker_memory_source``, ``_observations``, ``_runs``,
+        ``_p50_mb``, ``_p95_mb``) so that a reader of a narrowed run can see not
+        only whether the number was measured but out of how much, and can tell
+        "no observations yet" apart from "plenty, and they say this".
         """
+        worker = worker if worker is not None else unmeasured_worker()
         return {
             "memory_available_mb": self.available_mb,
             "memory_probe": self.source,
             "cpus": self.cpus,
             "cpu_probe": self.cpu_source,
-            "worker_memory_mb": WORKER_MEMORY_MB,
-            "worker_memory_measured": WORKER_MEMORY_MEASURED,
+            **worker.pinned(),
             "headroom_mb": HEADROOM_MB,
         }
 
@@ -213,6 +242,43 @@ def probe() -> Capacity:
         return Capacity(meminfo, "/proc/meminfo MemAvailable", cpus, cpu_source)
     return Capacity(
         None, "no cgroup limit and /proc/meminfo unreadable", cpus, cpu_source
+    )
+
+
+def unmeasured_worker() -> footprint.WorkerEstimate:
+    """The guess, labelled as one. What a caller with no database gets."""
+    return footprint.WorkerEstimate(
+        WORKER_MEMORY_MB,
+        WORKER_MEMORY_MEASURED,
+        "the estimate: no observations consulted",
+    )
+
+
+def worker_memory(
+    conn: sqlite3.Connection | None, *, exclude_run_id: str | None = None
+) -> footprint.WorkerEstimate:
+    """What one worker should be reserved, and whether anybody measured it.
+
+    The one door between the recorded observations and the arithmetic. Called
+    twice per run with the same arguments and therefore with the same answer:
+    once by `lifecycle._emit_run_started_once`, which pins it, and once per
+    dispatch by `isolation.parallel_batch`, which spends it. Those two agreeing
+    is not a coincidence to be maintained, it is `exclude_run_id`: a run is
+    informed only by runs that ended before it began, so nothing this run
+    observes can move the number underneath its own pin.
+
+    Deliberately *not* re-derived from the machine the way `probe` is. The
+    reading re-probes at every dispatch because the machine changes under a run
+    while the run watches; what a `claude -p` session costs is a property of
+    the work, not of the moment, and a number that changed mid-run would make
+    two narrowings in one run disagree for reasons no reader could reconstruct.
+
+    Fails to the guess in every direction: no connection, no table, an
+    unreadable database, too few observations, too few runs, or a number too
+    small to be a delegate session. See `footprint.worker_estimate`.
+    """
+    return footprint.worker_estimate(
+        conn, guess_mb=WORKER_MEMORY_MB, exclude_run_id=exclude_run_id
     )
 
 

@@ -28,6 +28,16 @@ from a worktree, and a differently-sourced guess would read as measured. It is
 instead pinned beside the reading with `worker_memory_measured` false, and
 that flag is asserted here so the honesty is machine-readable rather than a
 comment.
+
+**Amendment, 2026-08-06 (schema v28).** The third one is now fixed, and not by
+tuning the constant: `plimsoll/footprint.py` samples the peak summed RSS of
+each delegate step's own process subtree from inside the harness that forked
+it, records it in `state.db`, and `capacity.worker_memory` reserves a measured
+number once there are thirty of them from three runs. Everything asserted below
+still holds and still passes, because it is asserted of `Capacity.pinned()`
+called with no estimate, which remains the guess with `worker_memory_measured`
+false and is what every caller with no database in hand gets. What a run does
+with observations, and what it does with none, is `tests/test_worker_memory.py`.
 """
 
 from __future__ import annotations

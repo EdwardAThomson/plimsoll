@@ -786,6 +786,64 @@ CREATE TABLE assumption (                -- ASSUMPTIONS.md is a rendering
 > itself — `plimsoll/environment.py`'s facts at run start, and the re-probe
 > call sites `SPEC.md` §6's amendment names — never by a step directly.
 
+> **Amendment, 2026-08-06 (`worker_footprint`, schema v28).** Everything above
+> stands and is joined by one more table of the same character, and by the
+> first measurement this harness takes of itself.
+>
+> ```sql
+> CREATE TABLE worker_footprint (          -- append-only: one sampled subtree
+>   id          TEXT PRIMARY KEY,          -- wf_<12 hex>, from (run, attempt, step)
+>   run_id      TEXT NOT NULL REFERENCES run(id),
+>   item_id     TEXT NOT NULL REFERENCES item(id),
+>   attempt_id  TEXT NOT NULL REFERENCES attempt(id),
+>   step        TEXT NOT NULL,             -- PREPARE / EXECUTE / COMMIT
+>   source      TEXT NOT NULL,             -- what forked the tree; 'delegate' today
+>   peak_rss_kb INTEGER NOT NULL,          -- largest summed RSS any instant showed
+>   peak_procs  INTEGER NOT NULL,          -- processes summed at that instant
+>   samples     INTEGER NOT NULL,          -- instants measured; a peak's credibility
+>   interval_ms INTEGER NOT NULL,          -- how far apart, so a later change shows
+>   observed_at INTEGER NOT NULL
+> );
+> ```
+>
+> One row is one delegate step's whole process subtree: the `claude -p` child
+> the harness forked, every descendant it forked, and whatever those ran, summed
+> by RSS on a timer, with the largest sum any single instant showed. Written by
+> `attempt.step_done`, so every executor's every step passes the recorder and a
+> route that starts sampling later needs no second wiring; read by
+> `capacity.worker_memory`, which returns a measured per-worker reservation once
+> there are `footprint.MIN_OBSERVATIONS` rows from `MIN_RUNS` distinct runs and
+> the guess otherwise. This is the measurement `capacity.WORKER_MEMORY_MB`'s
+> comment said the constant would need, taken from the one vantage point that
+> never has to go looking for the processes.
+>
+> `source` exists so that a route added later cannot join its numbers to a
+> distribution that is not about it: a LOOP-executor worker is the harness's own
+> process and a Codex worker is a different program, and neither is what the
+> constant sizes. `samples` and `interval_ms` travel with each row because a
+> peak sampled twice is not the same fact as a peak sampled nine hundred times,
+> and because a later change to the sampling interval must be visible in the
+> data rather than silently redefining the older rows.
+>
+> The table lives in `state.db` and therefore in the target repository, which is
+> what makes it useful at all: §1's 2026-08-04 amendment above records that a
+> second `plimsoll run` against the same directory opens the same database, so a
+> run's observations outlive it and a later run reads them. It is also what
+> scopes them correctly with no scoping rule: the steps informing a target's
+> arithmetic are the steps taken against that target, on that machine, with that
+> verify suite beside them. A run never reads its own rows (`exclude_run_id`),
+> so what `run.started` pinned stays true for the run's whole life and two
+> dispatches in one run cannot disagree.
+>
+> A pure `CREATE TABLE` and no event-table rebuild, v18's pattern: this admits
+> no event type. What a worker cost is not an occurrence in the run's narrative,
+> it is an accumulating measurement whose purpose is to be read by a later run,
+> and `run.started`'s `capacity` key already carries the conclusion an operator
+> would read. Not a checklist table, so `devlog`'s freeze argument applies
+> unchanged: every freeze trigger fires on `item`, `item_dep`, `item_scope`,
+> `verify_cmd` or `attempt`, none names this table, and its foreign keys into
+> `run`, `item` and `attempt` are reads of already-frozen rows.
+
 `finding.evidence` and `obtained_by` are `NOT NULL` on purpose. An inquiry item
 verifies that the work happened, so a claim with no recorded route to its
 evidence is precisely the thing the schema should refuse to store.
@@ -1603,6 +1661,32 @@ and says so, rather than presenting a thin check as a full one.
 > run, capacity is the machine nobody chose and bounds nothing. Pinned exactly
 > once by `lifecycle._emit_run_started_once`, so a resumed run keeps its first
 > reading rather than gaining a second.
+
+> **Amendment, 2026-08-06 (the worker estimate is measurable, schema v28).** The
+> note above stands with one sentence retired and five keys added. Retired:
+> "`worker_memory_measured` is false today". It is false on a run that measured
+> nothing, which is every first run against a target and every run on a platform
+> with no readable `/proc`, and true on a run whose reservation was computed
+> from that target's own recorded delegate step subtrees (§1's
+> `worker_footprint`, `capacity.worker_memory`). It is per run and it means
+> exactly that.
+>
+> The `capacity` key therefore now carries `memory_available_mb`,
+> `memory_probe`, `cpus`, `cpu_probe`, `worker_memory_mb`,
+> `worker_memory_measured`, `worker_memory_source`,
+> `worker_memory_observations`, `worker_memory_runs`, `worker_memory_p50_mb`,
+> `worker_memory_p95_mb` and `headroom_mb`. The five new ones exist because
+> "measured: false" answers a reader's first question and not the second:
+> `_source` is the sentence saying which branch was taken and why, `_observations`
+> and `_runs` are how much evidence there was, and the two percentiles are what
+> that evidence said even on a run that did not reach the bar to use it. The
+> three that describe an unmeasured run are truthful rather than absent:
+> `0`, `0`, and `null` percentiles on a run with nothing recorded.
+>
+> `worker_memory_mb` is still not read by anything downstream, on the same rule
+> the note above states. What the dispatch spends it re-derives from the same
+> rows, excluding this run, so the pin and the arithmetic agree by construction
+> rather than by one reading the other.
 
 > **Amendment, 2026-08-05 (criteria that assert nothing).** `interpret.completed`
 > gains one key and its `acceptance` entries gain one field. No table changes,

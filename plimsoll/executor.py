@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from plimsoll import bounds, loop, routes, safety, step_tools
+from plimsoll import bounds, footprint, loop, routes, safety, step_tools
 from plimsoll.loop import StepPayload, StepResult
 from plimsoll.turn import Backend, Usage, backend_for_model
 
@@ -240,37 +240,53 @@ class DelegateExecutor:
         session = self.sessions.get(item_id)
         if session is not None:
             argv += ["--resume", session]
+        # The one place in this harness that forks a worker, and therefore the
+        # only place with the root a footprint sampler needs. `sampler` is
+        # created here rather than inside `run_watched` so that what it saw
+        # survives every way out of the call below, including the timeout: a
+        # step that ran for an hour and was killed is the most memory-hungry
+        # step a run has, and discarding its footprint because it failed would
+        # leave the distribution describing only the steps that were cheap
+        # enough to finish. See `plimsoll/footprint.py` on why the root is
+        # `Popen.pid` and not something found by scanning `/proc`.
+        sampler = footprint.TreeSampler()
         try:
-            proc = subprocess.run(
+            proc = footprint.run_watched(
                 argv,
+                sampler=sampler,
                 cwd=worktree,
                 input=payload.render(),
                 env=safety.delegate_env(),
-                capture_output=True,
-                text=True,
                 timeout=self.timeout,
             )
         except subprocess.TimeoutExpired:
-            return self._failure(f"timed out after {self.timeout:g}s", payload.step)
+            return self._failure(
+                f"timed out after {self.timeout:g}s", payload.step, sampler.result
+            )
         except OSError as exc:
             return self._failure(
                 f"could not start {self.claude_bin!r}: {exc}", payload.step
             )
+        watched = sampler.result
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout).strip()
             return self._failure(
-                f"exited {proc.returncode}: {detail[:1000]}", payload.step
+                f"exited {proc.returncode}: {detail[:1000]}", payload.step, watched
             )
         try:
             report = json.loads(proc.stdout)
         except json.JSONDecodeError as exc:
             return self._failure(
-                f"output was not JSON ({exc}): {proc.stdout[:1000]!r}", payload.step
+                f"output was not JSON ({exc}): {proc.stdout[:1000]!r}",
+                payload.step,
+                watched,
             )
         text = report.get("result") if isinstance(report, dict) else None
         if not isinstance(text, str):
             return self._failure(
-                f"JSON carries no 'result': {proc.stdout[:1000]!r}", payload.step
+                f"JSON carries no 'result': {proc.stdout[:1000]!r}",
+                payload.step,
+                watched,
             )
         session_id = report.get("session_id")
         if isinstance(session_id, str) and session_id:
@@ -285,6 +301,7 @@ class DelegateExecutor:
             usages=(self._usage(report),),
             step=payload.step,
             model_requested=self.model_for(payload.step),
+            footprint=watched,
         )
 
     @staticmethod
@@ -322,7 +339,15 @@ class DelegateExecutor:
         )
 
     @staticmethod
-    def _failure(reason: str, step: str = "") -> StepResult:
+    def _failure(
+        reason: str, step: str = "", watched: footprint.Footprint | None = None
+    ) -> StepResult:
+        """A failed step still reports what it cost while it was failing.
+
+        Every arm that reaches here after the fork carries the footprint; the
+        one that does not is the arm where the fork itself failed, and there
+        was no tree to watch.
+        """
         return StepResult(
             text=f"delegate step failed: {reason}",
             tool_calls=0,
@@ -330,4 +355,5 @@ class DelegateExecutor:
             transport_retries=0,
             usages=(),
             step=step,
+            footprint=watched,
         )
