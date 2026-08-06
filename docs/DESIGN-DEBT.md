@@ -2005,3 +2005,17 @@ ranking and no selection. It is still the second place in this codebase carrying
 a hand-maintained list of what a language looks like, alongside
 `repo.DERIVED_ARTEFACT_PATTERNS`, and it will go stale. If a third appears they
 should become one table with one owner rather than three that quietly disagree.
+
+---
+
+## Not an instance of the dead-machinery signature (2026-08-06)
+
+Two mechanisms for one defect, at emission and at the verdict, were checked for
+redundancy and both kept: the emission probe cannot see a criterion made true by
+`SPEC.md`, `ASSUMPTIONS.md` or `checklist.yaml`, which the harness writes between
+the two moments. What was removed instead was their disagreement. They now read
+one recorded measurement (`interpret.completed.probed`) rather than two
+derivations of it.
+
+Recorded here because the count of instances is only useful if something can be
+checked against it and found not to be one.

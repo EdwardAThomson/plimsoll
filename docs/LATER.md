@@ -990,6 +990,72 @@ is operator-side: give the target its own interpreter and name that one in the
 prompt, so no verify has a reason to reach out. Recording it is the smaller and
 more tractable half.
 
+## What discounting a vacuous criterion does not catch
+
+Filed 2026-08-06 with the fix that made it true. `lifecycle.discount_vacuous`
+removes a criterion from the verdict when it passed at freeze and passed again
+at the ending, on `create` runs whose tree was measurably unbuilt. It does not
+touch a criterion that *cannot fail at all*: `r_82a8ccd47e77`'s third criterion
+ended `; echo "exit=$?"`, so the last command in the pipeline was the echo and
+the criterion was exit 0 by construction. That one happened also to pass at
+freeze and is discounted for the wrong reason.
+
+A criterion whose command becomes unfailable only after the tree is built is
+caught by nothing here. The freeze baseline cannot see it, because it passes at
+freeze too and indistinguishably. The cheap check that would, running each
+criterion against a deliberately broken tree, is a second full execution of the
+acceptance set and has no obvious way to break a tree such that every criterion
+should notice. The tractable half is upstream, in `interpret`'s static read for
+a trailing status-swallowing stage, which catches this shape at emission.
+
+## Two mechanisms for one defect, and why both are kept
+
+Filed 2026-08-06. A vacuous criterion is now caught twice: at emission, by a
+probe that executes the criteria against the unbuilt tree before `SPEC.md`
+exists, and at the verdict, by discounting one that passed at the freeze
+baseline. That looks like the dead-machinery pattern this project files against
+itself, and it was checked as one.
+
+Both are load-bearing, and the case that decides it is narrow. Between emission
+and freeze the *harness* writes `SPEC.md`, `ASSUMPTIONS.md` and `checklist.yaml`.
+A criterion that quantifies over documentation is false when the model writes it
+and true three harness-written files later, so the probe passes it and only the
+baseline catches it. The probe also fires on one disposition of four; `adopt`,
+`extend` and `create`-against-existing-code all reach freeze with no prior
+execution.
+
+What was removed was not a mechanism but their disagreement. The probe gates on
+`create` *and* a measurably unbuilt tree; the discount gated on `create` alone,
+so a create run against a directory that already held code was deliberately not
+probed and then discounted anyway, the measuring mechanism overruled by the one
+that had not measured, in the evidence-losing direction.
+`interpret.completed.probed` records the answer once and all three readers
+consult it, which is also the only way to get it right: by the ending the tree
+is full of the run's own work and the measurement cannot be re-derived.
+
+Absence of `probed` means "predates the measurement", never false. Read as false
+the discount would silently stop firing on exactly the runs it was written for.
+
+## `verify.shadowed` records the resolution and refuses nothing
+
+Filed 2026-08-06 with the detector. `verify.shadowed` says that a verify's
+`python -m NAME` resolved to a file in the run root, and who wrote it: a sha of
+this run's own commit, `uncommitted`, or null when the file predates the run.
+
+It stops there on purpose. A project's own test runner at its root is normal, an
+item's tests are agent-authored in any case, and a refusal would stop the
+legitimate case in the same words. Two things it does not see: a nested
+`sh -c '...'` hides the command from the parse, and a bare `pytest` resolved off
+`PATH` is a different mechanism entirely, unobserved on any run, and would need
+the run's own `PATH` reconstructed to answer.
+
+The residual worth naming is that detection is not prevention. `r_82a8ccd47e77`
+earned twenty-four ticks against a `pytest.py` the run itself wrote, and all
+that changes is that a reader can now see it. That run's shim delegated to real
+pytest when real pytest was present, and mutating the game's movement code
+failed 72 of its 114 tests, so the ticks were sound. Nothing in the harness
+established either fact.
+
 ## The bytecode exclusion covers Python and nothing else
 
 Filed 2026-08-05 with the fix that made it true. `repo.DERIVED_ARTEFACT_PATTERNS`
