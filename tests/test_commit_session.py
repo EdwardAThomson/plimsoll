@@ -493,3 +493,76 @@ def test_commit_session_control_every_step_is_still_told_the_commit_is_the_harne
         body = _rendered(step)
         assert "The commit is the harness's, not yours" in body, step
         assert "This is checked, not merely asked." in body, step
+
+
+# --- COMMIT is shown the patch it is describing ----------------------------
+
+
+def _repo_with_change(tmp_path):
+    """A real repository with one commit and one staged-able change."""
+    import subprocess
+
+    root = tmp_path / "r"
+    root.mkdir()
+    def g(*a):
+        return subprocess.run(["git", "-C", str(root), *a], capture_output=True, text=True, check=True)
+    g("init", "-q")
+    g("config", "user.name", "t"); g("config", "user.email", "t@example.invalid")
+    g("config", "commit.gpgsign", "false")
+    (root / "a.py").write_text("x = 1\n", encoding="utf-8")
+    g("add", "-A"); g("commit", "-q", "-m", "one")
+    (root / "a.py").write_text("x = 2\ny = 3\n", encoding="utf-8")
+    return root
+
+
+def test_the_staged_patch_reaches_the_commit_payload(tmp_path):
+    """The patch, not a count of it.
+
+    `r_c393aac18630` is the case: COMMIT knew "1 file(s), +2 -1" and nothing
+    about what the lines were, so a step with no tools tried to go and read
+    them. Fails before the fix, where `staged_patch` does not exist.
+    """
+    from plimsoll import repo
+
+    root = _repo_with_change(tmp_path)
+    patch = repo.staged_patch(root)
+
+    assert "y = 3" in patch, "the added line is not in the patch shown"
+    assert "-x = 1" in patch, "the removed line is not in the patch shown"
+    assert "diff --git" in patch
+
+
+def test_commit_session_control_a_large_patch_is_cut_and_says_so(tmp_path):
+    """The control: truncation is stated, never silent.
+
+    A body written from a patch that stopped halfway, with nothing saying it
+    stopped, is an instrument that lies. This fails if the cap is applied
+    quietly, and it fails if the cap is not applied at all.
+    """
+    import subprocess
+    from plimsoll import repo
+
+    root = _repo_with_change(tmp_path)
+    (root / "big.py").write_text("\n".join(f"line_{i} = {i}" for i in range(20_000)), encoding="utf-8")
+
+    patch = repo.staged_patch(root, limit=4_000)
+
+    assert len(patch) < 6_000, "the cap did not bite"
+    assert "diff truncated" in patch
+    assert "characters not shown" in patch
+    assert "do not describe what you cannot see" in patch
+
+
+def test_commit_session_control_a_patch_under_the_cap_is_untouched(tmp_path):
+    """The other side of the cap: an ordinary commit gains no truncation note.
+
+    Most commits are far under the cap (the median across two real runs is
+    about 2,800 tokens against a 32,000-character bound). If a note appeared on
+    those, every commit body would inherit a caveat about nothing.
+    """
+    from plimsoll import repo
+
+    root = _repo_with_change(tmp_path)
+    patch = repo.staged_patch(root)
+
+    assert "diff truncated" not in patch

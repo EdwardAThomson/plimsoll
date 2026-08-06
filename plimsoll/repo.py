@@ -1109,6 +1109,66 @@ def _diff_vs_head(root: Path, scope: str | None) -> tuple[str, tuple[str, ...]]:
     return numstat, paths
 
 
+# How much of the staged patch COMMIT is shown. Measured rather than picked:
+# across `r_82a8ccd47e77` and `r_c393aac18630`, 35 real commits, the median
+# patch is about 2,800 tokens and the largest 22,694. 32,000 characters is
+# roughly 8,000 tokens, which holds every commit either run made except the
+# few largest, against the 136,590 tokens a resumed COMMIT session used to
+# carry. The point of the cap is not the median, which needs no cap: it is
+# that one item that rewrites a whole module must not silently reintroduce
+# the cost this replaced.
+COMMIT_DIFF_CHARS = 32_000
+
+
+def staged_patch(root: Path, scope: str | None = None, limit: int = COMMIT_DIFF_CHARS) -> str:
+    """The patch COMMIT is about to have committed for it, bounded and honest.
+
+    A commit body has to say what changed and why. Until now COMMIT was told
+    only the shape of the change ("3 file(s), +81 -4"), which is why a step
+    with no tools went looking for the rest: `r_c393aac18630` put 21 lines of
+    attempted ``<invoke ...>`` tool calls into its commit bodies, and its
+    COMMIT step's total wall clock nearly doubled against the run that still
+    had the transcript. This is the missing half, at 2% of the transcript's
+    size.
+
+    Read from a throwaway index for the reason `_diff_vs_head` gives at
+    length: staging into the real one is the parallel-commit bug, and between
+    the read and `commit_item` a sibling could otherwise commit our files.
+
+    Truncation is stated in the text rather than silent. A body written from a
+    patch that stopped halfway, with nothing saying so, is the failure this
+    project files as an instrument that lies; the same rule the repo map
+    already follows.
+    """
+    root = Path(root)
+    with tempfile.TemporaryDirectory(prefix="pl-patch-") as tmp:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
+        if subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", "-q", "HEAD"],
+            capture_output=True,
+            env=safety.agent_env(dict(os.environ)),
+        ).returncode == 0:
+            _git(root, "read-tree", "HEAD", env=env)
+        _git(root, "add", "-A" if scope is None else scope, env=env)
+        patch = _git(
+            root, "diff", "--cached", "--no-color", "--no-ext-diff", env=env
+        )
+    if len(patch) <= limit:
+        return patch
+    kept = patch[:limit]
+    # Cut at a line boundary so the last hunk shown is not half a line.
+    cut = kept.rfind("\n")
+    if cut > 0:
+        kept = kept[:cut]
+    dropped = len(patch) - len(kept)
+    return (
+        f"{kept}\n"
+        f"[diff truncated: {dropped:,} of {len(patch):,} characters not shown."
+        " Write the message from what is above and do not describe what you"
+        " cannot see.]\n"
+    )
+
+
 def stage_all(
     root: Path, scope: str | None = None
 ) -> tuple[int, int, int, tuple[str, ...]]:

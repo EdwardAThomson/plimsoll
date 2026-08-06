@@ -1542,6 +1542,32 @@ def _work_phase(
     return None
 
 
+def _staged_patch_block(root: Path, item_id: str, item_scope: Path | None) -> str:
+    """The patch itself, which is the one thing a commit body is written from.
+
+    Everything else COMMIT gets says something *about* the change: the item
+    statement is the intent, the diff stat is the shape, EXECUTE's note is the
+    account. None of them is the change. A step asked to describe work it
+    cannot see is what `r_c393aac18630` demonstrated: 21 lines of attempted
+    tool calls in its commit bodies, and a COMMIT step whose total wall clock
+    nearly doubled while it tried to find out what it had done.
+
+    Cheap, and measured before it was added: about 2,800 tokens at the median
+    against the 136,590 a resumed session carried, so the saving that removing
+    the transcript bought survives at roughly 2% of it spent back.
+
+    Scoped exactly as the commit is (`isolation.part_pathspec` for a parallel
+    item, the whole tree otherwise), so the patch shown and the patch committed
+    are the same patch.
+    """
+    patch = repo.staged_patch(
+        root, None if item_scope is None else isolation.part_pathspec(item_id)
+    )
+    if not patch.strip():
+        return ""
+    return f"\nThe staged patch, which is what will be committed:\n```diff\n{patch}```\n"
+
+
 def _execute_note_block(note: str) -> str:
     """What EXECUTE reported, for a COMMIT session that did not watch it work.
 
@@ -1867,6 +1893,7 @@ def _land_phase(
             " passed\n"
             f"staged diff: {files} file(s), +{insertions} -{deletions}\n"
             f"{_execute_note_block(att.execute_note)}"
+            f"{_staged_patch_block(root, item_id, item_scope)}"
         ),
     )
     try:
