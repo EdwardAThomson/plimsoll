@@ -312,6 +312,19 @@ class ItemAttempt:
     # lands deliberately (§4) and must never be rolled back, and it returns
     # from the work phase, where this stays ``None``.
     landed_from: str | None = None
+    # What the EXECUTE step reported, for the COMMIT step that no longer shares
+    # a session with it (`step_tools.CONTINUES_SESSION`). ``""`` until the work
+    # phase sets it, which is also what an ending before EXECUTE leaves and
+    # what a hand-built attempt in a test renders: nothing at all.
+    #
+    # Here rather than as an argument to `loop._land_phase` because the landing
+    # has two call sites, one of them a closure run later on another thread
+    # (`loop._deferred_landing`), and a second parameter to keep in step across
+    # both is precisely how the deferred path comes to quietly carry less than
+    # the serial one. ``landed_from`` above is the same pattern for the same
+    # reason: written where the fact happens, read where it is needed, on the
+    # one object both phases already hold.
+    execute_note: str = ""
 
     @property
     def usages(self) -> list[Usage]:
