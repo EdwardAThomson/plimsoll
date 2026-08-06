@@ -37,6 +37,9 @@ verify executes under another is the same bug with extra steps.
 from __future__ import annotations
 
 import hashlib
+import json
+import os
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -290,6 +293,9 @@ def run_verify(
     ).fetchall()
     command, exit_code = "", 0
     for vid, command, timeout_s, control, assertion_regex in rows:
+        record_shadowed_modules(
+            conn, path, run_id, item_id, root, verify_cmd_id=vid, command=command
+        )
         started = time.monotonic()
         exit_code, output = _run_shell(command, root, timeout_s, shell=shell)
         duration_ms = int((time.monotonic() - started) * 1000)
@@ -365,3 +371,162 @@ def run_verify(
         attempt_id=attempt_id, closed_on=receipts.worktree_sha(root, item_scope)
     )
     return command, exit_code, window
+
+
+# --- an oracle the run wrote itself -----------------------------------------
+
+# Shell tokens that end one command and begin another. A `-m` after any of
+# these belongs to whatever the new command is, not to the interpreter before
+# it, which is what keeps `python -m pytest && grep -m 1 x y` from reporting
+# two modules.
+_COMMAND_SEPARATORS = frozenset(("&&", "||", "|", ";", "&", "(", ")", "{", "}"))
+
+
+def shadowing_modules(command: str, root: Path) -> list[tuple[str, str]]:
+    """``(module, path)`` for each ``-m NAME`` this command resolves inside ``root``.
+
+    **The failure.** Every verify in run ``r_82a8ccd47e77`` was
+    ``./.venv/bin/python -m pytest``. ``-m`` puts the working directory first
+    on ``sys.path``, so all 24 of them executed ``pytest.py`` *in the
+    repository root, written by the run itself* as a stand-in for pytest (the
+    pinned interpreter carried only pip and pygame and the prompt forbade
+    installing more). It happened to be fine: the shim delegates to real pytest
+    when it is importable, and a mutation of ``_move_entity`` failed 72 of 114
+    tests. But every tick in that run rested on an oracle one of its own items
+    authored, the harness could not tell, and nothing recorded it.
+
+    **Detection only, and deliberately.** Nothing here refuses anything. A
+    project's own test runner at the repository root is a normal thing to have,
+    an item's tests are agent-authored in any case, and a refusal built on this
+    would stop the legitimate case and the suspect one with the same words. See
+    `record_shadowed_modules` for what is done with the answer.
+
+    **Only ``-m``.** A script path (``python tests/run.py``) names the file it
+    executes, so there is nothing hidden to report; a bare ``pytest`` resolved
+    off ``PATH`` is a different mechanism and has not been observed on a run.
+    What makes ``-m`` worth a line is that the resolution is implicit and the
+    working directory silently outranks the interpreter's own site-packages.
+
+    The parse is `shlex` plus one rule: a ``-m`` counts when some token since
+    the last command separator is an interpreter (a basename beginning
+    ``python``). That reads the whole of `r_82a8ccd47e77`'s corpus correctly
+    (24 ``pytest``, 2 ``compileall``, nothing else) and rejects ``grep -m 1``,
+    ``sort -m`` and ``uname -m``, which are the flag's other users. It does not
+    see inside a nested ``sh -c '...'``, and that is accepted: this is an
+    instrument, and an instrument that is silent on an unusual case is worth
+    more than one that guesses at it.
+
+    A command `shlex` cannot tokenise answers empty. It is about to be executed
+    by the shell that *can* parse it, and a detector that raised where the
+    verify itself would have run is the instrument breaking the run it watches.
+    """
+    try:
+        tokens = shlex.split(command, comments=False)
+    except ValueError:
+        return []
+    found: list[tuple[str, str]] = []
+    interpreter = False
+    for index, token in enumerate(tokens):
+        if token in _COMMAND_SEPARATORS:
+            interpreter = False
+            continue
+        if not token.startswith("-") and token.rsplit("/", 1)[-1].startswith("python"):
+            interpreter = True
+            continue
+        if token == "-m" and interpreter and index + 1 < len(tokens):
+            name = tokens[index + 1]
+            if name.startswith("-"):
+                continue
+            head = name.split(".", 1)[0]
+            for candidate in (Path(root) / f"{head}.py", Path(root) / head / "__init__.py"):
+                if candidate.exists():
+                    found.append((name, str(candidate.relative_to(Path(root)))))
+                    break
+    return found
+
+
+def _added_by_this_run(
+    conn: sqlite3.Connection, run_id: str, root: Path, relative: str
+) -> str | None:
+    """The run's own commit that introduced ``relative``, or None.
+
+    Two cheap questions, in the order that makes the second rare. The file is
+    the run's if git has never heard of it, because the preamble commit takes
+    ``git add -A`` of the whole tree before item 1 exists (`cli._commit_preamble`)
+    and the run root is nobody else's working directory: an untracked file
+    there arrived after the run started. Otherwise, the commit that added it is
+    asked of git and matched against the shas this run recorded on
+    ``commit.made``. Anything else means the file predates the run's work, which
+    is the ordinary case for a project that ships its own runner.
+
+    ``"uncommitted"`` rather than a sha for the first case, because there is no
+    sha to give and "" would read as "no answer".
+    """
+    added = subprocess.run(
+        ["git", "-C", str(root), "log", "--diff-filter=A", "--format=%H", "-1",
+         "--", relative],
+        capture_output=True,
+        text=True,
+        env=safety.agent_env(dict(os.environ)),
+    )
+    sha = added.stdout.strip() if added.returncode == 0 else ""
+    if not sha:
+        return "uncommitted"
+    ours = {
+        json.loads(data).get("sha")
+        for (data,) in conn.execute(
+            "SELECT data FROM event WHERE run_id = ? AND type = 'commit.made'",
+            (run_id,),
+        )
+    }
+    return sha if sha in ours else None
+
+
+def record_shadowed_modules(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    run_id: str,
+    item_id: str,
+    root: Path,
+    *,
+    verify_cmd_id: str,
+    command: str,
+) -> None:
+    """Emit ``verify.shadowed`` for each module this verify resolves in the tree.
+
+    Called immediately before the command executes, so the event is in the
+    stream ahead of the ``verify.ran`` it qualifies and an operator reading
+    either meets the other. One event per module per execution, not per verify:
+    a retry that resolves the same shim again is a second execution resting on
+    it, and collapsing the two would make "how many ticks stood on this" a
+    question the stream could not answer.
+
+    ``authored_by`` is the whole diagnosis and is what the parse alone could
+    not give: a repository that ships ``conftest.py`` or its own ``tasks.py``
+    resolves modules out of its root all day and is not the finding. It is the
+    sha of this run's commit that introduced the file, ``"uncommitted"`` for
+    one no commit has taken yet, and ``None`` when the file predates the run,
+    which is the ordinary case and is still recorded: what the harness knows
+    is the resolution, and who wrote it is the qualifier.
+
+    Costs nothing on the ordinary verify. The parse is a `shlex.split`, the
+    resolution is at most two `Path.exists` calls per ``-m``, and git is asked
+    only when a shadowing file was actually found, which on a target with no
+    module of that name at its root is never.
+    """
+    for module, relative in shadowing_modules(command, Path(root)):
+        append_event(
+            conn,
+            path,
+            run_id,
+            "verify.shadowed",
+            item_id=item_id,
+            data={
+                "item_id": item_id,
+                "verify_cmd_id": verify_cmd_id,
+                "command": command,
+                "module": module,
+                "path": relative,
+                "authored_by": _added_by_this_run(conn, run_id, Path(root), relative),
+            },
+        )

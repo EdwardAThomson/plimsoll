@@ -28,7 +28,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 26
+SCHEMA_VERSION = 27
 
 STATE_DIR = ".plimsoll"
 # Run roots created before the tool was named carry `.harness/`. They are read
@@ -321,6 +321,18 @@ EVENT_TYPES: tuple[str, ...] = (
     # cost_usd}`; `model_served` is NULL where the route reported none, never
     # backfilled from intent, on the same rule `attempt.model_served` follows.
     "step.model",
+    # v27. A verify whose `python -m NAME` resolves to a file inside the run
+    # root. `-m` puts the working directory first on `sys.path`, so the tree
+    # the run is building silently outranks the interpreter's own packages:
+    # all 24 verifies of `r_82a8ccd47e77` ran `pytest.py` written by the run
+    # itself. Detection only, never a refusal — a project's own test runner at
+    # its root is a normal thing to have and an item's tests are agent-authored
+    # in any case. Not `verify.suspect`, which means "every attempt failed the
+    # same way, so look at the verify": this fires on the passing run, which is
+    # exactly the one nobody looks at. Carries `authored_by`, the sha of this
+    # run's commit that introduced the file, `"uncommitted"` for one no commit
+    # has taken, or null when the file predates the run.
+    "verify.shadowed",
 )
 
 _EVENT_TYPE_SQL = ", ".join(f"'{t}'" for t in EVENT_TYPES)
@@ -1110,6 +1122,12 @@ ALTER TABLE run ADD COLUMN model_tiers TEXT;
 """
 )
 
+# The event registry admits `verify.shadowed`, and the CHECK that lists the
+# admitted types is baked into the event table, so this is v8's rebuild and
+# nothing else. No column, no table, no trigger: the whole of the change is one
+# more string the constraint will accept.
+_DDL_V27 = _DDL_V8
+
 _MIGRATIONS: dict[int, str] = {
     1: _DDL_V1,
     2: _DDL_V2,
@@ -1137,6 +1155,7 @@ _MIGRATIONS: dict[int, str] = {
     24: _DDL_V24,
     25: _DDL_V25,
     26: _DDL_V26,
+    27: _DDL_V27,
 }
 
 TABLES = (
