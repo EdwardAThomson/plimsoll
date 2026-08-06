@@ -30,7 +30,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from plimsoll import blocked, bounds, isolation, queue, receipts
+from plimsoll import blocked, bounds, footprint, isolation, queue, receipts
 from plimsoll.events import append_event
 from plimsoll.interpret import RefusingHumanOverwrite
 from plimsoll.loop_errors import EmptyExtraction
@@ -359,6 +359,7 @@ class ItemAttempt:
         self.spent += sum(u.cost_usd for u in result.usages if u.cost_usd is not None)
         self.transport += result.transport_retries
         self._record_step_model(result)
+        self._record_footprint(result)
         # 1b-15: a metering backend that missed its price table announces the
         # gap in the event stream — once per distinct model per step — so an
         # unmetered attempt on a metered backend is visible, never a silent
@@ -450,6 +451,45 @@ class ItemAttempt:
                 "cost_usd": sum(costs) if costs else None,
             },
         )
+
+    def _record_footprint(self, result: StepResult) -> None:
+        """`worker_footprint` (schema v28): what this step's process tree cost.
+
+        Beside `_record_step_model` and for the identical reason. Every
+        executor's every step result passes through `step_done`, so a route
+        that starts sampling gets recorded without a second wiring, and a route
+        that samples nothing writes nothing. That is the difference between
+        this and the machinery LATER.md keeps having to describe: the recorder
+        is on the path the run already takes, not on a path a caller must
+        remember to take.
+
+        Silent in three cases and each is a true statement. A result with no
+        step names nothing to key the row on. A result with no footprint was
+        produced by a route that forks no delegate session, or on a platform
+        with no readable `/proc`. And `footprint.record` refuses a footprint
+        with too few samples behind it, because that is one instant of a
+        step rather than that step's peak.
+
+        Nothing here may end an item. `footprint.record` swallows its own
+        database errors; this adds the one thing it cannot see, which is a
+        `beat_now` clock or an attribute access going wrong on a hand-built
+        result in a test. A watcher that can fail the thing it watches has
+        made a worse run, not a better record.
+        """
+        if not result.step or result.footprint is None:
+            return
+        try:
+            footprint.record(
+                self.conn,
+                self.run_id,
+                self.item_id,
+                self.attempt,
+                result.footprint,
+                step=result.step,
+                now=self.beat_now(),
+            )
+        except Exception:  # noqa: BLE001 - a watcher never decides anything
+            return
 
     def over_ceiling(self) -> str | None:
         """The §5 ceiling check, in the unit this run's backend charges in.

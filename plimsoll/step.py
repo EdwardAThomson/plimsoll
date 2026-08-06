@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from plimsoll import bounds
+from plimsoll.footprint import Footprint
 from plimsoll.loop_errors import EmptyExtraction, UnknownTool
 from plimsoll.payload import StepPayload
 from plimsoll.step_tools import STEP_TOOLS, _dispatch_tool
@@ -82,6 +83,17 @@ class StepResult:
     # half of the pair (what answered). Blank falls back to the attempt's
     # configured model, which is what every pre-tiering run used.
     model_requested: str = ""
+    # The peak of this step's own process subtree, when the route that ran it
+    # sampled one (`plimsoll/footprint.py`). Carried here for the same reason
+    # `step` is: `attempt.step_done` records it, every executor's result passes
+    # through that one method, and a route that starts sampling later reports
+    # it without anyone remembering to wire a second argument through.
+    #
+    # None means "not sampled", never "sampled and found nothing". The LOOP
+    # and Codex routes fork no delegate session and truthfully have nothing to
+    # report, and conflating that with a zero-byte worker is how a measured
+    # reservation could quietly become a measurement of the wrong thing.
+    footprint: Footprint | None = None
 
 
 # The user-role splice that stands in for a condensed span. A marker, not a

@@ -465,7 +465,14 @@ def test_a_stamped_rewrite_is_the_named_limit_control(repo, db):
 
 
 def _capture_argv(monkeypatch) -> list[list[str]]:
-    """Record every argv `DelegateExecutor` builds; run no CLI at all."""
+    """Record every argv `DelegateExecutor` builds; run no CLI at all.
+
+    Patched at `footprint.run_watched` since schema v28 (2026-08-06): the
+    delegate step's fork moved behind that wrapper so the child's process
+    subtree can be sampled while it runs (`plimsoll/footprint.py`). Same seam,
+    one name further out, and this is still the last point before a process
+    would exist. What the argv carries is unchanged and is what this asserts.
+    """
     seen: list[list[str]] = []
 
     class _Done:
@@ -477,7 +484,7 @@ def _capture_argv(monkeypatch) -> list[list[str]]:
         seen.append(list(argv))
         return _Done()
 
-    monkeypatch.setattr("plimsoll.executor.subprocess.run", fake_run)
+    monkeypatch.setattr("plimsoll.executor.footprint.run_watched", fake_run)
     return seen
 
 

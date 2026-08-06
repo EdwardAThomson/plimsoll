@@ -650,7 +650,15 @@ def _emit_run_started_once(
             # ceiling is spend the operator chose, capacity is the machine
             # nobody chose, and a run can be well inside the first and out of
             # the second.
-            "capacity": capacity.probe().pinned(),
+            # The reading is taken now; what a worker is assumed to want is
+            # read from what earlier runs against this target measured
+            # (`capacity.worker_memory`), excluding this run, which has
+            # measured nothing yet and must not be able to move its own pin.
+            # That exclusion is also what makes this pin true for the whole
+            # run rather than only at the instant it was written.
+            "capacity": capacity.probe().pinned(
+                capacity.worker_memory(conn, exclude_run_id=run_id)
+            ),
         },
     )
 

@@ -577,7 +577,21 @@ def parallel_batch(
         # sessions and find out from the OOM killer. Narrowed rather than
         # refused: capacity.affordable_workers never returns zero, because
         # declining to run anything is an outage rather than a safeguard.
-        allowed, reason = capacity.affordable_workers(len(wanted))
+        #
+        # The megabytes are this target's own, when it has enough of them.
+        # `worker_memory` reads the delegate step subtrees recorded against
+        # this `state.db` by runs that ended before this one and returns a
+        # measured reservation once there are enough, from enough runs; short
+        # of that it returns the guess and says so. Read here, at the dispatch,
+        # rather than taken from what `run.started` pinned, for the same reason
+        # the reading is re-probed here: this function is the one that spends
+        # the number, and a value it merely inherited could not be shown to be
+        # the value it used. The two agree by construction anyway, since both
+        # exclude this run, so both see the same rows for its whole life.
+        worker = capacity.worker_memory(conn, exclude_run_id=run_id)
+        allowed, reason = capacity.affordable_workers(
+            len(wanted), worker_mb=worker.mb
+        )
         if reason is not None:
             log(f"narrowing the batch to {allowed}: {reason}")
         batch = wanted[:allowed] if allowed > 1 else []
