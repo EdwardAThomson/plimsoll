@@ -652,10 +652,17 @@ def cmd_run(args: argparse.Namespace) -> int:
             # passing criterion is therefore suspect on its face. Saying it on
             # an adopt run would be crying wolf at the ordinary case, which is
             # how a signal stops being read.
+            #
+            # It says what will happen rather than what to think about it
+            # (2026-08-05): on this disposition these criteria are discounted
+            # at the ending (`lifecycle.discount_vacuous`), so an operator who
+            # wants one of them counted has this moment, before any money is
+            # spent, to correct it or sharpen the prompt.
             print(
-                "  on a `create` run that is worth a look: a criterion true"
-                " before the work started cannot be evidence that the work"
-                " happened.",
+                "  on a `create` run a criterion true before the work started"
+                " cannot be evidence that the work happened, so these will not"
+                " count toward the verdict. Any that should: stop now and"
+                " correct them.",
                 flush=True,
             )
             for result in already:
