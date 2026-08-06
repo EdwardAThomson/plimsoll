@@ -421,3 +421,75 @@ def test_commit_session_control_the_payload_is_still_a_note_never_a_transcript(
     assert PREPARE_SENTINEL not in commit.render(), (
         "PREPARE's note reached COMMIT: the carry is accumulating history"
     )
+
+
+# --- the payload stops asking COMMIT to do what it cannot ------------------
+
+
+def _rendered(step: str) -> str:
+    """One payload per step, built the way `assemble_payload` builds them."""
+    from plimsoll.payload import StepPayload, PinnedContext
+
+    return StepPayload(
+        step=step,
+        pinned=PinnedContext(
+            goal="g",
+            item_id="i_000000000001",
+            state="running",
+            statement="write the thing",
+            verify_commands=("true",),
+            blocked=(),
+            verify_ids=("v1",),
+        ),
+        carry="staged diff: 2 file(s), +7 -0",
+    ).render()
+
+
+def test_commit_is_told_it_has_no_tools_and_what_to_write_from():
+    """The defect `r_c393aac18630` wrote into permanent git history.
+
+    That run put 21 lines of literal ``<invoke ...>`` markup into its commit
+    bodies, against zero on the two runs before it. The cause was one sentence
+    rendered to every step, "Reading git is fine and often useful", which
+    stopped being true for COMMIT when it stopped resuming the work phase's
+    session: it has no tools on either executor path, so it tried, failed, and
+    the attempt was prose by the time anyone saw it.
+
+    Fails before the fix, where COMMIT is told looking is useful.
+    """
+    body = _rendered("COMMIT")
+
+    assert "Reading git" not in body
+    assert "no tools in this step" in body
+    # and it is told what it *does* have, or the prohibition is all it gets
+    assert "item statement" in body
+    assert "verify outcome" in body
+    assert "the note the previous step returned" in body
+
+
+def test_commit_session_control_the_working_steps_may_still_read_git():
+    """The control: the fix must not silence the steps that can look.
+
+    PREPARE and EXECUTE hold tools and run in the item's worktree, where
+    reading git is exactly as useful as the original sentence said. A fix that
+    removed the invitation everywhere would pass the test above and take a
+    real capability away from the two steps that do the work.
+    """
+    for step in ("PREPARE", "EXECUTE"):
+        body = _rendered(step)
+        assert "Reading git" in body, step
+        assert "no tools in this step" not in body, step
+
+
+def test_commit_session_control_every_step_is_still_told_the_commit_is_the_harness_s():
+    """The other control: the git-ownership rule is not step-specific.
+
+    `_commit_block` exists because a delegate committed on all six items of
+    `r_bf597934b31e`. Splitting one sentence out of it must not split the
+    prohibition, which every step needs and which the harness checks rather
+    than merely asks.
+    """
+    for step in ("PREPARE", "EXECUTE", "COMMIT"):
+        body = _rendered(step)
+        assert "The commit is the harness's, not yours" in body, step
+        assert "This is checked, not merely asked." in body, step

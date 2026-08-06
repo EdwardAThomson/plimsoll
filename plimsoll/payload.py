@@ -307,13 +307,52 @@ class StepPayload:
             "subject nobody derived, and it takes the diff out of the "
             "harness's commit, which then records the item as having changed "
             "almost nothing. Leave your work in the worktree; that is what "
-            "gets committed. Reading git — `git status`, `git log`, `git "
-            "diff` — is fine and often useful.\n"
+            "gets committed. " + self._reading_git() + "\n"
             "This is checked, not merely asked. If the run root's history "
             "moves during this item's landing and the harness did not move "
             "it, the item's tick is refused, the branch is put back where it "
             "was, and the attempt is recorded as failed no matter how well "
             "the work itself went.\n\n"
+        )
+
+    def _reading_git(self) -> str:
+        """Whether this step can go and look, which is not the same per step.
+
+        The sentence this replaces said "Reading git is fine and often useful"
+        to every step. It is true of PREPARE and EXECUTE, which hold tools and
+        work in the item's worktree. It became false for COMMIT when
+        `step_tools.CONTINUES_SESSION` stopped that step resuming the work
+        phase's session (2026-08-06): COMMIT holds no tools on either executor
+        path, so an invitation to inspect is an invitation it cannot accept.
+
+        Run ``r_c393aac18630`` is what this is written against. Sixteen items,
+        Opus, no resumed session, and **21 lines of literal ``<invoke ...>``
+        tool-call markup in the commit bodies**, git output and all, against
+        zero on the two runs that preceded it. The model was told looking was
+        useful, could not look, and emitted the attempt as prose into a commit
+        message that is now permanent. The baseline run had the transcript and
+        never needed to ask.
+
+        So the fix is not to make COMMIT quieter but to stop asking it a
+        question it cannot answer, and to name what it does have instead. All
+        three inputs already reach it: the item statement, ``carry`` (the diff
+        stat and verify outcome), and EXECUTE's returned note, which existed
+        from the beginning and which nothing read until the same day.
+        """
+        if self.step != "COMMIT":
+            return (
+                "Reading git — `git status`, `git log`, `git diff` — is fine "
+                "and often useful."
+            )
+        return (
+            "**You have no tools in this step and cannot run anything, git "
+            "included.** Do not attempt a tool call: an attempted call is not "
+            "executed, it is written into the commit message as text, where it "
+            "stays. Write the body from what is already in this payload and "
+            "nothing else: the item statement above, the staged diff and "
+            "verify outcome in the input at the end, and the note the previous "
+            "step returned. If something is not in those, it does not go in "
+            "the message."
         )
 
     def _memory_block(self) -> str:
