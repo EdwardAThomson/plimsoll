@@ -50,23 +50,30 @@ differs.
 flowchart TD
     P["one prompt"] --> S[SURVEY]
     S --> I["INTERPRET<br/>goal, mode, acceptance criteria"]
-    I --> PL["PLAN<br/>checklist: items, scopes, deps, verifies"]
-    PL --> F{"freeze<br/>5 judgements"}
+    I --> AP{"can a criterion fail?<br/>static read, then probe<br/>against the unbuilt tree"}
+    AP -->|"vacuous"| RV["revise once,<br/>or drop, or refuse the run"]
+    RV --> I
+    AP -->|"can fail"| PL["PLAN<br/>checklist: items, scopes, deps, verifies"]
+    PL --> F{"freeze<br/>6 judgements"}
     F -->|refused| PL
-    F -->|accepted| L["the loop"]
+    F -->|accepted| FB["acceptance baseline<br/>anything true here proves nothing"]
+    FB --> L["the loop"]
 
-    L --> W["work phase<br/>per-item git worktree<br/>PREPARE, EXECUTE"]
+    L --> W["work phase<br/>per-item git worktree<br/>PREPARE, EXECUTE<br/>payload pins a repo map"]
     W --> B{"landing barrier<br/>ordinal order, one at a time"}
     B --> LA["land phase<br/>apply diff into the run root"]
     LA --> V["run the verifies"]
     V --> G{"receipt gate<br/>exit 0, tree sha matches,<br/>negative control failed"}
     G -->|refused| RT["retry, or park blocked"]
-    G -->|ok| C["harness commit, one per item"]
+    G -->|ok| CG{"did anything else<br/>touch the tree?<br/>foreign commit,<br/>unaccounted write"}
+    CG -->|"yes"| RT
+    CG -->|"no"| C["harness commit, one per item"]
     C --> L
     RT --> L
 
     L -->|queue empty| A["run the acceptance criteria"]
-    A --> E["goal_verified / goal_unverified"]
+    A --> D["discount any that were<br/>already true at the baseline"]
+    D --> E["goal_verified / goal_unverified"]
 
     L -.-> EV[("events.jsonl")]
     EV -.-> WA["watcher<br/>alerts out of band"]
@@ -76,6 +83,14 @@ Independent items run their work phases concurrently, each in its own worktree,
 and land one at a time in checklist order. The barrier is what keeps a receipt
 honest: nothing else touches the run root while an item's verify runs against
 it.
+
+The acceptance criteria are checked at three moments, and the three are not
+redundant. At emission, a criterion that cannot fail is sent back once and then
+dropped or refused. At the freeze baseline, one that has become true because the
+*harness* wrote `SPEC.md`, `ASSUMPTIONS.md` or `checklist.yaml` is caught, which
+the emission probe structurally cannot see. At the ending, whatever was already
+true at the baseline is discounted from the verdict rather than counted with a
+footnote.
 
 ## Running one unattended
 
