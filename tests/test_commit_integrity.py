@@ -578,28 +578,38 @@ def test_commit_integrity_control_an_ordinary_landing_carries_no_span_at_all(rep
     assert made["files"] == 2
 
 
-def test_the_default_is_record_so_an_unset_run_ticks_rather_than_parks(repo, db):
+def test_the_default_is_refuse_so_an_unset_run_parks_rather_than_ticks(repo, db):
     """The default, asserted where it bites rather than only where it is written.
 
-    `bounds.DEFAULT_FOREIGN_COMMIT_POLICY` is `record` because the only
-    measurement of how often a delegate commits on its own is six of six on a
-    run that predates both the work worktree and the prompt asking it not to,
-    and defaulting to `refuse` would park items at a rate nobody has measured
-    under the code that runs now. This is that decision reaching an item: the
-    run row is left exactly as `_insert_run_row` would leave it with no flag
-    given, and the item ticks.
+    `bounds.DEFAULT_FOREIGN_COMMIT_POLICY` was `record` while the only
+    measurement of how often a delegate commits on its own was six of six on a
+    run predating both the work worktree and the COMMIT step's tool
+    restriction. It became `refuse` on 2026-08-06, when three runs and thirty
+    landings under that restriction put the rate at zero. This is that decision
+    reaching an item: the run row is left exactly as `_insert_run_row` would
+    leave it with no flag given, and the item is refused rather than ticking.
+
+    The pairing matters. `_a_run_row_written_before_v25_reads_back_as_the_
+    default` asserts the *other* half, that a run with no recorded answer still
+    reads `record`, because a run that had no detection cannot be resumed into
+    a strictness it never had. A fresh run and a legacy row now take different
+    answers, and both are asserted where they bite.
     """
     conn, path = db
     _mk_item(conn, A, ordinal=0, verify="test -f alpha.py")
     _freeze(conn)
-    assert bounds.foreign_commit_policy(conn, RUN_ID) == "record"
+    assert bounds.DEFAULT_FOREIGN_COMMIT_POLICY == "refuse"
+    conn.execute(
+        "UPDATE run SET on_foreign_commit = ? WHERE id = ?",
+        (bounds.DEFAULT_FOREIGN_COMMIT_POLICY, RUN_ID),
+    )
     worker = Worker(
         {A: _writes("alpha.py", "a = 1\n")},
         at_commit={A: _commits_everything("unprompted, as observed")},
     )
 
-    assert _run(conn, path, A, repo, worker) == "done"
-    assert _event_for(path, A, "commit.made")["span"]["from"] is not None
+    assert _run(conn, path, A, repo, worker) != "done"
+    assert _event_for(path, A, "commit.made") is None
 
 
 def test_a_run_row_written_before_v25_reads_back_as_the_default(tmp_path):
@@ -622,6 +632,10 @@ def test_a_run_row_written_before_v25_reads_back_as_the_default(tmp_path):
                 (RUN_ID, NOW),
             )
         assert bounds.foreign_commit_policy(conn, RUN_ID) == "record"
+        assert bounds.LEGACY_FOREIGN_COMMIT_POLICY == "record"
+        assert bounds.DEFAULT_FOREIGN_COMMIT_POLICY == "refuse", (
+            "a legacy row and a fresh run must not share an answer"
+        )
         # And a run id nothing wrote, which is every unit test that drives an
         # item without a run row.
         assert bounds.foreign_commit_policy(conn, "r_nosuchrun00") == "record"

@@ -1464,19 +1464,23 @@ def build_parser() -> argparse.ArgumentParser:
         default=bounds.DEFAULT_FOREIGN_COMMIT_POLICY,
         help="what to do when something other than the harness commits in the"
         " run root during an item's landing, which a delegate has been"
-        " observed doing unprompted. 'record' (the default) lets the item's"
-        " tick stand and corrects the record instead: commit.made reports the"
-        " true span of the item's history and names the commits nobody asked"
-        " for. 'refuse' fails the item and rewinds the branch. The default is"
-        " the looser one deliberately: the only measurement of how often this"
-        " happens is six of six items on a run that predates both the work"
-        " worktree and the step prompt asking the delegate not to, so"
-        " defaulting to 'refuse' would park items at a rate nobody has"
-        " measured under the code that runs now. 'record' still emits the"
-        " event, so one run measures it. Neither value affects a rewritten"
-        " history (an amend, a reset, a branch move), which halts the item"
-        " always: a run may choose how to attribute an extra commit and may"
-        " not choose to tolerate its own history being unmade.",
+        " observed doing unprompted. 'refuse' (the default) fails the item and"
+        " rewinds the branch. 'record' lets the item's tick stand and corrects"
+        " the record instead: commit.made reports the true span of the item's"
+        " history and names the commits nobody asked for. The default was the"
+        " looser one until 2026-08-06, because the only measurement of how"
+        " often this happens was six of six items on a run predating both the"
+        " work worktree and the COMMIT step's tool restriction, and defaulting"
+        " to 'refuse' on that would have parked items at a rate nobody had"
+        " measured under the code that runs now. Three runs and thirty"
+        " landings later the measured rate is zero, so the stronger guarantee"
+        " costs nothing an operator will meet. Pass 'record' to go back to"
+        " annotating rather than failing, which is what you want if a route's"
+        " CLI has no equivalent of the tool restriction that made the rate"
+        " zero. Neither value affects a rewritten history (an amend, a reset,"
+        " a branch move), which halts the item always: a run may choose how to"
+        " attribute an extra commit and may not choose to tolerate its own"
+        " history being unmade.",
     )
     run.add_argument(
         "--ceiling-unit",

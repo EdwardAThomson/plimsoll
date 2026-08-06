@@ -321,31 +321,64 @@ FOREIGN_COMMIT_POLICIES = ("record", "refuse")
 # pre-stage-1 number. Flipping it later is a one-word change here and a line
 # in `docs/SCHEMA.md`.
 #
+# **Flipped to `refuse` on 2026-08-06, and the paragraphs above are kept as
+# written because they are the argument the measurement answered.** Three runs
+# since `--tools ""` reached the COMMIT invocation: `r_96187080b710` (7 items),
+# `r_4ee74497d0f8` (8 items), `r_82a8ccd47e77` (17 items, a pygame RPG). Zero
+# `commit.made` events carried a `span` key across all thirty landings, and
+# every commit in all three run roots is authored by the harness. Against six
+# of six before the restriction, that is the rate the loose default was waiting
+# on. `refuse` is the stronger guarantee and, at an observed rate of zero, it
+# costs nothing an operator will meet.
+#
+# What would send it back to `record`: a run that meets a foreign commit for a
+# reason nobody has anticipated, most plausibly a route whose CLI has no
+# equivalent of `--tools ""` (`codex-cli`'s restriction is a different flag and
+# `openrouter` has no subprocess at all). A run that parks its whole checklist
+# on this is the failure the loose default existed to prevent, and it is now
+# one word away again.
+#
 # What the setting deliberately cannot do is admit an *ancestry break*. That
 # is not a strictness dial: it is history being rewritten under a run, which
 # can discard a commit an already-earned receipt cites, and no value of this
 # column reaches it. See `loop._foreign_commit`.
-DEFAULT_FOREIGN_COMMIT_POLICY = "record"
+DEFAULT_FOREIGN_COMMIT_POLICY = "refuse"
+
+# What a run that never recorded an answer is read as, which is **not** the
+# same question as what a new run defaults to, and stopped being the same
+# answer when the default flipped on 2026-08-06.
+#
+# A database written before v25 has no column because that run had no
+# detection: it could not have refused a foreign commit, because nothing was
+# looking for one. Reading such a row back as `refuse` would make a resumed
+# run stricter than the run it is resuming ever was, and would park items on a
+# rule that did not exist when their siblings ticked. `record` is what those
+# runs actually did, so it is what they are read as.
+#
+# The same value answers a run id that is not in the table at all, which is
+# every unit test that drives an item without inserting a run row. That is the
+# conservative reading rather than the honest one, and it is deliberate: it
+# keeps a policy read from becoming a precondition of running an item, and it
+# keeps the flip from silently re-scoring tests that were never about this.
+LEGACY_FOREIGN_COMMIT_POLICY = "record"
 
 
 def foreign_commit_policy(conn: sqlite3.Connection, run_id: str) -> str:
     """This run's recorded answer to a commit the harness did not make.
 
-    Falls back to `DEFAULT_FOREIGN_COMMIT_POLICY` for a row that has no such
-    column and for a run id that is not there at all. The first is a database
-    written before v25, where the honest reading is that the run had no
-    detection and therefore refused nothing; the second is every unit test
-    that drives an item without inserting a run row, and answering it with a
-    crash would make a policy read a precondition of running an item.
+    Falls back to `LEGACY_FOREIGN_COMMIT_POLICY`, not to the default a fresh
+    run takes, for a row that has no such column and for a run id that is not
+    there at all. See that constant for why those two are no longer the same
+    answer.
     """
     try:
         row = conn.execute(
             "SELECT on_foreign_commit FROM run WHERE id = ?", (run_id,)
         ).fetchone()
     except sqlite3.OperationalError:
-        return DEFAULT_FOREIGN_COMMIT_POLICY
+        return LEGACY_FOREIGN_COMMIT_POLICY
     if row is None or row[0] not in FOREIGN_COMMIT_POLICIES:
-        return DEFAULT_FOREIGN_COMMIT_POLICY
+        return LEGACY_FOREIGN_COMMIT_POLICY
     return row[0]
 
 
