@@ -473,6 +473,55 @@ def goal_verdict(mode: str, verdict: interpret.AcceptanceVerdict) -> str:
 VACUITY_DISPOSITIONS = ("create",)
 
 
+def discounts_vacuous(conn: sqlite3.Connection, run_id: str) -> bool:
+    """Does a criterion that passed at freeze leave this run's verdict?
+
+    Two conditions, and the second is the 2026-08-06 reconciliation.
+
+    **The disposition.** ``create`` only (`VACUITY_DISPOSITIONS`). On ``adopt``
+    and ``extend`` the run is pointed at a tree that already holds work, so a
+    criterion passing at freeze is passing against something real and is
+    frequently the point.
+
+    **The tree, as measured when the criteria were written.**
+    ``interpret.probes_the_tree`` asks whether the target directory held any
+    work at the moment the model emitted its criteria, and INTERPRET records the
+    answer as ``probed`` on ``interpret.completed``. It has to be read back from
+    there rather than measured here: by the ending the tree is full of the run's
+    own output and the question cannot be asked again.
+
+    That second condition exists because the emission-time probe and this
+    disagreed on one case, and disagreed in the direction that loses evidence. A
+    ``create`` run against a directory that already contains code
+    (``classify_decision`` reads documentation, so a package with no README
+    classifies ``create``) is deliberately *not* probed at emission, on the
+    argument that its criteria may perfectly well be true of the code already
+    there and dropping them would be the ``adopt`` defect reached by another
+    road. This discounted them anyway. Now both halves ask the same question of
+    the same measurement.
+
+    **Absent means "predates the measurement", not false.** A run interpreted
+    before ``probed`` existed, and any run whose queue was built without
+    INTERPRET at all, has no such key; those keep the disposition-only rule they
+    ended under, so a database written yesterday reads today exactly as it did.
+    The record cannot be reconstructed and inventing a False for it would
+    silently uncount criteria on the very runs the discount was written for.
+    """
+    row = conn.execute(
+        "SELECT disposition FROM run WHERE id = ?", (run_id,)
+    ).fetchone()
+    if (row[0] if row else None) not in VACUITY_DISPOSITIONS:
+        return False
+    completed = conn.execute(
+        "SELECT data FROM event WHERE run_id = ? AND type = 'interpret.completed'"
+        " ORDER BY seq DESC LIMIT 1",
+        (run_id,),
+    ).fetchone()
+    if completed is None:
+        return True
+    return bool(json.loads(completed[0]).get("probed", True))
+
+
 def discount_vacuous(
     conn: sqlite3.Connection,
     run_id: str,
@@ -494,16 +543,20 @@ def discount_vacuous(
     executed, still one ``acceptance.ran`` event, still named in full under the
     summary's ``vacuous`` key and still amendable by id.
 
-    **Only on ``create``** (`VACUITY_DISPOSITIONS`). This is the whole of the
-    safety argument and it is not a heuristic. On ``adopt`` and ``extend`` the
-    run is pointed at a tree that already contains work, so a criterion that
-    passes at freeze is passing against something real, and is frequently the
-    point: half the criteria describe an end state that already holds and the
-    run is responsible for it still holding at the end. Discounting there
-    would empty the verdict of most of its content and turn a genuinely
-    verified run vacuous, which is a worse defect than the one being fixed and
-    in the same direction. `freeze_baseline`'s docstring made exactly this
-    distinction when it refused to become a refusal, and this keeps it.
+    **Only where `discounts_vacuous` says so**, which is a ``create`` run whose
+    target directory held no work when its criteria were written. This is the
+    whole of the safety argument and it is not a heuristic. On ``adopt`` and
+    ``extend`` the run is pointed at a tree that already contains work, so a
+    criterion that passes at freeze is passing against something real, and is
+    frequently the point: half the criteria describe an end state that already
+    holds and the run is responsible for it still holding at the end.
+    Discounting there would empty the verdict of most of its content and turn a
+    genuinely verified run vacuous, which is a worse defect than the one being
+    fixed and in the same direction. `freeze_baseline`'s docstring made exactly
+    this distinction when it refused to become a refusal, and this keeps it. A
+    ``create`` run against a tree that already holds code is the same argument
+    with a different label on it, which is why the disposition alone is not the
+    test; `discounts_vacuous` has that history.
 
     **A pass, never a failure.** A criterion is discounted only if it passed at
     freeze *and* passed here. One that passed at freeze and failed at the end
@@ -521,10 +574,6 @@ def discount_vacuous(
     the verdict, so a recheck weeks later gets the same answer as the ending
     did; `interpret.passed_at_freeze` says why that read is the durable one.
     """
-    row = conn.execute(
-        "SELECT disposition FROM run WHERE id = ?", (run_id,)
-    ).fetchone()
-    disposition = row[0] if row else None
     at_freeze = interpret.passed_at_freeze(conn, run_id)
     already = set(at_freeze)
     vacuous = (
@@ -533,7 +582,7 @@ def discount_vacuous(
             for result in verdict.results
             if result.criterion_id in already and result.passed
         )
-        if disposition in VACUITY_DISPOSITIONS
+        if discounts_vacuous(conn, run_id)
         else ()
     )
     return interpret.AcceptanceVerdict(

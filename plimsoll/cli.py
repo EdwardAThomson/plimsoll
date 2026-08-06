@@ -647,17 +647,23 @@ def cmd_run(args: argparse.Namespace) -> int:
             " criteria already pass before any item has run",
             flush=True,
         )
-        if already and interp.decision == "create":
-            # Only on `create`, where the tree was empty a moment ago and a
-            # passing criterion is therefore suspect on its face. Saying it on
-            # an adopt run would be crying wolf at the ordinary case, which is
-            # how a signal stops being read.
+        if already and lifecycle.discounts_vacuous(conn, run_id):
+            # Only where the tree was empty a moment ago and a passing criterion
+            # is therefore suspect on its face. Saying it on an adopt run would
+            # be crying wolf at the ordinary case, which is how a signal stops
+            # being read.
             #
             # It says what will happen rather than what to think about it
-            # (2026-08-05): on this disposition these criteria are discounted
-            # at the ending (`lifecycle.discount_vacuous`), so an operator who
-            # wants one of them counted has this moment, before any money is
-            # spent, to correct it or sharpen the prompt.
+            # (2026-08-05): on such a run these criteria are discounted at the
+            # ending (`lifecycle.discount_vacuous`), so an operator who wants
+            # one of them counted has this moment, before any money is spent, to
+            # correct it or sharpen the prompt.
+            #
+            # Asked of `discounts_vacuous` rather than of `interp.decision`
+            # (2026-08-06), because those two stopped agreeing: a `create` run
+            # against a tree that already holds code keeps its criteria, and a
+            # line promising the operator otherwise is a false prediction about
+            # a verdict half an hour away.
             print(
                 "  on a `create` run a criterion true before the work started"
                 " cannot be evidence that the work happened, so these will not"

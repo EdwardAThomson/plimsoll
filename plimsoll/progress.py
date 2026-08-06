@@ -769,10 +769,14 @@ def _freeze_pass_lines(
     - ``vacuous`` present: they were discounted, the denominator is smaller
       than the number of criteria the run froze, and this is where a reader
       finds out why the two numbers differ.
-    - ``vacuous`` absent, ``passed_at_freeze`` present: an ``adopt`` or
-      ``extend`` run, where passing at freeze is the ordinary case against a
-      tree that already held work. Nothing was discounted and the wording does
-      not claim it was; the footnote is what it always was.
+    - ``vacuous`` absent, ``passed_at_freeze`` present: a run pointed at a tree
+      that already held work, where passing at freeze is the ordinary case.
+      Nothing was discounted and the wording does not claim it was; the footnote
+      is what it always was. Usually ``adopt`` or ``extend``, and since
+      2026-08-06 also a ``create`` run whose target already contained code, so
+      the line says "on this run" rather than naming the disposition
+      (`lifecycle.discounts_vacuous` is the rule, and it is not the disposition
+      alone).
 
     The freeze baseline shipped saying this twice at the terminal and not
     once in a rendering: `cli.cmd_run` prints the baseline's own count at
@@ -836,7 +840,7 @@ def _freeze_pass_lines(
         head = (
             f"{len(named)} of {counted} acceptance criteria also passed at"
             " freeze, against the tree this run was pointed at rather than"
-            " what it built; on this disposition that is ordinary and they"
+            " what it built; on this run that is ordinary and they"
             " are counted:"
         )
     lines = _wrap(head, "    ")

@@ -109,12 +109,16 @@ being honest about.
   command boots the game" ended ``; echo "exit=$?"`` and could not fail on any
   tree, so this one is disposition-blind and applies on all three.
 - The **empty-tree probe** executes the criteria at the moment the model emits
-  them, one step earlier than the freeze baseline, and only when the run is
-  ``create`` *and* ``_tree_is_unbuilt`` says the target directory holds no work
-  to be right about. Both conditions are load-bearing and the second is the one
-  doing the work: ``adopt`` and ``extend`` require an inventory entry, an
-  inventory entry is a file, and a tree with a file in it is not unbuilt. That
-  is why this cannot fire on the runs where passing early is ordinary.
+  them, one step earlier than the freeze baseline, and only when
+  ``probes_the_tree`` says so: the run is ``create`` *and* ``_tree_is_unbuilt``
+  says the target directory holds no work to be right about. Both conditions
+  are load-bearing and the second is the one doing the work: ``adopt`` and
+  ``extend`` require an inventory entry, an inventory entry is a file, and a
+  tree with a file in it is not unbuilt. That is why this cannot fire on the
+  runs where passing early is ordinary. The answer is recorded on
+  ``interpret.completed`` as ``probed``, because the ending needs it and cannot
+  re-measure: `lifecycle.discounts_vacuous` gates the verdict-time discount on
+  the same fact, so the two mechanisms cannot disagree about one run.
 - What a probe finds is not refused outright. It is handed back
   (``revise_acceptance``, one further turn, criteria only; the goal, mode and
   scope of the run are not up for revision by the step being told its checks
@@ -825,6 +829,28 @@ def _tree_is_unbuilt(root: str | Path) -> bool:
     return True
 
 
+def probes_the_tree(decision: str, root: str | Path) -> bool:
+    """Are this run's criteria executed against the tree at the moment they are written?
+
+    The one place the two conditions are conjoined, so that the answer can be
+    *recorded* rather than re-derived. `_sharpen_acceptance` gates the probe on
+    it, `interpret` writes it to ``interpret.completed`` as ``probed``, and
+    `lifecycle.discounts_vacuous` reads it back at the ending. Three readers,
+    one rule, and the middle one is what makes the third possible: by the time
+    the run ends the tree is full of the run's own work, so "was there anything
+    here to be right about" is a question only the emission moment can answer.
+
+    Before this was recorded the two halves disagreed on exactly one case. A
+    ``create`` run against a directory that already holds code (``classify_decision``
+    reads documentation, so a package with no README classifies ``create``)
+    returns False here and its criteria are deliberately not probed, on the
+    argument that they may perfectly well be true of the code already there.
+    The ending discounted them anyway, keyed on the disposition alone: the
+    mechanism that had measured the tree was overruled by the one that had not.
+    """
+    return decision == "create" and _tree_is_unbuilt(root)
+
+
 def _already_true(
     entries: tuple[AcceptanceEntry, ...], root: str | Path, *, shell: str
 ) -> dict[int, str]:
@@ -932,7 +958,7 @@ def _sharpen_acceptance(
     *,
     root: str | Path,
     shell: str,
-    decision: str,
+    probe: bool,
     call_id: str,
 ) -> _SpecArgs:
     """Find the criteria that assert nothing, offer one revision, divert the rest.
@@ -949,8 +975,9 @@ def _sharpen_acceptance(
     that passes today is the ordinary case and frequently the point. A
     ``create`` run against a tree that already holds code (documentation is
     what ``classify_decision`` reads, so this is possible) gets the static half
-    only as well, by the same argument. That gate is ``_tree_is_unbuilt``, and
-    it is a measurement rather than an inference from the disposition.
+    only as well, by the same argument. That gate is ``probes_the_tree``, whose
+    answer the caller passes in as ``probe`` and also records, and it is a
+    measurement rather than an inference from the disposition.
 
     The revision turn is offered once and its failure is not fatal. A reply
     with no ``revise_acceptance`` call, or one whose arguments do not validate,
@@ -958,7 +985,6 @@ def _sharpen_acceptance(
     is strictly the behaviour without this function minus the criteria that
     could not have been evidence. A second model turn is not worth a dead run.
     """
-    probe = decision == "create" and _tree_is_unbuilt(root)
     reasons = _judge_criteria(spec.acceptance, root, shell=shell, probe=probe)
     if not reasons:
         return spec
@@ -1304,8 +1330,14 @@ def interpret(
     # criterion that cannot be evidence is caught at the moment it is emitted,
     # where the cost of noticing is a shell command and nothing has been built
     # to lose. `_sharpen_acceptance` says what each disposition gets.
+    #
+    # Measured here and not inside, because the answer outlives the call: it
+    # goes onto `interpret.completed` below and the ending reads it back
+    # (`lifecycle.discounts_vacuous`). By then the tree is full of the run's own
+    # work and this question can no longer be asked.
+    probed = probes_the_tree(decision, root)
     spec = _sharpen_acceptance(
-        spec, turn, root=root, shell=shell, decision=decision, call_id=call.id
+        spec, turn, root=root, shell=shell, probe=probed, call_id=call.id
     )
 
     gap_assumptions = tuple(
@@ -1426,6 +1458,18 @@ def interpret(
             ],
             "gaps": len(spec.gaps) + len(spec.unparseable),
             "shell": shell,
+            # Whether the criteria above were executed against the target
+            # directory at the moment they were written, which is true exactly
+            # when this is a `create` run and the directory held no work
+            # (`probes_the_tree`).
+            #
+            # Written on **every** disposition and in **both** states, unlike
+            # `vacuous` below, and the difference is the point: absent means
+            # "this interpretation predates the measurement", which is a third
+            # answer and not a false. `lifecycle.discounts_vacuous` depends on
+            # telling those apart, because a run recorded before this existed
+            # must keep the rule it ended under.
+            "probed": probed,
             # Same rule as `passed_at_freeze` on the ending: present only when
             # there is something to say, because a key that is `[]` on every
             # healthy run is a key readers learn to skip. What is here is what
@@ -1886,6 +1930,32 @@ def freeze_baseline(
     bounded to something an operator will not notice; a criterion that needs
     longer than a minute against an unbuilt tree records exit 124, which reads
     as "did not settle" and is the honest answer.
+
+    **Still run on a probed ``create`` run, and this is the second execution.**
+    ``_already_true`` executed the same criteria a step earlier, against the
+    same tree, under this same ceiling, so on those runs a criterion is executed
+    twice before any item starts. That is deliberate, for three reasons and not
+    one:
+
+    - **It is not the same tree.** Between the probe and here, INTERPRET writes
+      ``SPEC.md`` and ``ASSUMPTIONS.md`` and PLAN writes ``checklist.yaml``. A
+      criterion that was false when the model wrote it and is true now is true
+      because the *harness* wrote a file, which is as empty a pass as any and
+      the probe cannot see it. This is the only mechanism that can.
+    - **The probe does not run on three of the four cases.** ``adopt``,
+      ``extend``, and ``create`` against a tree that already holds code all
+      reach here with no earlier execution at all, so skipping this on the
+      fourth would leave the machinery standing for the majority and special
+      case the minority.
+    - **It is the record, not just a check.** ``acceptance.baseline`` is what
+      `passed_at_freeze` reads, and that feeds the ending's discount, `progress`
+      and the terminal. Dropping the pass would drop the rows three renderings
+      stand on.
+
+    The cost is bounded by this function's own ceiling either way: on a probed
+    run every surviving criterion has already been measured to exit non-zero
+    inside a minute against a tree with nothing in it, so the worst case is that
+    minute twice, not a full suite twice.
     """
     return _execute_criteria(
         conn,
