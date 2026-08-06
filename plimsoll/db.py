@@ -325,7 +325,7 @@ EVENT_TYPES: tuple[str, ...] = (
     # root. `-m` puts the working directory first on `sys.path`, so the tree
     # the run is building silently outranks the interpreter's own packages:
     # all 24 verifies of `r_82a8ccd47e77` ran `pytest.py` written by the run
-    # itself. Detection only, never a refusal — a project's own test runner at
+    # itself. Detection only, never a refusal: a project's own test runner at
     # its root is a normal thing to have and an item's tests are agent-authored
     # in any case. Not `verify.suspect`, which means "every attempt failed the
     # same way, so look at the verify": this fires on the passing run, which is

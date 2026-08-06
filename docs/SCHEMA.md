@@ -1407,7 +1407,7 @@ from "I stopped receiving" is the failure P6 names.
 >
 > Emitted by `verify.record_shadowed_modules` immediately before each verify
 > executes, one event per module per execution: a retry that resolves the same
-> shim is a second tick standing on it. `authored_by` is the diagnosis — this
+> shim is a second tick standing on it. `authored_by` is the diagnosis: this
 > run's commit that introduced the file, `"uncommitted"` for one no commit has
 > taken yet, or null when the file predates the run, which is the ordinary case
 > for a project that ships its own runner. `plimsoll progress` groups them by
