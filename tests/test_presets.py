@@ -445,7 +445,14 @@ def _spec_args(assumptions):
         "goal": "Build a CLI that syncs bookmarks between two browsers.",
         "mode": "closed",
         "mode_reason": "the end state is enumerable up front",
-        "acceptance": [{"criterion": "tests pass", "command": "true"}],
+        # A criterion that fails against the empty tree these tests interpret
+        # against. `true` was here until INTERPRET began refusing a command
+        # whose exit status cannot be non-zero, which `true`'s cannot: the
+        # gate under test is auto_decide, and a fixture that trips a different
+        # refusal on the way to it tests the other one.
+        "acceptance": [
+            {"criterion": "the artifact exists", "command": "test -f out1.txt"}
+        ],
         "scope": ["bookmark sync CLI"],
         "out_of_scope": ["a browser extension"],
         "environment": [],

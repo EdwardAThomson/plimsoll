@@ -1602,6 +1602,52 @@ and says so, rather than presenting a thin check as a full one.
 > once by `lifecycle._emit_run_started_once`, so a resumed run keeps its first
 > reading rather than gaining a second.
 
+> **Amendment, 2026-08-05 (criteria that assert nothing).** `interpret.completed`
+> gains one key and its `acceptance` entries gain one field. No table changes,
+> so no migration and no schema version: both are additive JSON on an event
+> nothing indexes.
+>
+> The measurement first, because it is the whole argument. Three runs froze 53
+> acceptance criteria between them and 9 of those passed at freeze, before any
+> item had done work: `r_96187080b710` 1 of 13, `r_4ee74497d0f8` 2 of 18,
+> `r_82a8ccd47e77` 6 of 22. All three were `create` runs against empty
+> directories, so each of those 9 was a criterion holding of nothing. They
+> share a shape: **a criterion that quantifies over a set is vacuously true
+> when the set is empty.** "no third-party import anywhere", "the sources
+> compile cleanly", "no binary assets are committed" each glob a package that
+> does not exist yet, match nothing, and exit 0. `acceptance.baseline` already
+> saw every one of them and reported; reporting was not enough.
+>
+> `vacuous` is a list of `{criterion, command, reason, outcome}`, present only
+> when there is something in it, the rule `passed_at_freeze` follows on
+> `run.ended`, and for the same reason: a key that is `[]` on every healthy run
+> is a key readers learn to skip. It is what makes `acceptance_count`
+> reconcilable with what the model first wrote, months later and from the
+> stream alone. `reason` names what was observed, never a policy: either the
+> command's exit status cannot be non-zero (`interpret.unfalsifiable_reason`,
+> a static read of the command, so it holds on every disposition) or the
+> command exited 0 against the target directory before anything was built
+> (`interpret._already_true`, which runs only where `_tree_is_unbuilt` says
+> there was nothing to be right about). `outcome` is `withdrawn`, `unchanged`
+> or `dropped`: whether the criterion was handed back to INTERPRET
+> (`revise_acceptance`, offered once) and what came back.
+>
+> Each `acceptance` entry may carry `fails_today`, the model's own statement of
+> why that command exits non-zero right now. Absent wherever it was not given,
+> so a stream from a backend that predates the field is byte for byte the
+> stream it was; `interpret.recorded_acceptance` reads `criterion` and
+> `command` and is indifferent to the rest. It is recorded and not enforced,
+> which is the honest description of it: a question the harness puts to the
+> model and cannot check, whose worth is that answering it requires looking at
+> today, and that when the probe contradicts the answer the contradiction is
+> quotable back to its author.
+>
+> Nothing here moves `run.end_reason`, and the criteria a run is judged on are
+> still exactly the `acceptance` list on this event. What changed is that a
+> criterion which could never have been evidence is now kept off that list at
+> the moment it is written, before `SPEC.md` exists and before a checklist is
+> frozen, instead of being reported after the run it could not judge.
+
 Three rules, each from a bug in the source notes:
 
 1. **Every alerting condition has an event.** The watcher reads this file and

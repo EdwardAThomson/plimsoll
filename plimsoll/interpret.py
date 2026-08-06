@@ -85,14 +85,62 @@ gate, nothing. Three things close it, and the shape is deliberately the one
 executed once before any item does work, so a criterion that was already true
 is visible as one. Its own docstring says plainly which defects that catches
 and which (including the one above) it does not.
+
+**A criterion can assert nothing** (2026-08-05). Three runs put the number on
+it. ``r_96187080b710`` froze 13 criteria and 1 was already true before any work
+started; ``r_4ee74497d0f8`` 18 and 2; ``r_82a8ccd47e77`` 22 and 6. All three
+were ``create`` runs, so the tree those criteria passed against was empty, and
+a criterion that holds of nothing has said nothing about the thing the run is
+going to build. The shape is consistent and it is a shape, not a mood: a
+criterion that **quantifies over a set is vacuously true when the set is
+empty**. "no third-party imports anywhere", "the sources compile cleanly",
+"no test depends on wall-clock time", "no binary assets are committed": each of
+them globs a package that does not exist yet, finds nothing, reports success.
+They are the criteria that read most rigorous and assert least.
+
+``freeze_baseline`` already saw every one of them and reported. Reporting was
+not enough, so three things change here and the split between them is worth
+being honest about.
+
+- ``unfalsifiable_reason`` is a static read of the *command*, and it needs no
+  tree and no model call: a command whose last top-level stage is ``echo``,
+  ``printf``, ``true`` or ``:``, reached by ``;``, a newline, ``||`` or a
+  pipe, exits 0 whatever happened before it. ``r_82a8ccd47e77``'s "the start
+  command boots the game" ended ``; echo "exit=$?"`` and could not fail on any
+  tree, so this one is disposition-blind and applies on all three.
+- The **empty-tree probe** executes the criteria at the moment the model emits
+  them, one step earlier than the freeze baseline, and only when the run is
+  ``create`` *and* ``_tree_is_unbuilt`` says the target directory holds no work
+  to be right about. Both conditions are load-bearing and the second is the one
+  doing the work: ``adopt`` and ``extend`` require an inventory entry, an
+  inventory entry is a file, and a tree with a file in it is not unbuilt. That
+  is why this cannot fire on the runs where passing early is ordinary.
+- What a probe finds is not refused outright. It is handed back
+  (``revise_acceptance``, one further turn, criteria only; the goal, mode and
+  scope of the run are not up for revision by the step being told its checks
+  are weak), and what is still vacuous after that becomes an acknowledged gap,
+  exactly where an uncommanded criterion and an unparseable one already go. If
+  nothing survives, ``VacuousAcceptance`` refuses the interpretation before a
+  single file is written and before any checklist is frozen, which is the same
+  judgement ``NoFalsifiableAcceptance`` makes about a spec with no commands at
+  all.
+
+The prompt asks for a criterion plus ``fails_today``, the reason it exits
+non-zero right now. That field is required in the tool schema and optional in
+``_validate_args``, deliberately: it is a question put to the model, not a
+contract the harness can check, and every pre-existing caller and test emits
+acceptance without it. Its value is that a model made to write down why a
+criterion fails today has to look at today, and that when the probe disagrees
+with what it wrote the disagreement can be quoted back verbatim.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePath
 from typing import Any
 
@@ -126,6 +174,45 @@ SPEC_SECTIONS = ("Goal", "Mode", "Acceptance", "Scope", "Out of scope", "Environ
 
 REVERSAL_COSTS = ("cheap", "moderate", "expensive")
 
+# One acceptance criterion, shared by `emit_spec` and `revise_acceptance` so
+# the second call cannot be answered in a weaker shape than the first.
+#
+# `fails_today` is required *here*, where the model reads it, and not in
+# `_validate_args`, which accepts an entry without it. That asymmetry is
+# deliberate and is the honest description of what the field is: a question the
+# harness puts to the model, whose answer it cannot verify and will not pretend
+# to. Enforcing its presence would break every caller that predates it and
+# would buy nothing, since any non-empty string satisfies a presence check. Its
+# worth is that writing down why a criterion fails *today* is work that cannot
+# be done without looking at today, and that when the probe below disagrees
+# with the answer, the disagreement is quotable back to its author.
+ACCEPTANCE_ITEM_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["criterion", "fails_today"],
+    "properties": {
+        "criterion": {"type": "string"},
+        "command": {
+            "type": "string",
+            "description": (
+                "Runnable check whose exit status is the entire verdict. Omit "
+                "only if no honest command can exist; the criterion is then "
+                "recorded as an acknowledged gap rather than something the run "
+                "is judged on. A command that checks something weaker instead "
+                "is worse than the admitted gap."
+            ),
+        },
+        "fails_today": {
+            "type": "string",
+            "description": (
+                "Why this command exits non-zero against the target directory "
+                "as it stands right now, before any work. The harness executes "
+                "every criterion before the checklist is frozen: one that "
+                "already exits 0 is handed back to you once and then dropped."
+            ),
+        },
+    },
+}
+
 EMIT_SPEC_TOOL: dict[str, Any] = {
     "name": "emit_spec",
     "description": (
@@ -155,17 +242,7 @@ EMIT_SPEC_TOOL: dict[str, Any] = {
             "mode_reason": {"type": "string"},
             "acceptance": {
                 "type": "array",
-                "items": {
-                    "type": "object",
-                    "required": ["criterion"],
-                    "properties": {
-                        "criterion": {"type": "string"},
-                        "command": {
-                            "type": "string",
-                            "description": "Runnable check; omit only if none can exist.",
-                        },
-                    },
-                },
+                "items": ACCEPTANCE_ITEM_SCHEMA,
             },
             "scope": {"type": "array", "items": {"type": "string"}},
             "out_of_scope": {"type": "array", "items": {"type": "string"}},
@@ -178,7 +255,11 @@ EMIT_SPEC_TOOL: dict[str, Any] = {
                         "fact": {"type": "string"},
                         "probe": {
                             "type": "string",
-                            "description": "Command that re-derives the fact.",
+                            "description": (
+                                "Command that re-derives the fact. This is"
+                                " where a precondition already true before the"
+                                " run started belongs, never in acceptance."
+                            ),
                         },
                     },
                 },
@@ -200,6 +281,52 @@ EMIT_SPEC_TOOL: dict[str, Any] = {
     },
 }
 
+# The second call, offered exactly once and only when a criterion was found to
+# assert nothing. Its schema is the whole argument: **only the criteria are up
+# for revision**. The goal, the mode, the scope and the out-of-scope are not
+# arguments here and cannot be restated by a step that has just been told its
+# checks are weak, which is `recorded_acceptance`'s rule ("an agent able to
+# restate what it is being judged on can pass any run") applied to the one
+# moment where the harness itself invites a rewrite.
+#
+# `environment` is the one addition allowed, because the commonest honest
+# repair is not a sharper command at all: a criterion that was true before the
+# run started is an environment fact filed in the wrong section, and the fix is
+# to move it to the section that is for facts (`r_82a8ccd47e77`'s "the pinned
+# interpreter exists and has pygame importable").
+REVISE_ACCEPTANCE_TOOL: dict[str, Any] = {
+    "name": "revise_acceptance",
+    "description": (
+        "Re-emit the acceptance list, whole, after the harness executed your "
+        "criteria against the target directory and found some of them already "
+        "true. Include the criteria that were fine, unchanged. The goal, mode, "
+        "scope and out-of-scope you already gave are fixed and are not "
+        "arguments here."
+    ),
+    "input_schema": {
+        "type": "object",
+        "required": ["acceptance"],
+        "properties": {
+            "acceptance": {"type": "array", "items": ACCEPTANCE_ITEM_SCHEMA},
+            "environment": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["fact", "probe"],
+                    "properties": {
+                        "fact": {"type": "string"},
+                        "probe": {"type": "string"},
+                    },
+                },
+                "description": (
+                    "Facts to add to the environment section: where a "
+                    "criterion that was already true actually belonged."
+                ),
+            },
+        },
+    },
+}
+
 
 class InterpretError(Exception):
     """Base for INTERPRET failures — always typed, never a silent fallback."""
@@ -215,6 +342,22 @@ class MalformedSpecCall(InterpretError):
 
 class NoFalsifiableAcceptance(InterpretError):
     """No acceptance criterion carries a command — the spec cannot fail."""
+
+
+class VacuousAcceptance(InterpretError):
+    """Every commanded criterion already holds, so none of them can be evidence.
+
+    The same judgement ``NoFalsifiableAcceptance`` makes, about the same
+    defect one layer in: there a criterion had no command, here every command
+    exits 0 against a tree with nothing in it. Both mean the run has no way to
+    end unverified, and a run that cannot fail its own acceptance is a run
+    whose acceptance is decoration.
+
+    Raised only when *nothing* survives. A checklist with some real criteria
+    and some vacuous ones is not refused: the vacuous ones become acknowledged
+    gaps and the run proceeds on what is left, because refusing there would
+    throw away good criteria to punish bad ones.
+    """
 
 
 class RefusingHumanOverwrite(InterpretError):
@@ -242,6 +385,42 @@ class AcceptanceEntry:
     # only gave a command for. Defaulted so every existing constructor call
     # (`_validate_args`, and six test modules) is unchanged.
     criterion_id: str = ""
+    # The model's answer to "why does this exit non-zero today". Recorded, not
+    # enforced, and empty on every entry emitted before the field existed and
+    # on every one whose author declined to answer. It is carried on
+    # `interpret.completed` so a later reader can set what was claimed against
+    # what the probe measured.
+    fails_today: str = ""
+
+
+@dataclass(frozen=True)
+class VacuousCriterion:
+    """A criterion the harness established could not be evidence, and why.
+
+    ``reason`` is written to be read by whoever has to act on it: it names the
+    mechanism that caught the criterion and what it observed, never "rejected
+    by policy". The two mechanisms are the static one
+    (``unfalsifiable_reason``, the command's exit status cannot be non-zero)
+    and the dynamic one (``_already_true``, the command exited 0 against a tree
+    with no work in it), and they are told apart in the text.
+
+    ``outcome`` says what happened after the harness said so, and the three
+    values are three different statements about whoever wrote the criterion:
+
+    - ``withdrawn``: it was handed back, and its author removed or replaced it.
+      The ordinary and much the best case, and the one where the run may end up
+      with a *sharper* criterion in its place rather than one criterion fewer.
+    - ``unchanged``: it was handed back with the reason, and came back exactly
+      as it was. The author was told and stood by it, so the harness dropped it.
+    - ``dropped``: it was never handed back, because the revision turn produced
+      nothing usable or because the criterion was introduced by that turn. The
+      offer is made once.
+    """
+
+    criterion: str
+    command: str
+    reason: str
+    outcome: str = "dropped"  # "withdrawn" | "unchanged" | "dropped"
 
 
 @dataclass(frozen=True)
@@ -261,6 +440,12 @@ class InterpretResult:
     # kept apart from them because "no command exists" and "this command is not
     # a command" are different things to tell an operator.
     unparseable: tuple[tuple[str, str, str], ...] = ()
+    # Criteria diverted for asserting nothing. A third species of the same
+    # genus as `gaps` and `unparseable`, kept apart from both for the same
+    # reason they are kept apart from each other: "no command exists", "this
+    # is not a command" and "this command cannot fail" send an operator to
+    # three different places.
+    vacuous: tuple[VacuousCriterion, ...] = ()
 
 
 def classify_decision(inventory: list[SurveyEntry]) -> str:
@@ -323,24 +508,40 @@ class _SpecArgs:
     environment: tuple[tuple[str, str], ...]
     assumptions: tuple[Assumption, ...]
     unparseable: tuple[tuple[str, str, str], ...] = ()
+    vacuous: tuple[VacuousCriterion, ...] = ()
 
 
-def _validate_args(args: dict[str, Any], *, shell: str | None = None) -> _SpecArgs:
-    goal = _str_field(args, "goal", "emit_spec")
-    mode = _str_field(args, "mode", "emit_spec")
-    _require(mode in ("closed", "open"), f"mode must be 'closed' or 'open', got {mode!r}")
-    mode_reason = _str_field(args, "mode_reason", "emit_spec")
+def _split_acceptance(
+    raw_acceptance: Any, *, shell: str | None, where: str
+) -> tuple[
+    tuple[AcceptanceEntry, ...], tuple[str, ...], tuple[tuple[str, str, str], ...]
+]:
+    """One acceptance list → (commanded, gaps, unparseable).
 
-    raw_acceptance = args.get("acceptance")
-    _require(isinstance(raw_acceptance, list), "'acceptance' must be a list")
+    Factored out of ``_validate_args`` because ``revise_acceptance`` returns
+    the same shape and must be read under exactly the same rules. A second
+    copy of this would be a second definition of what counts as a runnable
+    criterion, and the revision would then be judged more leniently than the
+    draft it replaced, which is the wrong direction for a correction path.
+    """
+    _require(isinstance(raw_acceptance, list), f"'{where}' must be a list")
     commanded: list[AcceptanceEntry] = []
     gaps: list[str] = []
     for item in raw_acceptance:
-        _require(isinstance(item, dict), "'acceptance' entries must be objects")
-        criterion = _str_field(item, "criterion", "acceptance entry")
+        _require(isinstance(item, dict), f"'{where}' entries must be objects")
+        criterion = _str_field(item, "criterion", f"{where} entry")
         command = item.get("command")
+        fails_today = item.get("fails_today")
         if isinstance(command, str) and command.strip():
-            commanded.append(AcceptanceEntry(criterion=criterion, command=command.strip()))
+            commanded.append(
+                AcceptanceEntry(
+                    criterion=criterion,
+                    command=command.strip(),
+                    fails_today=(
+                        fails_today.strip() if isinstance(fails_today, str) else ""
+                    ),
+                )
+            )
         else:
             gaps.append(criterion)
     # Asked of the run's own shell, and only when the caller could say which
@@ -360,6 +561,18 @@ def _validate_args(args: dict[str, Any], *, shell: str | None = None) -> _SpecAr
             else:
                 unparseable.append((entry.criterion, entry.command, complaint))
         commanded = parses
+    return tuple(commanded), tuple(gaps), tuple(unparseable)
+
+
+def _validate_args(args: dict[str, Any], *, shell: str | None = None) -> _SpecArgs:
+    goal = _str_field(args, "goal", "emit_spec")
+    mode = _str_field(args, "mode", "emit_spec")
+    _require(mode in ("closed", "open"), f"mode must be 'closed' or 'open', got {mode!r}")
+    mode_reason = _str_field(args, "mode_reason", "emit_spec")
+
+    commanded, gaps, unparseable = _split_acceptance(
+        args.get("acceptance"), shell=shell, where="acceptance"
+    )
     if not commanded:
         raise NoFalsifiableAcceptance(
             "no acceptance criterion carries a runnable command; "
@@ -422,6 +635,472 @@ def _validate_args(args: dict[str, Any], *, shell: str | None = None) -> _SpecAr
         assumptions=tuple(assumptions),
         environment=tuple(environment),
         unparseable=tuple(unparseable),
+    )
+
+
+# --- criteria that assert nothing -------------------------------------------
+
+# What the ledger tells an operator about each dropped criterion, keyed by
+# `VacuousCriterion.outcome`. The distinction is worth the three lines: a
+# criterion its author withdrew when told is a different event from one its
+# author was told about and kept.
+VACUOUS_OUTCOMES = {
+    "withdrawn": (
+        "it was put back to INTERPRET with that reason and withdrawn or"
+        " replaced; whatever replaced it is in ## Acceptance"
+    ),
+    "unchanged": (
+        "it was put back to INTERPRET with that reason, came back unchanged,"
+        " and is recorded as an acknowledged gap rather than an ## Acceptance"
+        " entry"
+    ),
+    "dropped": (
+        "it is recorded as an acknowledged gap rather than an ## Acceptance"
+        " entry, and got no revision: the offer is made once per run"
+    ),
+}
+
+# A trailing stage that exits 0 whatever preceded it. `:` is the shell's own
+# no-op; `echo` and `printf` fail only on a broken pipe, which no criterion is
+# written to detect.
+_NO_OP_HEADS = frozenset({"echo", "printf", "true", ":"})
+
+# The separators after which such a stage swallows the exit status of the whole
+# command. `&&` is deliberately absent and its absence is the point: `check &&
+# echo ok` still exits non-zero when `check` does, so it is a perfectly good
+# command and `r_82a8ccd47e77`'s `compileall -q rpg tests && echo compileall-ok`
+# must not be flagged. The four below all replace the preceding status with the
+# no-op's own 0.
+_STATUS_SWALLOWING = frozenset({"", ";", "\n", "||", "|"})
+
+# Pruned when deciding whether a tree holds work. Dot-entries are skipped
+# wholesale (`.git`, `.plimsoll`, `.venv`, a `.gitignore` the operator dropped
+# in) because none of them is the thing an acceptance criterion is about, and
+# these three are the same argument for entries that happen not to start with
+# a dot.
+_NOT_WORK = frozenset({"venv", "node_modules", "__pycache__"})
+
+
+def _trailing_command(command: str) -> tuple[str, str]:
+    """(the separator before the last top-level stage, that stage).
+
+    Quote-, escape- and substitution-aware, because every command this is
+    pointed at is a one-liner with a Python program inside double quotes and a
+    naive ``split(';')`` would find separators inside the program. The scanner
+    tracks quoting, backslash escapes and ``$(`` nesting, and reports only what
+    the shell would treat as a separator.
+
+    ``verify.syntax_error`` is the standing argument against hand-parsing shell
+    and it still holds, which is why this answers one narrow question rather
+    than trying to understand the command: which stage's exit status does the
+    shell hand back. ``sh -n`` cannot answer that, so it is asked here, and the
+    scanner is deliberately conservative -- an unrecognised shape reports no
+    separator, which yields the whole command as its own trailing stage and
+    flags nothing unless the whole command is itself a no-op.
+    """
+    separator = ""
+    start = 0
+    quote = ""
+    depth = 0
+    index = 0
+    length = len(command)
+    while index < length:
+        char = command[index]
+        if quote:
+            if char == "\\" and quote == '"':
+                index += 2
+                continue
+            if char == quote:
+                quote = ""
+            index += 1
+            continue
+        if char == "\\":
+            index += 2
+            continue
+        if char in "'\"":
+            quote = char
+            index += 1
+            continue
+        if command.startswith("$(", index):
+            depth += 1
+            index += 2
+            continue
+        if char == "(":
+            depth += 1
+            index += 1
+            continue
+        if char == ")":
+            depth = max(0, depth - 1)
+            index += 1
+            continue
+        if depth == 0:
+            pair = command[index : index + 2]
+            if pair in ("&&", "||"):
+                separator, index = pair, index + 2
+                start = index
+                continue
+            if char in ";|\n":
+                separator, index = char, index + 1
+                start = index
+                continue
+        index += 1
+    return separator, command[start:].strip()
+
+
+def unfalsifiable_reason(command: str) -> str | None:
+    """Why this command's exit status cannot be non-zero, or None.
+
+    The static half, and the only half that runs on every disposition: it reads
+    the command and never the tree, so what it says is true of an ``adopt`` run
+    against a full repository exactly as it is of an empty directory. A command
+    that cannot report failure is not a check anywhere.
+
+    ``r_82a8ccd47e77`` is the worked example. Its "the single documented start
+    command boots the game" criterion ended ``; echo "exit=$?"``, so the status
+    the harness read was ``echo``'s. It passed at freeze against an empty tree,
+    it passed at the end, and it would have passed with the interpreter
+    deleted.
+
+    Narrow on purpose. This does not attempt to decide whether a command *can*
+    fail in general, which is undecidable and would be a worse thing to guess
+    at than to skip; it recognises the one syntactic shape where the answer is
+    visible without running anything.
+    """
+    separator, tail = _trailing_command(command)
+    if not tail or separator not in _STATUS_SWALLOWING:
+        return None
+    words = tail.split()
+    head = words[0]
+    if head == "exit" and words[1:] == ["0"]:
+        pass
+    elif head not in _NO_OP_HEADS:
+        return None
+    if separator == "":
+        return f"the whole command is `{tail}`, which exits 0 whatever the tree holds"
+    if separator == "||":
+        return (
+            f"the command ends `|| {tail}`, which converts any failure of the"
+            " check into exit 0"
+        )
+    if separator == "|":
+        return (
+            f"the command's exit status is its last pipeline stage, `{tail}`,"
+            " which is 0 however the stages before it went"
+        )
+    return (
+        f"the command's last statement is `{tail}`, so the exit status the"
+        " harness reads is that statement's and not the check's: it is 0"
+        " however the check went"
+    )
+
+
+def _tree_is_unbuilt(root: str | Path) -> bool:
+    """Does this directory hold nothing an acceptance criterion could be about?
+
+    The gate on the probe below, and the reason the probe cannot fire on the
+    runs where an early pass is ordinary. ``adopt`` and ``extend`` are reached
+    only through a non-empty SURVEY inventory, an inventory entry is a file at
+    the root, and a directory with a file in it is not unbuilt. So this is a
+    *measurement* standing where an assumption would otherwise be: rather than
+    reasoning that a ``create`` run implies an empty tree, it looks.
+
+    That matters because ``classify_decision`` reads documentation, not code.
+    A directory holding a package and no README classifies ``create``, and the
+    criteria written for it may perfectly well be true of the code already
+    there. This returns False for it, the probe does not run, and nothing is
+    refused.
+
+    Dot-entries are not work: ``.git``, ``.plimsoll``, ``.venv`` and a
+    ``.gitignore`` are all things a run has or is given rather than things it
+    builds.
+    """
+    for _dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            name
+            for name in dirnames
+            if not name.startswith(".") and name not in _NOT_WORK
+        ]
+        if any(not name.startswith(".") for name in filenames):
+            return False
+    return True
+
+
+def _already_true(
+    entries: tuple[AcceptanceEntry, ...], root: str | Path, *, shell: str
+) -> dict[int, str]:
+    """Execute each criterion against the tree as it stands; map index → reason.
+
+    The dynamic half. Same envelope as every other execution of a criterion
+    (``verify._run_shell``, the run's own shell, the same sandbox, a hang as
+    exit 124), because a criterion judged here under weaker rules than at the
+    ending would be judged twice by two different standards.
+
+    ``FREEZE_TIMEOUT_S`` rather than the ending's ten minutes, for the reason
+    that constant gives: this decides nothing about the work, and a criterion
+    still running after a minute against a tree with nothing in it has already
+    answered the interesting part of the question. A criterion that times out
+    records 124 and is *not* vacuous, which is the safe direction: a check we
+    could not complete is not evidence against the check.
+
+    Only pass or not-pass is read. The output is deliberately not carried into
+    the reason: what makes a criterion vacuous is that it exited 0, and pasting
+    the output of a command that found nothing adds length without adding a
+    fact.
+    """
+    already: dict[int, str] = {}
+    for index, entry in enumerate(entries):
+        exit_code, _output = verify._run_shell(
+            entry.command, Path(root), FREEZE_TIMEOUT_S, shell=shell
+        )
+        if exit_code == 0:
+            already[index] = (
+                "the command exits 0 against the target directory as it stands,"
+                " before this run has built anything, so passing it at the end"
+                " cannot be evidence that the work happened"
+            )
+            if entry.fails_today:
+                already[index] += (
+                    f". It was emitted with fails_today={entry.fails_today!r},"
+                    " which the tree contradicts"
+                )
+    return already
+
+
+def _judge_criteria(
+    entries: tuple[AcceptanceEntry, ...],
+    root: str | Path,
+    *,
+    shell: str,
+    probe: bool,
+) -> dict[int, str]:
+    """Every criterion in ``entries`` that asserts nothing, with the reason.
+
+    Static first and unconditionally, dynamic second and only when ``probe``,
+    so the cheap check never waits on the expensive one and a command that
+    cannot fail is named as such rather than as one that happened to pass.
+    """
+    reasons = {
+        index: reason
+        for index, entry in enumerate(entries)
+        if (reason := unfalsifiable_reason(entry.command)) is not None
+    }
+    if probe:
+        survivors = tuple(e for i, e in enumerate(entries) if i not in reasons)
+        offsets = [i for i in range(len(entries)) if i not in reasons]
+        for offset, reason in _already_true(survivors, root, shell=shell).items():
+            reasons[offsets[offset]] = reason
+    return reasons
+
+
+def _revision_prompt(
+    entries: tuple[AcceptanceEntry, ...], reasons: dict[int, str]
+) -> str:
+    """What the model is told about its own criteria, and what to do about it."""
+    listed = "\n".join(
+        f"- {entries[index].criterion}\n"
+        f"  command: {entries[index].command}\n"
+        f"  problem: {reasons[index]}"
+        for index in sorted(reasons)
+    )
+    return (
+        "The harness read the acceptance criteria you just emitted, and"
+        " executed them against the target directory where it could. These"
+        " assert nothing about what this run is going to build, for the reason"
+        " given against each:\n\n"
+        f"{listed}\n\n"
+        "Call revise_acceptance once with the whole acceptance list. For each"
+        " criterion listed above, do exactly one of:\n"
+        "- sharpen it, so its command exits non-zero now and can only exit 0"
+        " once the work exists. A criterion that quantifies over a set ('no X"
+        " anywhere', 'every Y is Z') is vacuously true of an empty set; the"
+        " repair is to assert in the same command that the set is not empty,"
+        " and then assert the property of it.\n"
+        "- move it into environment as a fact with a probe, if it is a"
+        " precondition that was already true before this run started.\n"
+        "- drop its command, if no honest command exists. It is then recorded"
+        " as an acknowledged gap and the run is not judged on it. That is a"
+        " better record than a command that checks something weaker.\n"
+        "Carry the criteria that were not listed through unchanged. Anything"
+        " still asserting nothing after this call is dropped from the"
+        " checklist."
+    )
+
+
+def _sharpen_acceptance(
+    spec: _SpecArgs,
+    turn: Turn,
+    *,
+    root: str | Path,
+    shell: str,
+    decision: str,
+    call_id: str,
+) -> _SpecArgs:
+    """Find the criteria that assert nothing, offer one revision, divert the rest.
+
+    Runs before a single file is written and before any checklist is frozen,
+    which is the whole reason it is here rather than beside ``freeze_baseline``:
+    at freeze the item rows exist and a refusal has something to undo, and at
+    the ending it is far too late for anything but a report.
+
+    **What each disposition does.** ``create`` on a tree with no work in it
+    gets both halves: the static read of every command and the execution of
+    every command against the tree. ``adopt`` and ``extend`` get the static
+    half only, because on those the tree already contains work and a criterion
+    that passes today is the ordinary case and frequently the point. A
+    ``create`` run against a tree that already holds code (documentation is
+    what ``classify_decision`` reads, so this is possible) gets the static half
+    only as well, by the same argument. That gate is ``_tree_is_unbuilt``, and
+    it is a measurement rather than an inference from the disposition.
+
+    The revision turn is offered once and its failure is not fatal. A reply
+    with no ``revise_acceptance`` call, or one whose arguments do not validate,
+    leaves the original criteria standing and the vacuous ones diverted, which
+    is strictly the behaviour without this function minus the criteria that
+    could not have been evidence. A second model turn is not worth a dead run.
+    """
+    probe = decision == "create" and _tree_is_unbuilt(root)
+    reasons = _judge_criteria(spec.acceptance, root, shell=shell, probe=probe)
+    if not reasons:
+        return spec
+
+    entries, gaps, unparseable, environment = (
+        spec.acceptance,
+        spec.gaps,
+        spec.unparseable,
+        spec.environment,
+    )
+    caught = tuple(
+        VacuousCriterion(
+            criterion=spec.acceptance[index].criterion,
+            command=spec.acceptance[index].command,
+            reason=reason,
+        )
+        for index, reason in sorted(reasons.items())
+    )
+    turn.add_tool_result(
+        call_id,
+        json.dumps(
+            {
+                "acceptance_criteria": len(entries),
+                "assert_nothing": [
+                    {
+                        "criterion": entries[index].criterion,
+                        "command": entries[index].command,
+                        "reason": reasons[index],
+                    }
+                    for index in sorted(reasons)
+                ],
+            }
+        ),
+    )
+    turn.add_user(_revision_prompt(entries, reasons))
+    turn.tools = [REVISE_ACCEPTANCE_TOOL]
+    response = turn.send()
+    call = next(
+        (c for c in response.tool_calls if c.name == "revise_acceptance"), None
+    )
+    if call is not None:
+        try:
+            new_entries, new_gaps, new_unparseable = _split_acceptance(
+                call.arguments.get("acceptance"),
+                shell=shell,
+                where="revise_acceptance acceptance",
+            )
+            added = tuple(
+                (
+                    _str_field(item, "fact", "revise_acceptance environment entry"),
+                    _str_field(item, "probe", "revise_acceptance environment entry"),
+                )
+                for item in (call.arguments.get("environment") or [])
+                if isinstance(item, dict)
+            )
+        except MalformedSpecCall:
+            # The revision is a correction offered to a step that already
+            # produced a valid spec. A malformed one is not worth losing that
+            # spec over, so it is dropped and the original criteria stand,
+            # minus what was already established to assert nothing.
+            new_entries = None
+        if new_entries is not None:
+            entries = new_entries
+            gaps = gaps + new_gaps
+            unparseable = unparseable + new_unparseable
+            environment = environment + added
+            revision = _judge_criteria(entries, root, shell=shell, probe=probe)
+            still = {entries[index].command for index in revision}
+            handed_back = {item.command for item in caught}
+            # Three outcomes, and they are worth telling apart because they are
+            # three different statements about whoever wrote the criterion.
+            caught = tuple(
+                replace(
+                    item,
+                    outcome="unchanged" if item.command in still else "withdrawn",
+                )
+                for item in caught
+            ) + tuple(
+                # Introduced by the revision itself and never handed back,
+                # because the offer is made once.
+                VacuousCriterion(
+                    criterion=entries[index].criterion,
+                    command=entries[index].command,
+                    reason=reason,
+                )
+                for index, reason in sorted(revision.items())
+                if entries[index].command not in handed_back
+            )
+            reasons = revision
+
+    vacuous = spec.vacuous + caught
+    kept = tuple(entry for index, entry in enumerate(entries) if index not in reasons)
+    if not kept and not reasons:
+        # The revision answered by dropping every command, so every criterion
+        # is now an acknowledged gap. That is the older refusal's case exactly
+        # and it keeps the older refusal's name.
+        raise NoFalsifiableAcceptance(
+            "the revised acceptance list carries no runnable command; a spec"
+            " whose acceptance cannot fail is not a spec"
+        )
+    if not kept:
+        detail = "\n".join(
+            f"- {item.criterion}\n  command: {item.command}\n  {item.reason}"
+            for item in vacuous
+        )
+        raise VacuousAcceptance(
+            f"none of this interpretation's {len(vacuous)} commanded acceptance"
+            " criteria can be evidence that the run did its work: each of them"
+            " already holds, or cannot report a failure, before anything has"
+            " been built. Nothing was written and no checklist was frozen. The"
+            f" criteria, in full:\n{detail}"
+        )
+    return replace(
+        spec,
+        acceptance=kept,
+        gaps=gaps,
+        unparseable=unparseable,
+        environment=environment,
+        vacuous=vacuous,
+    )
+
+
+def _total_usage(usages: list[Usage]) -> Usage:
+    """One Usage for a step that may have taken more than one turn.
+
+    Returned unchanged when there was only one, so the single-turn path (every
+    run that emitted no vacuous criterion, and every existing test) reports
+    byte-identically to what it always did.
+
+    Cost sums over the turns that reported one and stays ``None`` when none did,
+    which is SPEC.md §12's rule: an unmetered backend reports no number, and 0.0
+    would be a lie about a call that cost something.
+    """
+    if len(usages) == 1:
+        return usages[0]
+    costs = [usage.cost_usd for usage in usages if usage.cost_usd is not None]
+    return Usage(
+        prompt_tokens=sum(usage.prompt_tokens for usage in usages),
+        completion_tokens=sum(usage.completion_tokens for usage in usages),
+        cost_usd=sum(costs) if costs else None,
+        model=usages[-1].model,
+        unpriced_model=any(usage.unpriced_model for usage in usages),
     )
 
 
@@ -499,6 +1178,44 @@ def _write_stamped(path: Path, stamp: str, body: str) -> None:
     path.write_text(stamp + "\n" + body, encoding="utf-8")
 
 
+# The acceptance rules the model is given, and the weakest part of this
+# change: nothing tests wording, and asserting that an instruction is present
+# in a string is close to worthless as a test. It is here because the mechanism
+# beside it works better when the model knows it exists, and because a rule the
+# harness enforces silently is a rule the model has to be caught by rather than
+# taught. Rules 1 and 4 are the ones `_sharpen_acceptance` can actually check.
+ACCEPTANCE_RULES = (
+    "Acceptance criteria are what the run is judged on when it ends, and they"
+    " are executed, not read: each command's exit status is the whole verdict."
+    " Five rules, and the harness enforces the first and the fourth.\n"
+    "1. A criterion that already holds asserts nothing. Before this run does"
+    " any work, every command you give is executed against the target"
+    " directory as it now stands. One that already exits 0 there is handed"
+    " back to you once and then dropped from the checklist, because passing it"
+    " at the end could not be evidence that the work happened.\n"
+    "2. Watch the criterion that quantifies over a set: 'no third-party import"
+    " anywhere', 'every test has a control', 'nothing depends on wall-clock"
+    " time'. Over a tree that does not exist yet, each of those is vacuously"
+    " true: the glob matches nothing, so nothing violates it. They read as the"
+    " most rigorous entries on the list and assert the least. The repair is to"
+    " assert in the same command that the set is not empty, then assert the"
+    " property of it.\n"
+    "3. State, per criterion, why its command exits non-zero today"
+    " (fails_today). If you cannot say why it fails now, it is not yet a"
+    " criterion.\n"
+    "4. Never end a command with echo, printf, ': ' or '|| true'. The exit"
+    " status the harness reads is the last stage's, so a trailing no-op makes"
+    " the check unable to fail. 'check && echo ok' is fine; 'check; echo ok'"
+    " is not.\n"
+    "5. A fact that was already true before the run started and will stay true"
+    " is an environment fact with a probe, not an acceptance criterion. A"
+    " criterion you cannot honestly command at all: omit its command, and it"
+    " is recorded as an acknowledged gap. Both of those are better records"
+    " than an acceptance entry whose command checks something weaker than what"
+    " it claims."
+)
+
+
 def _render_prompt(
     prompt: str, inventory: list[SurveyEntry], decision: str, environment: str = ""
 ) -> str:
@@ -516,6 +1233,7 @@ def _render_prompt(
         "rejected alternative as an assumption.\n\n"
         f"{inventory_block}\n\n"
         f"Documentation decision (mechanical, already made): {decision}.\n\n"
+        f"{ACCEPTANCE_RULES}\n\n"
         + (f"{environment}\n\n" if environment else "")
         + f"Operator prompt:\n{prompt}"
     )
@@ -535,7 +1253,11 @@ def interpret(
     preset: Preset | None = None,
     environment: str = "",
 ) -> InterpretResult:
-    """Drive one turn, validate the ``emit_spec`` call, write the §2 files.
+    """Drive the turn, validate the ``emit_spec`` call, write the §2 files.
+
+    One turn, and a second only when ``_sharpen_acceptance`` found a criterion
+    that could not be evidence and offered its author one chance to repair it.
+    ``usage`` on the result covers every turn taken, never the first alone.
 
     On adopt, SPEC.md is the human's and is not written; ASSUMPTIONS.md is
     harness-owned output and is written (stamped) on every path.
@@ -578,6 +1300,13 @@ def interpret(
     # which is what those runs execute under.
     shell = verify.shell_for_run(conn, run_id)
     spec = _validate_args(call.arguments, shell=shell)
+    # Before anything is written and before any checklist is frozen: a
+    # criterion that cannot be evidence is caught at the moment it is emitted,
+    # where the cost of noticing is a shell command and nothing has been built
+    # to lose. `_sharpen_acceptance` says what each disposition gets.
+    spec = _sharpen_acceptance(
+        spec, turn, root=root, shell=shell, decision=decision, call_id=call.id
+    )
 
     gap_assumptions = tuple(
         Assumption(
@@ -604,6 +1333,21 @@ def interpret(
             reversal_cost="cheap",
         )
         for criterion, _command, complaint in spec.unparseable
+    ) + tuple(
+        Assumption(
+            ambiguity=(
+                "acceptance criterion asserts nothing about this run's work:"
+                f" {' '.join(item.criterion.split())}"
+            ),
+            choice=f"{VACUOUS_OUTCOMES[item.outcome]}. Why: {item.reason}",
+            rejected=(
+                "keeping an acceptance entry that already held before the run"
+                " started, and reporting the run's goal as verified when it"
+                " passed"
+            ),
+            reversal_cost="cheap",
+        )
+        for item in spec.vacuous
     )
     assumptions = spec.assumptions + gap_assumptions
     if preset is not None and not preset.auto_decide and assumptions:
@@ -665,11 +1409,43 @@ def interpret(
             "disposition": decision,
             "acceptance_count": len(spec.acceptance),
             "acceptance": [
-                {"criterion": entry.criterion, "command": entry.command}
+                # `fails_today` appears only where the model gave one, so a
+                # stream from a backend that predates the field is byte for
+                # byte the stream it was before. `recorded_acceptance` reads
+                # `criterion` and `command` and is indifferent to the rest.
+                (
+                    {"criterion": entry.criterion, "command": entry.command}
+                    if not entry.fails_today
+                    else {
+                        "criterion": entry.criterion,
+                        "command": entry.command,
+                        "fails_today": entry.fails_today,
+                    }
+                )
                 for entry in spec.acceptance
             ],
             "gaps": len(spec.gaps) + len(spec.unparseable),
             "shell": shell,
+            # Same rule as `passed_at_freeze` on the ending: present only when
+            # there is something to say, because a key that is `[]` on every
+            # healthy run is a key readers learn to skip. What is here is what
+            # was dropped and why, so the count above and the criteria the
+            # model first wrote can be reconciled months later.
+            **(
+                {
+                    "vacuous": [
+                        {
+                            "criterion": item.criterion,
+                            "command": item.command,
+                            "reason": item.reason,
+                            "outcome": item.outcome,
+                        }
+                        for item in spec.vacuous
+                    ]
+                }
+                if spec.vacuous
+                else {}
+            ),
         },
     )
 
@@ -683,8 +1459,12 @@ def interpret(
         acceptance=spec.acceptance,
         assumptions=assumptions,
         gaps=spec.gaps,
-        usage=response.usage,
+        # Every turn this step took, not the first one. A run that was asked
+        # to sharpen its criteria paid for two calls, and a step that reported
+        # one of them would be an instrument that lies about money.
+        usage=_total_usage(turn.usages),
         unparseable=spec.unparseable,
+        vacuous=spec.vacuous,
     )
 
 
