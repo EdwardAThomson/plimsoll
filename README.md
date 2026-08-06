@@ -20,6 +20,7 @@ below carries the command and the exit status behind it.
 | `docs/SPEC.md` | the design, 16 sections, with every amendment dated beside the clause it changes |
 | `docs/SCHEMA.md` | the three contracts everything reads or writes: data model, INTERPRET output, event stream |
 | `docs/DIVERGENCES.md` | where spec and implementation disagreed, and how each was resolved |
+| `docs/COMPARISON.md` | how this differs from 23 other agent harnesses, what it shares with them, and where it was behind |
 | `docs/DESIGN-DEBT.md` | twenty axes against 23 reviewed agents, five of them gaps |
 | `docs/LATER.md` | known gaps and deferred decisions, each with what would close it |
 | `docs/DEVLOG.md` | every run this project has driven: what it cost, and which defect it exposed |
