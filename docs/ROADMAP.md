@@ -215,6 +215,19 @@ and it is the only automated evidence this project has.
   > this records is a call that did not grow the frontier, and that event's
   > name asserts a freeze happened). INTERPRET's and PLAN's own usage is
   > still nowhere, unchanged, and still not this bullet's problem to close.
+> **Closed 2026-08-06, and not by re-sourcing the constant.** It is a guess
+> only until a target has been measured. `plimsoll/footprint.py` samples the
+> peak summed RSS of each delegate step's whole process subtree from inside the
+> harness that forked it, records one row per step in `worker_footprint`
+> (schema v28) in the target's own `state.db`, and `capacity.worker_memory`
+> reserves the nearest-rank p95 of those peaks times 1.5 once there are 30 of
+> them from 3 distinct runs, excluding the asking run's own. Short of that bar
+> the constant is what a run uses and `worker_memory_measured` stays false,
+> which is every first run against a target and every run on a platform with no
+> readable `/proc`. `WORKER_MEMORY_MB` itself is untouched at 1024. The two
+> hand-samples that motivated this (25 observations across 2 runs) would still
+> not clear the bar, and a test asserts it.
+
 - **`WORKER_MEMORY_MB` is still a guess.** It now says so in the data
   (`worker_memory_measured: false` rides in every run's pinned capacity), which
   is honest but not closed. Closing it means sampling a delegate step's whole

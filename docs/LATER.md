@@ -889,6 +889,29 @@ spec change and was not that fix's to make.
 > reason, which is that suppression cannot reach a `__pycache__` that was
 > already on disk when an `adopt` run started.
 
+## What the worker footprint does not sample
+
+Filed 2026-08-06 with the measurement that closed the guess. `footprint.py`
+samples the delegate step's process subtree and not the harness-side verify.
+That is argued rather than overlooked: a verify runs outside the delegate
+(SPEC.md §16 P1) and never concurrently with the same worker's delegate step,
+because an item's steps are sequential and a parallel batch's verify happens at
+`LandingOrder`'s barrier. So a worker's peak is the larger of its two phases,
+the delegate session was the larger on every step either hand-sample measured,
+and reserving the delegate tail covers the phase that is not sampled. What the
+delegate runs *inside* its own session is sampled, being inside the subtree.
+
+Two visible tells rather than silent failures. On a platform with no readable
+`/proc` every footprint is zero, `record` refuses it, no observation ever
+accumulates, and the guess simply stays, with `worker_memory_measured` false
+and saying so. On a kernel without `CONFIG_PROC_CHILDREN` the root is still
+measured and the row records `procs == 1`, which is the tell.
+
+The interval is 1.0 s, so a subtree member living less than one second can be
+missed entirely. That is the shortest process lifetime this instrument claims
+to see, and `interval_ms` rides on every row so changing it later shows up in
+the data instead of silently redefining older rows.
+
 ## The repo map covers Python and nothing else
 
 Filed 2026-08-05 with the map that made it true. `plimsoll/repomap.py` extracts
