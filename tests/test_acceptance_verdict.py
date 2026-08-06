@@ -47,6 +47,27 @@ scripted; the queue, the git repository, the freeze baseline, the verify
 envelope and the ending are all real, which is `test_honest_endings`'s rule for
 this path and is the only way the disposition under test is the one the harness
 actually derived rather than one a fixture asserted.
+
+**How these criteria reach the verdict (2026-08-06).** INTERPRET now executes
+the criteria it emits against the target directory and hands back what already
+passes (`interpret._sharpen_acceptance`), so the six commands of
+`r_82a8ccd47e77` no longer survive emission on a ``create`` run: the defect this
+module is about is caught a step earlier and the interpretation is refused
+outright. That is the fix working, and it does not make the discount dead
+machinery. Two roads still reach a criterion that passes at freeze and passes
+again at the end, and this module drives both:
+
+- **The road INTERPRET cannot close.** The probe runs when the criteria are
+  written; the freeze baseline runs three files later, after INTERPRET has
+  written ``SPEC.md`` and ``ASSUMPTIONS.md`` and PLAN has written
+  ``checklist.yaml``. A criterion that is false against the operator's tree and
+  true against the harness's own output passes the probe and is caught at
+  freeze. `FREEZE_PASSING` is six of those, and it is why the freeze baseline
+  still earns its second execution of the same commands.
+- **An interpretation that predates the probe.** A resumed run, or a database
+  written before any of this existed, has criteria recorded the old way and
+  nothing to re-judge them. `legacy_drive` is that run and carries
+  `r_82a8ccd47e77`'s six commands verbatim.
 """
 
 from __future__ import annotations
@@ -63,10 +84,61 @@ from plimsoll.faux_backend import FauxBackend, text_response, tool_call_response
 RUN_ID = "r_vac000000001"
 
 # The six criteria of `r_82a8ccd47e77` that passed at freeze, by their real ids
-# and their real text, with commands that stand in for the real ones and keep
-# the property that matters: each exits 0 against a tree with no work in it.
-# Two of the stand-ins are the real command's own shape rather than a
-# simplification, because the shape is the finding:
+# and their real text. The commands are stand-ins, as they always were in this
+# module, and what they stand in for changed on 2026-08-06.
+#
+# They used to be commands that exit 0 against a tree with no work in it. That
+# is now caught at emission and the interpretation is refused, so a criterion of
+# that shape can no longer reach a verdict at all and a module asserting what
+# the verdict does with one would be asserting about an unreachable state.
+#
+# What reaches the verdict today is the criterion the probe cannot see: false
+# against the operator's directory when the model writes it, true at the freeze
+# baseline because INTERPRET wrote `SPEC.md` and `ASSUMPTIONS.md` and PLAN wrote
+# `checklist.yaml` in between, and true again at the end. Each of the six is one
+# of those. `r_82a8ccd47e77`'s own commands are not lost: they are in
+# `LEGACY_FREEZE_PASSING` below, on the run whose interpretation predates the
+# probe, which is the other road to the same verdict.
+AFTER_INTERPRET = (
+    "test -f SPEC.md",
+    "test -f ASSUMPTIONS.md",
+    "test -f checklist.yaml",
+    "test -s ASSUMPTIONS.md",
+    "grep -q . SPEC.md",
+    "test -r checklist.yaml",
+)
+CRITERION_TEXTS = (
+    # a_f573cab31dd3: the pinned interpreter, which the operator provided.
+    "The repository's pinned interpreter exists and has pygame importable, and"
+    " no other virtual environment was created.",
+    # a_170d8fe1c400: the start command, behind an echo.
+    "The single documented start command boots the game, creates a real window"
+    " surface and runs frames without error.",
+    # a_8ddbb9e02e55: no wall-clock dependence in a suite that is not there.
+    "No test depends on wall-clock time or frame timing: no use of time.sleep,"
+    " time.time, time.monotonic or datetime.now in the test suite.",
+    # a_7d07036a6234: no binary assets in an empty index.
+    "No binary image or sound assets are present or committed anywhere in the"
+    " repository outside .venv/.",
+    # a_9cd20b9fa174: the sources compile, there being none.
+    "The game sources compile cleanly under Python 3.12 (no syntax or"
+    " indentation errors anywhere in the package or tests).",
+    # a_eed3fba49be2: the one that says in its own text that it cannot check the
+    # thing it is for.
+    "A human can actually see a window and play with a keyboard on a real"
+    " display. Not commandable in this environment: no X/Wayland display is"
+    " available to the harness, so only the headless surface path is verified"
+    " automatically.",
+)
+FREEZE_PASSING = [
+    {"criterion": text, "command": command}
+    for text, command in zip(CRITERION_TEXTS, AFTER_INTERPRET, strict=True)
+]
+
+# The same six criteria with `r_82a8ccd47e77`'s own commands, for the run whose
+# interpretation predates the probe (`legacy_drive`). Two of the six are the
+# real command's own shape rather than a simplification, because the shape is
+# the finding:
 #
 # - a_8ddbb9e02e55 and a_7d07036a6234 are the real predicates with the pygame
 #   file extensions cut down. A `! grep -r ... tests/` passes when `tests/`
@@ -75,62 +147,18 @@ RUN_ID = "r_vac000000001"
 #   them vacuous rather than wrong.
 # - a_170d8fe1c400 ends `; echo "exit=$?"`, verbatim from the run. That
 #   criterion could not have failed at any moment of the run's life: the last
-#   command in the pipeline is the echo. It is here as one of the six and not
-#   as a separate finding, because the criterion-writing prompt is where that
-#   one belongs.
-FREEZE_PASSING = [
-    {
-        # a_f573cab31dd3: the pinned interpreter, which the operator provided.
-        "criterion": (
-            "The repository's pinned interpreter exists and has pygame"
-            " importable, and no other virtual environment was created."
-        ),
-        "command": "test -x /bin/sh",
-    },
-    {
-        # a_170d8fe1c400: the start command, behind an echo.
-        "criterion": (
-            "The single documented start command boots the game, creates a real"
-            " window surface and runs frames without error."
-        ),
-        "command": 'sh -c "exit 3"; echo "exit=$?"',
-    },
-    {
-        # a_8ddbb9e02e55: no wall-clock dependence in a suite that is not there.
-        "criterion": (
-            "No test depends on wall-clock time or frame timing: no use of"
-            " time.sleep, time.time, time.monotonic or datetime.now in the"
-            " test suite."
-        ),
-        "command": "! grep -rnE '(time\\.(sleep|monotonic)|datetime\\.now)' tests/",
-    },
-    {
-        # a_7d07036a6234: no binary assets in an empty index.
-        "criterion": (
-            "No binary image or sound assets are present or committed anywhere"
-            " in the repository outside .venv/."
-        ),
-        "command": "test -z \"$(git ls-files | grep -iE '\\.(png|wav|ogg)$')\"",
-    },
-    {
-        # a_9cd20b9fa174: the sources compile, there being none.
-        "criterion": (
-            "The game sources compile cleanly under Python 3.12 (no syntax or"
-            " indentation errors anywhere in the package or tests)."
-        ),
-        "command": "test -z \"$(find . -name '*.syntaxerror')\"",
-    },
-    {
-        # a_eed3fba49be2: the one that says in its own text that it cannot check
-        # the thing it is for.
-        "criterion": (
-            "A human can actually see a window and play with a keyboard on a"
-            " real display. Not commandable in this environment: no X/Wayland"
-            " display is available to the harness, so only the headless surface"
-            " path is verified automatically."
-        ),
-        "command": "printf 'surface (960, 540)\\n'",
-    },
+#   command in the pipeline is the echo.
+LEGACY_COMMANDS = (
+    "test -x /bin/sh",
+    'sh -c "exit 3"; echo "exit=$?"',
+    "! grep -rnE '(time\\.(sleep|monotonic)|datetime\\.now)' tests/",
+    "test -z \"$(git ls-files | grep -iE '\\.(png|wav|ogg)$')\"",
+    "test -z \"$(find . -name '*.syntaxerror')\"",
+    "printf 'surface (960, 540)\\n'",
+)
+LEGACY_FREEZE_PASSING = [
+    {"criterion": text, "command": command}
+    for text, command in zip(CRITERION_TEXTS, LEGACY_COMMANDS, strict=True)
 ]
 
 # The other sixteen, cut to their one load-bearing property: each is false until
@@ -145,10 +173,21 @@ EARNED = [
     for n in range(1, 17)
 ]
 
-# A criterion true of the unbuilt tree that the run then breaks. Passing at
+# A criterion true at the freeze baseline that the run then breaks. Passing at
 # freeze does not make this one vacuous: the run had it, and lost it.
+#
+# The `test -f SPEC.md &&` half is what makes it survive emission rather than a
+# decoration: without it the command exits 0 against the directory INTERPRET is
+# pointed at and is handed straight back to its author. With it the criterion is
+# false when written, true at freeze, and false at the end, which is the exact
+# freeze-to-end pair this control is about. `&&` propagates the failure of its
+# left side, so nothing here is swallowed.
 BROKEN = {
     "criterion": "The artefact the run was asked for is absent.",
+    "command": "test -f SPEC.md && test ! -f out1.txt",
+}
+LEGACY_BROKEN = {
+    "criterion": BROKEN["criterion"],
     "command": "test ! -f out1.txt",
 }
 
@@ -238,6 +277,36 @@ def drive(tmp_path, monkeypatch):
     return _drive
 
 
+@pytest.fixture
+def legacy_drive(drive, monkeypatch):
+    """The same run, interpreted by a harness that had no emission-time probe.
+
+    A resumed run, or a database written before any of this existed, has its
+    criteria recorded the old way: nothing executed them when they were written
+    and nothing can go back and do it now. `_sharpen_acceptance` is the whole of
+    what such a run did not have, so neutralising it is the whole of the
+    simulation, and everything after it -- the freeze baseline, the verify
+    envelope, the ending, the discount -- is the code under test, unmodified.
+
+    Deliberately *only* that. `probes_the_tree` still measures and INTERPRET
+    still records what it measured, because the tree really was empty and
+    recording otherwise would be a fixture asserting a fact rather than the
+    harness deriving one. The other half of "predates all this" -- a stream
+    carrying no `probed` key at all -- is pinned directly against
+    `lifecycle.discounts_vacuous` below, where the state can be built without
+    pretending a live INTERPRET wrote it.
+    """
+
+    def _passthrough(spec, turn, **kwargs):
+        return spec
+
+    def _drive_legacy(acceptance, *, seed=None):
+        monkeypatch.setattr("plimsoll.interpret._sharpen_acceptance", _passthrough)
+        return drive(acceptance, seed=seed)
+
+    return _drive_legacy
+
+
 HUMAN_SPEC = {
     # No harness stamp, so SURVEY reads it as human-authored: `adopt`.
     "SPEC.md": "# The thing\n\nIt already exists and this run extends it.\n",
@@ -247,6 +316,12 @@ PARTIAL_TREE = {
     # Present but not a SPEC: `extend`.
     "legacy.py": "VALUE = 1\n",
     "README.md": "the project so far\n",
+}
+CODE_ONLY = {
+    # Work, and no document of any kind, so SURVEY inventories nothing and
+    # `classify_decision` says `create` against a tree that is not empty. The
+    # case where the two mechanisms disagreed until 2026-08-06.
+    "legacy.py": "VALUE = 1\n",
 }
 
 
@@ -265,6 +340,18 @@ def _disposition(root) -> str:
         conn.close()
 
 
+def _flat(report: str) -> str:
+    """`progress` output with its hard wrapping undone.
+
+    `progress` wraps prose at `WRAP_COLS`, so a substring assertion that spans a
+    line break passes or fails on where the wrap happened to land rather than on
+    what the rendering said. That is not the property any of these tests is
+    about, and it makes an accurate rewording of a sentence look like a
+    regression. Whitespace-normalised here so the assertion is about the claim.
+    """
+    return " ".join(report.split())
+
+
 def _end_reason(root) -> str:
     conn = open_db(root)
     try:
@@ -281,9 +368,15 @@ def _end_reason(root) -> str:
 def test_the_six_criteria_that_passed_at_freeze_leave_the_verdict(drive):
     """`r_82a8ccd47e77`'s shape: 22 counted, six of them attesting to nothing.
 
-    Fails on ``main``, which records ``criteria: 22, passed: 22`` and reaches
-    ``goal_verified`` with six of the 22 true before the run started. Here the
-    same ending is made of sixteen, and the six are named rather than dropped.
+    Fails on the pre-`vacuous` harness, which records ``criteria: 22,
+    passed: 22`` and reaches ``goal_verified`` with six of the 22 true before
+    the run started. Here the same ending is made of sixteen, and the six are
+    named rather than dropped.
+
+    The six survive INTERPRET's probe and are caught at the freeze baseline, for
+    the reason the module docstring gives. That is not a weaker reconstruction
+    than the original commands: it is the shape that is still reachable, and it
+    is why both mechanisms are in the tree.
     """
     code, root = drive(FREEZE_PASSING + EARNED)
 
@@ -355,12 +448,16 @@ def test_acceptance_verdict_control_a_criterion_broken_after_freeze_still_counts
 ):
     """The discount removes evidence for the goal and never evidence against it.
 
-    ``test ! -f out1.txt`` passes at freeze, because nothing has been built,
-    and fails at the ending, because the run built it. That is not a criterion
+    `BROKEN` passes at freeze, because nothing has been built, and fails at the
+    ending, because the run built it. That is not a criterion
     attesting to nothing: it is the run breaking something that was true of the
     tree it was given, which is a real finding about real work. A rule keyed on
     "passed at freeze" alone would discount it and turn this run
     ``goal_verified`` on the strength of having hidden its own failure.
+
+    One of the two safety controls that stand whatever else is reconciled here,
+    and it is checked on both roads: this one and its `legacy_drive` sibling
+    below.
     """
     code, root = drive([BROKEN] + EARNED)
 
@@ -370,6 +467,133 @@ def test_acceptance_verdict_control_a_criterion_broken_after_freeze_still_counts
     assert [f["criterion"] for f in acceptance["failed"]] == [BROKEN["criterion"]]
     assert _end_reason(root) == "goal_unverified"
     assert code == 1
+
+
+# --- the seam: which mechanism catches what ---------------------------------
+
+
+def test_both_mechanisms_are_load_bearing_and_this_is_where_they_divide(drive):
+    """The probe passed all six of these, and the freeze baseline caught them.
+
+    The reconciliation, stated as one assertion pair. If the emission-time probe
+    made the verdict-time discount redundant, `interpret.completed` would carry
+    a ``vacuous`` list here and the ending would carry none. It is the other way
+    round: the six are false against the directory the operator handed over, so
+    the probe passes them, and true at the freeze baseline three harness-written
+    files later, so the baseline is the only thing in the harness that can see
+    them.
+
+    That is also the affirmative case for `freeze_baseline` still executing on a
+    run whose criteria were already probed. It is not the same tree.
+    """
+    _, root = drive(FREEZE_PASSING + EARNED)
+
+    (completed,) = [
+        e["data"] for e in read_events(events_path(root))
+        if e["type"] == "interpret.completed"
+    ]
+    assert completed["probed"] is True, "a create run against an empty directory"
+    assert "vacuous" not in completed, "the probe found nothing: they were false then"
+    assert completed["acceptance_count"] == 22, "all 22 survived emission"
+
+    baseline = {
+        e["data"]["criterion_id"]: e["data"]["exit_code"]
+        for e in read_events(events_path(root))
+        if e["type"] == "acceptance.baseline"
+    }
+    discounted = {e["criterion_id"] for e in _ending(root)["vacuous"]}
+    assert len(discounted) == 6
+    assert all(baseline[cid] == 0 for cid in discounted), "the baseline is the catcher"
+
+
+def test_acceptance_verdict_control_an_interpretation_predating_the_probe(
+    legacy_drive,
+):
+    """`r_82a8ccd47e77`'s own six commands, on the run that never met a probe.
+
+    A resumed run, or a database written before the emission-time probe existed,
+    carries criteria nothing re-judged. The verdict layer's contract is with the
+    criteria as recorded, not with the INTERPRET that recorded them, so the
+    discount is what protects such a run and it must still fire.
+
+    This is the module's docstring reconstruction in full: the six real commands
+    of `r_82a8ccd47e77`, including the one ending ``; echo "exit=$?"`` that could
+    not have failed at any moment of that run's life, all counted at the time and
+    all discounted now.
+    """
+    code, root = legacy_drive(LEGACY_FREEZE_PASSING + EARNED)
+
+    assert _disposition(root) == "create"
+    acceptance = _ending(root)
+    assert acceptance["criteria"] == 16
+    assert acceptance["passed"] == 16
+    assert [e["criterion"] for e in acceptance["vacuous"]] == list(CRITERION_TEXTS)
+    assert acceptance["verified"] is True
+    assert _end_reason(root) == "goal_verified"
+    assert code == 0
+
+
+def test_acceptance_verdict_control_a_legacy_criterion_broken_after_freeze_counts(
+    legacy_drive,
+):
+    """The second safety control, on the other road.
+
+    ``test ! -f out1.txt`` verbatim, on a run whose interpretation predates the
+    probe: it passed at freeze and failed at the end, and it is the failure it
+    is. The discount removes evidence for the goal and never evidence against
+    it, on every road that reaches it.
+    """
+    code, root = legacy_drive([LEGACY_BROKEN] + EARNED)
+
+    acceptance = _ending(root)
+    assert acceptance["criteria"] == 17, "nothing was discounted"
+    assert "vacuous" not in acceptance
+    assert [f["criterion"] for f in acceptance["failed"]] == [
+        LEGACY_BROKEN["criterion"]
+    ]
+    assert _end_reason(root) == "goal_unverified"
+    assert code == 1
+
+
+def test_acceptance_verdict_control_a_stream_with_no_probed_key_still_discounts(
+    tmp_path,
+):
+    """A database written before the measurement existed keeps its old rule.
+
+    ``probed`` is absent from every `interpret.completed` written before
+    2026-08-06, and absent means "this interpretation predates the measurement",
+    which is a third answer and not a false. Read as false it would silently
+    stop discounting on exactly the runs the discount was written for --
+    `r_82a8ccd47e77` among them -- so the fallback is the disposition-only rule
+    those runs ended under.
+
+    Built at the level the question lives at: this is a statement about rows,
+    and a fixture that drove `cli.main` to produce them would be pretending a
+    live INTERPRET wrote a key it no longer omits.
+    """
+    from plimsoll.events import append_event
+    from plimsoll.lifecycle import discounts_vacuous
+
+    conn = open_db(tmp_path)
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO run (id, prompt, mode, goal, disposition, backend,"
+                " model, started_at) VALUES (?, 'p', 'closed', 'g', 'create',"
+                " 'faux', 'faux-1', 0)",
+                (RUN_ID,),
+            )
+        assert discounts_vacuous(conn, RUN_ID) is True, "no event at all: old rule"
+        append_event(
+            conn,
+            events_path(tmp_path),
+            RUN_ID,
+            "interpret.completed",
+            data={"mode": "closed", "disposition": "create", "acceptance_count": 3},
+        )
+        assert discounts_vacuous(conn, RUN_ID) is True, "no `probed` key: old rule"
+    finally:
+        conn.close()
 
 
 # --- the controls: the dispositions where this must not fire ----------------
@@ -396,8 +620,9 @@ def test_acceptance_verdict_control_an_existing_tree_keeps_its_criteria(
     guards against is the one that would strip a genuinely verified run of its
     verdict, and that failure looks like the fix working.
     """
-    # `test -x /bin/sh` and its five siblings are all true of the seeded tree
-    # before item 1, and all still true after.
+    # The six all pass at the freeze baseline, against the seeded tree plus the
+    # documents INTERPRET and PLAN have written by then, and all still pass at
+    # the end.
     code, root = drive(FREEZE_PASSING + EARNED, seed=seed)
 
     assert _disposition(root) == expected
@@ -411,6 +636,77 @@ def test_acceptance_verdict_control_an_existing_tree_keeps_its_criteria(
     assert acceptance["verified"] is True
     assert _end_reason(root) == "goal_verified"
     assert code == 0
+
+
+def test_acceptance_verdict_control_a_create_run_against_code_keeps_its_criteria(
+    drive, capsys
+):
+    """The third disposition where a freeze pass is ordinary, and it says
+    ``create``.
+
+    ``classify_decision`` reads documentation. A directory holding a package and
+    no README, ROADMAP or docs/ classifies ``create``, and the criteria written
+    for it may perfectly well be true of the code already sitting there.
+    INTERPRET measures this and declines to probe such a run
+    (`interpret.probes_the_tree`), on the argument that dropping those criteria
+    would be the ``adopt`` defect reached by another road.
+
+    The ending used to discount them anyway, keyed on the disposition alone: the
+    mechanism that had measured the tree was overruled by the one that had not,
+    and in the direction that loses evidence. So this fails against the harness
+    that shipped the two mechanisms separately, and it is the whole of what the
+    reconciliation changes about a verdict.
+
+    ``test -f legacy.py`` is true of the seeded tree, at freeze and at the end,
+    and it is counted. The two things an operator reads are checked with it: the
+    freeze-time line that used to promise a discount half an hour before the
+    verdict that would not deliver one, and `progress`, which used to say the
+    criterion had left the count.
+    """
+    from plimsoll.progress import render_progress
+
+    seeded = {
+        "criterion": "The code the run was pointed at is still there.",
+        "command": "test -f legacy.py",
+    }
+    code, root = drive([seeded] + EARNED, seed=CODE_ONLY)
+    printed = _flat(capsys.readouterr().out)
+
+    assert _disposition(root) == "create", "no document, so not adopt and not extend"
+    (completed,) = [
+        e["data"] for e in read_events(events_path(root))
+        if e["type"] == "interpret.completed"
+    ]
+    assert completed["probed"] is False, "the tree held work: measured, not inferred"
+
+    acceptance = _ending(root)
+    assert acceptance["criteria"] == 17, "the whole verdict, not sixteen"
+    assert acceptance["passed"] == 17
+    assert "vacuous" not in acceptance
+    # Still recorded, because which part of a verdict was already true is worth
+    # knowing wherever it is not discounted.
+    assert acceptance["passed_at_freeze"] == [
+        e["data"]["criterion_id"]
+        for e in read_events(events_path(root))
+        if e["type"] == "acceptance.baseline" and e["data"]["exit_code"] == 0
+    ]
+    assert acceptance["verified"] is True
+    assert _end_reason(root) == "goal_verified"
+    assert code == 0
+
+    # The freeze-time line still reports the count, and no longer predicts a
+    # discount this run will not make half an hour later.
+    assert "1 of 17 criteria already pass" in printed
+    assert "will not count toward the verdict" not in printed
+
+    conn = open_db(root)
+    try:
+        report = _flat(render_progress(conn, full=True))
+    finally:
+        conn.close()
+    assert "1 of 17 acceptance criteria also passed at freeze" in report
+    assert "are counted" in report
+    assert "not counted" not in report
 
 
 def test_acceptance_verdict_control_a_run_with_nothing_true_at_freeze_is_unchanged(
@@ -452,9 +748,10 @@ def test_progress_says_why_the_denominator_is_smaller(drive):
         conn.close()
 
     assert "goal_verified" in report
-    assert "6 of 22 acceptance criteria passed at freeze" in report
-    assert "are not counted: the verdict is the other 16" in report
-    assert "A human can actually see a window" in report
+    flat = _flat(report)
+    assert "6 of 22 acceptance criteria passed at freeze" in flat
+    assert "are not counted: the verdict is the other 16" in flat
+    assert "A human can actually see a window" in flat
     for entry in _ending(root)["vacuous"]:
         assert entry["criterion_id"] in report
 
@@ -475,9 +772,10 @@ def test_progress_on_an_adopt_run_does_not_claim_a_discount(drive):
         conn.close()
 
     assert "goal_verified" in report
-    assert "6 of 22 acceptance criteria also passed at freeze" in report
-    assert "are counted" in report
-    assert "not counted" not in report
+    flat = _flat(report)
+    assert "6 of 22 acceptance criteria also passed at freeze" in flat
+    assert "are counted" in flat
+    assert "not counted" not in flat
 
 
 def test_the_terminal_says_it_too(drive, capsys):

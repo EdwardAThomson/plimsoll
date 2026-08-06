@@ -1373,7 +1373,9 @@ from "I stopped receiving" is the failure P6 names.
 > every disposition.
 >
 > The rule is `lifecycle.discount_vacuous` and it is keyed on **`run
-> .disposition`**, which is the only reason it is safe. On `create` a criterion
+> .disposition`**, which is the only reason it is safe. (Superseded the next
+> day: the disposition is now one of two conditions, and the amendment for
+> `probed` below is the current rule.) On `create` a criterion
 > that passed at freeze and passes again at the ending is discounted; on
 > `adopt` and `extend` nothing is, because those runs are pointed at a tree
 > that already holds work, passing at freeze is the ordinary case there, and
@@ -1647,6 +1649,50 @@ and says so, rather than presenting a thin check as a full one.
 > criterion which could never have been evidence is now kept off that list at
 > the moment it is written, before `SPEC.md` exists and before a checklist is
 > frozen, instead of being reported after the run it could not judge.
+
+> **Amendment, 2026-08-06 (`probed`: the two mechanisms read one measurement).**
+> `interpret.completed` gains a second key. No table, no column, no schema
+> version: one boolean on an event nothing indexes.
+>
+> The emission-time probe and the verdict-time discount landed within a day of
+> each other and disagreed on one case. The probe executes a run's criteria
+> against the target directory when the model writes them, and declines to do so
+> unless the run is `create` **and** the directory holds no work
+> (`interpret.probes_the_tree`): `classify_decision` reads documentation, so a
+> package with no README classifies `create`, and criteria written for it may
+> perfectly well be true of the code already there. Dropping them would be the
+> `adopt` defect reached by another road. `lifecycle.discount_vacuous` keyed on
+> the disposition alone and dropped them anyway, so on that one case the
+> mechanism that had measured the tree was overruled by the one that had not,
+> in the direction that loses evidence.
+>
+> `probed` is that measurement, recorded where it is taken because it cannot be
+> taken again: by the ending the tree is full of the run's own output.
+> `lifecycle.discounts_vacuous` is now the single rule and reads it back, so the
+> ending, the freeze-time terminal line and `plimsoll progress` all say the same
+> thing about the same run.
+>
+> **Written on every disposition and in both states**, unlike `vacuous` above,
+> and the difference is load-bearing. Absent means "this interpretation predates
+> the measurement", which is a third answer and not a false: a resumed run, a
+> database written before 2026-08-06, or any queue built without INTERPRET has
+> no such key, and those fall back to the disposition-only rule they ended
+> under. Read as false instead, the discount would silently stop firing on
+> exactly the runs it was written for, `r_82a8ccd47e77` among them.
+>
+> **`freeze_baseline` still runs on a probed `create` run**, so those runs
+> execute their criteria twice before item 1, each bounded by `FREEZE_TIMEOUT_S`.
+> Kept, for three reasons. It is not the same tree: INTERPRET writes `SPEC.md`
+> and `ASSUMPTIONS.md` and PLAN writes `checklist.yaml` in between, and a
+> criterion true only because the *harness* wrote a file is as empty a pass as
+> any and is one the probe cannot see. The probe does not fire at all on `adopt`,
+> on `extend`, or on `create` against a tree holding code, so skipping the
+> baseline on the fourth case would special-case the minority. And
+> `acceptance.baseline` is the record `passed_at_freeze` reads, which the
+> discount, `progress` and the terminal all stand on. The cost is bounded by
+> that ceiling either way: on a probed run every surviving criterion has already
+> been measured to exit non-zero inside a minute against a tree with nothing in
+> it, so the worst case is that minute twice and not a full suite twice.
 
 Three rules, each from a bug in the source notes:
 
