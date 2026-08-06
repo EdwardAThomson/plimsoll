@@ -355,7 +355,22 @@ def _report_unverified(conn, run_id: str) -> None:
         (run_id,),
     ).fetchone()
     acceptance = (json.loads(row[0]).get("acceptance") or {}) if row else {}
+    vacuous = acceptance.get("vacuous") or ()
     if not acceptance.get("criteria"):
+        if vacuous:
+            # Recorded, executed, and every one of them discounted. Saying
+            # "none were recorded" here would be false and would send the
+            # reader to INTERPRET for a defect that is in the criteria's
+            # content rather than their absence.
+            print(
+                f"  all {len(vacuous)} acceptance criteria passed at freeze,"
+                " before any item ran, so none of them attests to anything this"
+                " run built and none is counted. Nothing verified the goal."
+            )
+            for entry in vacuous:
+                print(f"  passed at freeze: {entry['criterion']}")
+                _print_criterion_id(entry)
+            return
         print(
             "  no acceptance criteria were recorded for this run, so nothing"
             " verified the goal."
@@ -376,14 +391,28 @@ def _report_unverified(conn, run_id: str) -> None:
         print(f"    {entry['command']}")
         print(f"    {entry['complaint']}")
         _print_criterion_id(entry)
-    if acceptance.get("passed_at_freeze"):
-        # The freeze baseline's one output. A criterion that was already true
-        # before any item ran is not evidence that the run did anything, and
-        # this is the only place a reader of the ending would meet that.
+    if vacuous:
+        # Why the denominator above is smaller than the number of criteria the
+        # run froze. Named, because "which ones" is the next question and the
+        # id is what `amend-acceptance` takes from a reader who thinks one of
+        # them was worth keeping.
+        print(
+            f"  {len(vacuous)} further criteria passed at freeze, before any"
+            " item ran, so they attest to nothing this run built and are not"
+            " counted above."
+        )
+        for entry in vacuous:
+            print(f"    {entry['criterion']}")
+            _print_criterion_id(entry)
+    elif acceptance.get("passed_at_freeze"):
+        # The freeze baseline's one output on the dispositions that discount
+        # nothing. Against a tree that already held work, passing at freeze is
+        # ordinary and these were counted; it is still worth a reader knowing
+        # which part of the verdict was true before the run started.
         print(
             f"  {len(acceptance['passed_at_freeze'])} criteria also passed at"
-            " freeze, before any item ran, so they attest to nothing this run"
-            " built."
+            " freeze, against the tree this run was pointed at rather than what"
+            " it built."
         )
 
 

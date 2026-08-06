@@ -1182,6 +1182,7 @@ from "I stopped receiving" is the failure P6 names.
 | `acceptance.amended` | criterion_id, supersedes, criterion, command, superseded_command, justified_by, negative_control, negative_control_exit, replacement_exit, after_run_ended, amended_at | an acceptance criterion the run proved wrong was replaced |
 | `acceptance.rechecked` | criteria, passed, verified, shell, failed, unrunnable, would_be, amendments, rechecked_at | the corrected criteria were executed again; `run.end_reason` is **not** moved by this |
 | `step.model` | step, model_requested, model_served, input_tokens, output_tokens, cost_usd | which model produced one step of one item |
+| `verify.shadowed` | item_id, verify_cmd_id, command, module, path, authored_by | a verify's `python -m NAME` resolved to a file **inside the run root**. Detection only, never a refusal |
 
 > **Amendment, 2026-08-05 (schema v26).** `step.model` is new and is the row
 > directly above, and it is `attempt.model` / `attempt.model_served`'s
@@ -1347,6 +1348,85 @@ from "I stopped receiving" is the failure P6 names.
 > (an operator told which criterion failed but not what to name it has been
 > sent to grep the stream), and `passed_at_freeze` when, and only when, there
 > is something to report.
+
+> **Amendment, 2026-08-05 (`vacuous`: a freeze pass leaves the verdict).** The
+> `acceptance.baseline` paragraph above stands as written and is joined by
+> this. **No table, no column and no schema version**: one key on one payload,
+> derived at the ending from rows that already exist.
+>
+> `passed_at_freeze` recorded the qualification and left the arithmetic alone,
+> and that turned out not to be enough. Run `r_82a8ccd47e77` ended
+> `goal_verified` on `passed: 22, failed: [], unrunnable: []` with six of the
+> 22 in `passed_at_freeze`; the clearest of the six said in its own text that
+> the thing it was for was "not commandable in this environment" and commanded
+> a dummy SDL surface that exits 0 against an empty directory. A footnote under
+> a number does not change the number.
+>
+> So `run.ended`'s `acceptance` key gains `vacuous`, and `criteria` and
+> `passed` are now the **counted** criteria rather than every recorded one. A
+> discounted criterion leaves both sides of the fraction; the recorded total is
+> `criteria + len(vacuous)` rather than a fourth number to keep in step.
+> `vacuous` carries `criterion`, `command` and `criterion_id` per entry, is
+> absent when empty (the `failed`/`unrunnable` rule), and each entry is still
+> executed, still one `acceptance.baseline` and one `acceptance.ran`, and still
+> amendable by id. `passed_at_freeze` is unchanged and is still written on
+> every disposition.
+>
+> The rule is `lifecycle.discount_vacuous` and it is keyed on **`run
+> .disposition`**, which is the only reason it is safe. On `create` a criterion
+> that passed at freeze and passes again at the ending is discounted; on
+> `adopt` and `extend` nothing is, because those runs are pointed at a tree
+> that already holds work, passing at freeze is the ordinary case there, and
+> discounting would empty the verdict of most of its content and turn a
+> genuinely verified run vacuous. A criterion that passed at freeze and
+> **failed** at the ending is never discounted on any disposition: that is the
+> run breaking something it was handed, and this can only ever remove evidence
+> *for* the goal. An amended criterion has a new id and no baseline, so it is
+> counted, which is right: it was never run against the unbuilt tree.
+>
+> `AcceptanceVerdict.verified` is false when a run recorded criteria and every
+> one of them was discounted. That is not the no-criteria case, which falls
+> back to `mode` and lets a closed run end `goal_verified`; a run that had
+> criteria, ran them, and is left with nothing that says anything about what it
+> built ends `goal_unverified` and says so at the terminal and under `plimsoll
+> progress`.
+
+> **Amendment, 2026-08-05 (`verify.shadowed`, schema v27).** One row is new
+> and is the last in the table above; every existing row is left as it stood.
+> The migration is v8's event-table rebuild and nothing else, because the
+> registry's CHECK is what the change is.
+>
+> Every verify in run `r_82a8ccd47e77` was `./.venv/bin/python -m pytest`.
+> `-m` puts the working directory first on `sys.path`, so all 24 of them
+> executed `pytest.py` **in the repository root, written by the run itself** as
+> a stand-in (the pinned interpreter carried only pip and pygame and the prompt
+> forbade installing more). It was fine: the shim delegates to real pytest when
+> importable, and mutating `_move_entity` to return early failed 72 of 114
+> tests. But every tick rested on an oracle one of the run's own items authored,
+> the harness could not tell, and nothing recorded it.
+>
+> Emitted by `verify.record_shadowed_modules` immediately before each verify
+> executes, one event per module per execution: a retry that resolves the same
+> shim is a second tick standing on it. `authored_by` is the diagnosis — this
+> run's commit that introduced the file, `"uncommitted"` for one no commit has
+> taken yet, or null when the file predates the run, which is the ordinary case
+> for a project that ships its own runner. `plimsoll progress` groups them by
+> module and counts the executions.
+>
+> **Detection, never a refusal**, and this is not a placeholder for one. A
+> project's own test runner at its root is a normal thing to have and an item's
+> tests are agent-authored in any case, so the same mechanism that refused this
+> would refuse the legitimate case in the same words. It is not
+> `verify.suspect`, which fires only after every attempt has failed identically;
+> this fires on the run that passed, which is the one nobody looks at.
+>
+> Only `-m`. A script path names the file it runs, so nothing is hidden; a bare
+> `pytest` off `PATH` is a different mechanism and has not been observed. The
+> parse is `shlex` plus "some token since the last command separator is an
+> interpreter", which reads that run's whole corpus correctly and rejects
+> `grep -m 1`, `sort -m` and `uname -m`. It does not see inside a nested
+> `sh -c '...'`; an instrument silent on an unusual case is worth more than one
+> that guesses.
 
 > **Amendment, 2026-08-03 (the run's ending is earned).** Three rows change
 > together, and the rows above are left as they stood.

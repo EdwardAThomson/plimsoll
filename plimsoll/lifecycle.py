@@ -430,15 +430,23 @@ def goal_verdict(mode: str, verdict: interpret.AcceptanceVerdict) -> str:
     This is the same rule applied to the run: the goal is verified when its
     acceptance criteria say so, and not otherwise.
 
-    Two shapes of "otherwise", and they are deliberately one value:
+    Three shapes of "otherwise", and they are deliberately one value:
 
     - A criterion executed and failed. The goal is not met.
     - A criterion could not be executed at all. Nothing was proved.
+    - Every criterion was discounted (`discount_vacuous`), so the run has
+      nothing left that says anything about what it built. Nothing was
+      proved by a different route, and a verdict with an empty numerator
+      and an empty denominator is not a verification.
 
-    Both are ``goal_unverified``, because the row answers one question (was
-    the goal verified) and the answer to it is no in both cases. Which of the
-    two happened, and to which criterion, is on the ``run.ended`` payload and
+    All three are ``goal_unverified``, because the row answers one question
+    (was the goal verified) and the answer to it is no in all three. Which of
+    them happened, and to which criterion, is on the ``run.ended`` payload and
     in one ``acceptance.ran`` event per criterion, where a diagnosis belongs.
+
+    The third is `AcceptanceVerdict.verified`'s business and not a fourth
+    branch here, because ``recheck_acceptance`` and ``cli`` derive the same
+    answer from the same property and a rule written twice is two rules.
 
     A run with no criteria recorded is the only place ``mode`` matters, and it
     is SPEC.md §1's own distinction: a closed run "is done when every item
@@ -457,6 +465,85 @@ def goal_verdict(mode: str, verdict: interpret.AcceptanceVerdict) -> str:
     if verdict.known:
         return "goal_verified" if verdict.verified else "goal_unverified"
     return "goal_verified" if mode == "closed" else "goal_unverified"
+
+
+# Dispositions on which passing at freeze proves nothing, because there was
+# nothing there to prove it against. Exactly one, and the shortness of this
+# tuple is the whole safety argument: see `discount_vacuous`.
+VACUITY_DISPOSITIONS = ("create",)
+
+
+def discount_vacuous(
+    conn: sqlite3.Connection,
+    run_id: str,
+    verdict: interpret.AcceptanceVerdict,
+) -> interpret.AcceptanceVerdict:
+    """Take the criteria that attest to nothing out of the verdict.
+
+    **The defect.** Run ``r_82a8ccd47e77`` ended ``goal_verified`` on 22 of 22,
+    six of them criteria that had already passed at freeze, before any item did
+    any work. The clearest of the six said in its own text that it could not
+    check the thing it was for ("a human can actually see a window ... not
+    commandable in this environment"), and commanded a dummy SDL surface that
+    exits 0 just as happily against an empty directory. `passed_at_freeze`
+    already named all six and `progress` already printed them, and they were
+    counted anyway: a footnote under a number does not change the number.
+
+    So they leave. Numerator, denominator and verdict, not annotated inside
+    them. What is removed is only the arithmetic: every result is still
+    executed, still one ``acceptance.ran`` event, still named in full under the
+    summary's ``vacuous`` key and still amendable by id.
+
+    **Only on ``create``** (`VACUITY_DISPOSITIONS`). This is the whole of the
+    safety argument and it is not a heuristic. On ``adopt`` and ``extend`` the
+    run is pointed at a tree that already contains work, so a criterion that
+    passes at freeze is passing against something real, and is frequently the
+    point: half the criteria describe an end state that already holds and the
+    run is responsible for it still holding at the end. Discounting there
+    would empty the verdict of most of its content and turn a genuinely
+    verified run vacuous, which is a worse defect than the one being fixed and
+    in the same direction. `freeze_baseline`'s docstring made exactly this
+    distinction when it refused to become a refusal, and this keeps it.
+
+    **A pass, never a failure.** A criterion is discounted only if it passed at
+    freeze *and* passed here. One that passed at freeze and failed at the end
+    is the run breaking something it was handed, which is a real finding about
+    real work, and it stays in the verdict as the failure it is. So this can
+    only ever remove evidence *for* the goal, never evidence against it, and
+    no discounting rule can turn an unverified run into a verified one.
+
+    An amended criterion is not discounted, and needs no special case: the
+    amendment mints a new id (`interpret.amended_criterion_id`) and the freeze
+    baseline named the old one, so the corrected criterion has no baseline and
+    is counted. That is right. It was never run against the unbuilt tree.
+
+    Reads the freeze pass back out of the stream rather than taking it from
+    the verdict, so a recheck weeks later gets the same answer as the ending
+    did; `interpret.passed_at_freeze` says why that read is the durable one.
+    """
+    row = conn.execute(
+        "SELECT disposition FROM run WHERE id = ?", (run_id,)
+    ).fetchone()
+    disposition = row[0] if row else None
+    at_freeze = interpret.passed_at_freeze(conn, run_id)
+    already = set(at_freeze)
+    vacuous = (
+        tuple(
+            result.criterion_id
+            for result in verdict.results
+            if result.criterion_id in already and result.passed
+        )
+        if disposition in VACUITY_DISPOSITIONS
+        else ()
+    )
+    return interpret.AcceptanceVerdict(
+        results=verdict.results,
+        shell=verdict.shell,
+        # Unchanged, and still recorded on every disposition: the footnote is
+        # what an `adopt` run's reader gets, since nothing is discounted there.
+        passed_at_freeze=at_freeze,
+        vacuous=vacuous,
+    )
 
 
 def _emit_run_started_once(
@@ -826,8 +913,10 @@ def run_loop(
                 # Cheap, and shell rather than model: `run_acceptance` runs at
                 # most one `<shell> -n` and one command per criterion, in the
                 # same envelope as an item's verify. It calls no backend.
-                verdict = interpret.run_acceptance(
-                    conn, path, run_id, root, now=tick()
+                verdict = discount_vacuous(
+                    conn,
+                    run_id,
+                    interpret.run_acceptance(conn, path, run_id, root, now=tick()),
                 )
                 end_reason = goal_verdict(mode, verdict)
                 # Run-end audit (SPEC.md §3, 1b-13) before the row closes.
