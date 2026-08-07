@@ -122,6 +122,42 @@ python -m plimsoll.watcher ./target --run-id r_... --notify-cmd '...'
 
 `plimsoll progress ./target` is the pull-side view of the same state.
 
+## What this does not protect you from
+
+There is machinery in here that looks like a security boundary and is not one.
+It is worth being plain about, because the honest way to read the rest of this
+repository depends on it.
+
+**The permission gate is conceded, deliberately.** A run drives `claude -p`
+with `--permission-mode bypassPermissions`. A headless run has no user to
+approve tool calls, so the choice is that or no agent at all
+(`plimsoll/executor.py` says so at the call site). Inside the directory you
+point it at, the agent can do what it likes.
+
+**`.env` masking is by path name.** `safety.is_masked_path` refuses reads and
+writes against files it recognises by name, checked before and after symlink
+resolution. It has no content scanning. A secret in a file called something
+else is not protected, and on the two CLI routes the masking does not apply to
+the agent's own tool loop at all, because that loop belongs to the CLI rather
+than to the harness (SPEC.md §16).
+
+**The sandbox is hygiene, not containment.** `unshare` and the `.env` mount
+raise the cost of an accident. They are not written to stop a determined or
+compromised agent, and they are not tested against one.
+
+**The untrusted inputs are the repository and the model's output.** Anything
+that can influence what the agent reads (a file in the target, a dependency's
+README, text quoted into an issue) can attempt to influence what it does. The
+receipts discipline is designed to catch an agent that is *wrong*. It is not
+designed to catch one that is being *steered*, and the difference matters.
+
+So: run it against a directory you would let a stranger have a shell in, on a
+machine where that is acceptable, and treat `docs/LATER.md` as a list of things
+that are known rather than a list of things that are handled. The threat model
+is one operator, one machine, code they are willing to have rewritten. It is
+not multi-tenant, it is not hostile-input-resistant, and nothing here has had a
+security review.
+
 ## Why it exists
 
 An agent that can build for a long time without supervision, and that holds up
