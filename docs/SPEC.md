@@ -3,8 +3,8 @@
 An autonomous build loop, specified from measured failures rather than from
 scratch. Two inputs:
 
-- **`notes/fractal-assessment.md`** — 28 iterations, $272.75, one real project. What
-  broke and what it cost.
+- **A measured run of a prior harness against one real project** — 28 iterations,
+  $272.75. What broke and what it cost, cited throughout as "fractal".
 - **`~/Projects/agent-reviews`** — code-level review of 23 open-source agents.
   Prior art for every problem below; cited inline as `[agent]`.
 

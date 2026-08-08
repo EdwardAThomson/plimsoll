@@ -28,7 +28,7 @@ below carries the command and the exit status behind it.
 | `docs/ROADMAP.md` | what is next and in what order, with why each is where it is |
 | `docs/history/` | the Phase 1a and 1b build orders, complete |
 | `evidence/` | the derived documents of each completed run, so the citations above resolve |
-| `notes/` | source material, including the assessment of one agent on one real project |
+| `notes/` | working design notes, including the memory-invalidation design write-up |
 
 ## How it is built
 
