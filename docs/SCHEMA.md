@@ -1180,6 +1180,21 @@ Common envelope on every line:
 is itself an alerting condition — a watcher that cannot tell "nothing happened"
 from "I stopped receiving" is the failure P6 names.
 
+> **Amendment, 2026-08-09 (a duplicate is as alertable as a gap).** The
+> property this clause protects is contiguity from 0, not merely the absence
+> of holes, and the clause above named only the holes. A duplicated `seq` has
+> one known cause: `append_event` writes the file line inside the transaction
+> that allocates the seq, so an appender that dies after the `O_APPEND` write
+> and before `COMMIT` leaves an orphan line whose row rolled back, and the
+> next writer reallocates the same seq (review feedback, 2026-08-08, item 1).
+> The stream then carries a repeat, and the repeated line's predecessor is an
+> event the database never recorded. `read_events` has always refused any
+> deviation from contiguity, duplicates included, so the shipped watcher
+> already answers this with `UNREADABLE`; what this amendment changes is the
+> contract, which previously allowed a foreign watcher to read that stream as
+> healthy. Any deviation from per-run contiguity (gap, duplicate, regression)
+> is an alerting condition.
+
 | type | `data` | emitted when |
 | --- | --- | --- |
 | `run.started` | mode, preset, model, backend, executor, ceiling | first thing written |

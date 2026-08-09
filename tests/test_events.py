@@ -211,6 +211,24 @@ def test_seq_gap_reported(env):
     assert any("expected seq 1" in p for p in exc.value.problems)
 
 
+def test_seq_duplicate_reported(env):
+    """The orphan-line window (SCHEMA.md §3, 2026-08-09 amendment): an append
+    that dies between its file write and its COMMIT leaves a line whose seq
+    the next writer reallocates. The repeat must be refused like a gap, not
+    read as one event happening twice."""
+    _, path = env
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        {"ts": "t", "run_id": RUN_ID, "seq": 0, "type": "run.started", "item_id": None, "data": {}},
+        {"ts": "t", "run_id": RUN_ID, "seq": 1, "type": "verify.ran", "item_id": None, "data": {}},
+        {"ts": "t", "run_id": RUN_ID, "seq": 1, "type": "run.ended", "item_id": None, "data": {}},
+    ]
+    path.write_text("".join(json.dumps(x) + "\n" for x in lines))
+    with pytest.raises(CorruptStream) as exc:
+        read_events(path)
+    assert any("expected seq 2, saw 1" in p for p in exc.value.problems)
+
+
 def test_missing_or_empty_file_is_genuinely_quiet(tmp_path):
     assert read_events(tmp_path / "nope.jsonl") == []
     empty = tmp_path / "empty.jsonl"

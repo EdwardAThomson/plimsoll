@@ -123,6 +123,18 @@ class TestUnreadable:
         assert _kinds(alerts) == ["UNREADABLE"]
         assert any("seq" in p for p in alerts[0]["data"]["problems"])
 
+    def test_seq_duplicate_fires(self, tmp_path):
+        """A reallocated seq (the orphan-line window, SCHEMA.md §3 amendment
+        2026-08-09) must land here, not pass as a healthy stream."""
+        path = events_path(tmp_path)
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            "\n".join(_envelope(s) for s in (0, 1, 1)) + "\n", encoding="utf-8"
+        )
+        alerts = watcher.scan(tmp_path, now=time.time(), silent_ttl_s=600)
+        assert _kinds(alerts) == ["UNREADABLE"]
+        assert any("expected seq 2, saw 1" in p for p in alerts[0]["data"]["problems"])
+
     def test_malformed_line_fires(self, tmp_path):
         path = events_path(tmp_path)
         path.parent.mkdir(parents=True)

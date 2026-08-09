@@ -183,7 +183,11 @@ def read_events(path: str | Path) -> list[dict]:
 
     # seq must be contiguous from 0 per run, in file order. The file is the
     # complete append-only history, so a gap — at the head or anywhere else —
-    # means events were lost, which is itself an alerting condition.
+    # means events were lost, which is itself an alerting condition. A
+    # duplicate means an append died between its file write and its COMMIT
+    # and the seq was reallocated (SCHEMA.md §3, 2026-08-09 amendment): the
+    # repeat's predecessor is an orphan line whose row rolled back, so it is
+    # refused for the same reason a gap is.
     next_seq: dict[str, int] = {}
     for obj in events:
         rid, seq = obj["run_id"], obj["seq"]
