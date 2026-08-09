@@ -513,6 +513,16 @@ def cmd_run(args: argparse.Namespace) -> int:
         f"  model={model}{tier_note}\n  {root}",
         flush=True,
     )
+    if not safety.sandbox_available():
+        # Disclosed at start rather than discovered in a transcript: the
+        # shell door degrades to a plain shell on a kernel that withholds
+        # unprivileged user namespaces, and the operator deciding whether to
+        # walk away is the one who needs to know.
+        print(
+            "sandbox: unavailable on this kernel; agent shell and verify"
+            " commands run unsandboxed",
+            flush=True,
+        )
 
     conn = open_db(root)
     # Before SURVEY, because the window this closes opens here. Everything
