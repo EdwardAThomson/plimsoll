@@ -251,6 +251,7 @@ def _insert_run_row(
     on_foreign_commit: str = bounds.DEFAULT_FOREIGN_COMMIT_POLICY,
     backend_id: str | None = None,
     model_tiers: str | None = None,
+    max_parallel: int = 1,
 ) -> None:
     """The run row at run start, `backend` and `executor` kept distinct.
 
@@ -283,13 +284,20 @@ def _insert_run_row(
     each ran under. NULL means no tiering, which is what every run before v26
     had. `backend_id` is the route's own id, passed rather than derived,
     because there are now four routes and only two executor kinds.
+
+    `max_parallel` (schema v29) is the sixth, and the one the family's other
+    comments cite as the worked example of not recording a setting: it rode on
+    argv only, so `cmd_resume` had nothing to restore and a run started
+    parallel came back serial. Recorded here, it is `resume`'s default; alone
+    in the family it may still be overridden there, because it is an operator
+    budget rather than part of what the run's numbers mean.
     """
     with conn:
         conn.execute(
             "INSERT INTO run (id, prompt, mode, goal, disposition, backend,"
             " model, preset, executor, started_at, ceiling_unit, ceiling_value,"
-            " verify_shell, on_foreign_commit, model_tiers)"
-            " VALUES (?, ?, 'closed', '', 'create', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " verify_shell, on_foreign_commit, model_tiers, max_parallel)"
+            " VALUES (?, ?, 'closed', '', 'create', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 run_id,
                 prompt,
@@ -303,6 +311,7 @@ def _insert_run_row(
                 verify_shell,
                 on_foreign_commit,
                 model_tiers,
+                max_parallel,
             ),
         )
 
@@ -552,6 +561,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             on_foreign_commit=args.on_foreign_commit,
             backend_id=route.id,
             model_tiers=plan.to_json(),
+            max_parallel=args.max_parallel,
         )
 
         interp = interpret(
@@ -859,16 +869,17 @@ def _recorded_foreign_policy(run) -> str:
     return recorded or bounds.DEFAULT_FOREIGN_COMMIT_POLICY
 
 
-def _recorded_field(run, name: str, default: str | None = None) -> str | None:
-    """One run-row column, for reporting only, tolerant of a row that lacks it.
+def _recorded_field(run, name: str, default=None):
+    """One run-row column, tolerant of a row that lacks it.
 
     Same shape and same reason as `_recorded_foreign_policy` above, generalised
-    because there are now two of these. A row from a database predating the
+    because there are now several of these. A row from a database predating the
     column, and a row a caller assembled to drive one function, must not turn
-    a *report* into a crash: `cmd_resume`'s job is to restart a run, and it now
-    tells the operator four things about the regime it is restarting under.
-    Every one of those reads has to survive a row that is missing one of them,
-    or a run that could otherwise be resumed cannot be.
+    the read into a crash: `cmd_resume`'s job is to restart a run, and a run
+    that could otherwise be resumed must not become unresumable over a column
+    its row predates. Most reads through here are reports; `max_parallel` is
+    load-bearing, and its default of 1 is what every pre-v29 resume already
+    did.
     """
     try:
         return run[name] or default
@@ -890,15 +901,19 @@ def cmd_resume(args: argparse.Namespace) -> int:
     and the one case that leaves is the one checked below.
 
     `on_foreign_commit` (schema v25) is the fourth of that family and takes no
-    flag here for the same reason. It is not handed to the child either, and
-    that is the difference between it and `--max-parallel` rather than the same
-    omission repeated: the child opens this database, `bounds.foreign_commit_
-    policy` reads the row, and the setting is inherited by there being only one
-    copy of it. Passing it on argv as well would create a second copy that can
-    disagree with the first, which is the failure `--max-parallel` is an
-    instance of rather than the cure for it. It is printed below because an
-    operator resuming a run is owed the regime it will run under, exactly as
-    they are already told its executor and model.
+    flag here for the same reason. It is not handed to the child either: the
+    child opens this database, `bounds.foreign_commit_policy` reads the row,
+    and the setting is inherited by there being only one copy of it. Passing
+    it on argv as well would create a second copy that can disagree with the
+    first. `--max-parallel` (schema v29) was that failure's worked example,
+    with the row's copy missing entirely: a run started parallel resumed
+    serial unless the flag was re-typed. The row records it now and is the
+    default below, but it keeps its flag, alone in the family, because it is
+    an operator budget rather than part of what the run's numbers mean:
+    resuming with fewer workers on a busier machine is legitimate, so an
+    explicit flag wins over the row. It is printed below because an operator
+    resuming a run is owed the regime it will run under, exactly as they are
+    already told its executor and model.
     """
     root = Path(args.directory).expanduser().resolve()
     _require_state(root)
@@ -940,13 +955,21 @@ def cmd_resume(args: argparse.Namespace) -> int:
     tiers = tiering.ModelPlan.from_json(
         model, _recorded_field(run, "model_tiers")
     ).as_mapping()
+    # The row's copy is the default and an explicit flag the override. NULL,
+    # and a row from a database predating schema v29, read back as 1: serial
+    # is what every such resume already did.
+    max_parallel = (
+        args.max_parallel
+        if args.max_parallel is not None
+        else _recorded_field(run, "max_parallel", 1)
+    )
     pid = detached.start(
         root,
         run_id=run["id"],
         backend="live" if executor_kind == "loop" else "faux",
         model=model,
         executor=executor_kind,
-        max_parallel=args.max_parallel,
+        max_parallel=max_parallel,
     )
     tier_note = (
         "  tiers=" + ",".join(f"{k}:{v}" for k, v in sorted(tiers.items()))
@@ -956,7 +979,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
     print(
         f"resumed {run['id']}  route={route_id}  executor={executor_kind}"
         f"  model={model}{tier_note}"
-        f"  max-parallel={args.max_parallel}"
+        f"  max-parallel={max_parallel}"
         f"  on-foreign-commit={_recorded_foreign_policy(run)}\n"
         f"detached, pid {pid}. Follow with: plimsoll progress {root}"
     )
@@ -1582,12 +1605,13 @@ def build_parser() -> argparse.ArgumentParser:
     res.add_argument(
         "--max-parallel",
         type=int,
-        default=1,
-        help="how many independent items may run at once, as on `run`. Not"
-        " inherited: the run row does not record what the original was, so a"
-        " resumed run is serial unless you say otherwise. A run started with"
-        " --max-parallel 4 and resumed without this flag silently becomes"
-        " serial, which is what this flag exists to stop being a surprise",
+        default=None,
+        help="how many independent items may run at once, as on `run`."
+        " Inherited when omitted: the run row records what the original was"
+        " (schema v29), so a run started with --max-parallel 4 resumes with 4."
+        " A run recorded before the column existed stored nothing and resumes"
+        " serial, as it always did. Pass the flag to override the recorded"
+        " value either way, e.g. to retighten the ceiling on a busier machine",
     )
     res.set_defaults(func=cmd_resume)
 

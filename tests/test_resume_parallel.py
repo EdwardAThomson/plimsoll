@@ -1,19 +1,19 @@
-"""`resume` carries `--max-parallel`, because a resumed run used to lose it.
+"""`resume` restores `--max-parallel` from the run row, and a flag still wins.
 
-`cmd_resume` called `detached.start` without the argument at all, so it took
-the default of 1. A run started with `--max-parallel 4`, paused and resumed,
-came back serial and said nothing about it: the operator's window reported a
-healthy run, the items ran one at a time, and the only evidence was a wall
-clock nobody was measuring.
+Two defects, one flag, in sequence. `cmd_resume` first called `detached.start`
+without the argument at all, so it took the default of 1: a run started with
+`--max-parallel 4`, paused and resumed, came back serial and said nothing
+about it, the same defect as `e8e6b6e` one level up. The repair gave `resume`
+its own flag, which fixed the omission and left the trap: the run row did not
+record the original, so the operator had to re-type the number or lose it
+silently.
 
-That is the same defect as `e8e6b6e`, where `detached.start` dropped the flag
-on its way to the child, one level up. It is also the shape `LATER.md` calls
-this codebase's signature failure: a mechanism that is correct and reached by
-nothing, except here it is reached by one caller and not the other.
-
-The flag is not inherited from the run row because the run row does not record
-it. Recording it would let a resume restore the original, and that is worth
-doing; it is a schema change and this test pins the behaviour that exists.
+Schema v29 closes the trap the way this file's original docstring said was
+worth doing: `_insert_run_row` records `max_parallel` at run start and
+`cmd_resume` reads it back as the default. An explicit flag on `resume` still
+wins, because the ceiling is an operator budget rather than part of what the
+run's numbers mean. A row from before v29 recorded nothing and resumes serial,
+which is what every such resume already did.
 """
 
 from __future__ import annotations
@@ -52,10 +52,12 @@ def test_the_parser_accepts_max_parallel_on_resume():
     assert args.max_parallel == 4
 
 
-def test_resume_defaults_to_serial_and_says_so_in_help():
-    """Serial by default, and the help says why rather than leaving it a trap."""
+def test_resume_flag_defaults_to_absent_so_the_row_can_speak():
+    """None, not 1: the parser must not manufacture a value that would be
+    indistinguishable from an operator's explicit `--max-parallel 1`, or the
+    row could never win. The help says where the default comes from."""
     args = _resume_args("/tmp/x")
-    assert args.max_parallel == 1
+    assert args.max_parallel is None
 
     sub = [
         action
@@ -66,7 +68,7 @@ def test_resume_defaults_to_serial_and_says_so_in_help():
         a for a in sub.choices["resume"]._actions if "--max-parallel" in a.option_strings
     ]
     assert len(flag) == 1
-    assert "silently becomes" in flag[0].help
+    assert "run row records" in flag[0].help
 
 
 def test_resume_hands_the_value_to_the_detached_child(tmp_path, captured_start, monkeypatch):
@@ -77,20 +79,82 @@ def test_resume_hands_the_value_to_the_detached_child(tmp_path, captured_start, 
     assert captured_start["run_id"] == run
 
 
-def test_resume_control_without_the_flag_the_child_is_serial(
+def test_resume_control_a_row_without_the_column_is_serial(
     tmp_path, captured_start, monkeypatch
 ):
-    """The control: this test fails against the pre-fix code by never seeing the key.
+    """The control: a run row that never recorded the value resumes serial.
 
-    Pre-fix, `cmd_resume` passed no `max_parallel` at all, so the assertion
-    below raised `KeyError` rather than comparing 1 against 4. That is the
-    distinction the fix exists to make: the flag is now always stated, and its
-    default is a choice rather than an omission.
+    The fake row below has no `max_parallel` key at all, which is exactly the
+    shape of a row from a database predating schema v29. The child must still
+    be told a value, and the value must be 1: what every pre-v29 resume
+    already did, not a crash over a column the row predates.
     """
     _fake_open_run(tmp_path, monkeypatch)
     cli.cmd_resume(_resume_args(tmp_path))
     assert "max_parallel" in captured_start
     assert captured_start["max_parallel"] == 1
+
+
+# --- the run row's copy: recorded at `run`, restored at `resume` (schema v29) -
+
+
+def test_a_run_recorded_parallel_resumes_parallel_without_the_flag(
+    tmp_path, captured_start
+):
+    """The load-bearing one for v29: `--max-parallel 4` at `run`, nothing at
+    `resume`, and the child still gets 4. Real database, real migration, real
+    `_latest_open_run`; only the spawn is caught."""
+    run_id = _recorded_run(tmp_path, max_parallel=4)
+    cli.cmd_resume(_resume_args(tmp_path))
+    assert captured_start["max_parallel"] == 4
+    assert captured_start["run_id"] == run_id
+
+
+def test_an_explicit_flag_on_resume_overrides_the_recorded_value(
+    tmp_path, captured_start
+):
+    """The row is the default, not a mandate: an operator retightening the
+    ceiling on a busier machine must win over what the run started with."""
+    _recorded_run(tmp_path, max_parallel=4)
+    cli.cmd_resume(_resume_args(tmp_path, max_parallel=2))
+    assert captured_start["max_parallel"] == 2
+
+
+def test_a_null_column_from_a_pre_v29_row_resumes_serial(tmp_path, captured_start):
+    """The control on the real database: a migrated row holds NULL, and NULL
+    reads back as 1 rather than as None handed to the child or a crash."""
+    run_id = _recorded_run(tmp_path, max_parallel=4)
+    conn = cli.open_db(tmp_path)
+    try:
+        with conn:
+            conn.execute(
+                "UPDATE run SET max_parallel = NULL WHERE id = ?", (run_id,)
+            )
+    finally:
+        conn.close()
+    cli.cmd_resume(_resume_args(tmp_path))
+    assert captured_start["max_parallel"] == 1
+
+
+def _recorded_run(root, *, max_parallel: int) -> str:
+    """A real run row in a real state database, paused before any item ran."""
+    run_id = "r_000000000002"
+    conn = cli.open_db(root)
+    try:
+        cli._insert_run_row(
+            conn,
+            run_id=run_id,
+            prompt="a one-line prompt",
+            executor_kind="delegate",
+            model="claude-opus-5",
+            preset="full",
+            now=1_753_747_200,
+            verify_shell="/bin/sh",
+            max_parallel=max_parallel,
+        )
+    finally:
+        conn.close()
+    return run_id
 
 
 def _fake_open_run(root, monkeypatch) -> str:

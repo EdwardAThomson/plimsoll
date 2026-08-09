@@ -28,7 +28,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 28
+SCHEMA_VERSION = 29
 
 STATE_DIR = ".plimsoll"
 # Run roots created before the tool was named carry `.harness/`. They are read
@@ -1076,10 +1076,9 @@ _DDL_V24 = _DDL_V8
 # the *run* row rather than on argv for the reason `cmd_resume` already gives
 # for `executor`, `model` and `verify_shell`: a setting a run does not record is
 # a setting nobody can identify afterwards, so two runs stop being comparable
-# and a resumed run silently changes regime. `--max-parallel` is the worked
-# example of getting that wrong (`tests/test_resume_parallel.py`, whose
-# docstring says the run row does not record it and that recording it would let
-# a resume restore the original); this does not repeat it.
+# and a resumed run silently changes regime. `--max-parallel` was the worked
+# example of getting that wrong (`tests/test_resume_parallel.py`, which pinned
+# the loss until v29 recorded the column); this does not repeat it.
 #
 # ADD COLUMN, not a rebuild, and the default is truthful rather than convenient:
 # every pre-v25 run ran with no detection at all, and `record` is the response
@@ -1182,6 +1181,26 @@ CREATE INDEX idx_worker_footprint_run_id ON worker_footprint(run_id);
 CREATE INDEX idx_worker_footprint_source ON worker_footprint(source);
 """
 
+# Schema v29: how many independent items the operator let run at once.
+#
+# The sixth member of the family v25's comment names (`executor`, `model`,
+# `verify_shell`, `on_foreign_commit`, `model_tiers`), and the one that comment
+# calls the worked example of getting it wrong: the ceiling lived on argv only,
+# so a run started with `--max-parallel 4`, paused and resumed without the flag,
+# came back serial and said nothing about it (`tests/test_resume_parallel.py`).
+# Recording it here is what lets `cmd_resume` restore the original. Unlike the
+# other five it keeps its flag on `resume`, because it is an operator budget
+# rather than part of what the run's numbers mean, and an explicit flag wins
+# over the row.
+#
+# Nullable ADD COLUMN, v20's shape: NULL is a run written before this column
+# existed, and `cmd_resume` reads it back as 1, which is what every such
+# resume already did. No trigger fires on `run`, so this is the migration
+# shape `open_db`'s note records as survivable under a live loop.
+_DDL_V29 = """
+ALTER TABLE run ADD COLUMN max_parallel INTEGER;
+"""
+
 _MIGRATIONS: dict[int, str] = {
     1: _DDL_V1,
     2: _DDL_V2,
@@ -1211,6 +1230,7 @@ _MIGRATIONS: dict[int, str] = {
     26: _DDL_V26,
     27: _DDL_V27,
     28: _DDL_V28,
+    29: _DDL_V29,
 }
 
 TABLES = (

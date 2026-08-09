@@ -274,6 +274,39 @@ loop. Added by migration, so on disk it lands last; it reads here beside
 > and it is not handed to the detached child on argv: `detached.main` reads it
 > off this row. One copy, inherited by there being nothing else to inherit.
 
+> **Amendment, 2026-08-09 (`run.max_parallel`).** The `run` block above stands
+> as written and gains one further column, `max_parallel` (schema v29). Same
+> nullable `ADD COLUMN` shape as `verify_shell` at v20:
+>
+> ```sql
+> ALTER TABLE run ADD COLUMN max_parallel INTEGER;  -- NULL = pre-v29 row; resume reads 1
+> ```
+>
+> **What it is for.** The operator's ceiling on how many independent items may
+> be in flight at once, the sixth member of the family `executor`, `model`,
+> `verify_shell`, `on_foreign_commit` and `model_tiers` belong to, and until
+> now the family's cautionary tale: the v25 amendment above describes
+> `--max-parallel` as riding "on argv because the run row does not record it",
+> so a resume without the flag silently dropped a parallel run back to serial
+> (`tests/test_resume_parallel.py`). As of v29 that sentence is history rather
+> than description: `cli.cmd_run` records the flag here at run start, and
+> `cli.cmd_resume` reads it back as the default, so a run started with
+> `--max-parallel 4`, paused and resumed, comes back with 4.
+>
+> **Alone in the family it may be overridden on resume.** The other five are
+> withheld from `resume` because re-specifying them changes what the run's
+> numbers mean. This one is an operator budget over concurrent sessions being
+> billed at once, not part of the numbers' meaning: resuming with fewer
+> workers on a busier machine is legitimate, so `resume` keeps the flag and an
+> explicit value wins over the row. Argv is still how the value reaches the
+> detached child, on `run` and `resume` alike; the row is where the original
+> survives a pause.
+>
+> **NULL is a run written before this column existed**, and `cmd_resume` reads
+> it back as 1: serial is not a guess at what such a run wanted but a record of
+> what every pre-v29 resume already did. New rows always record a value, since
+> `run`'s flag defaults to 1.
+
 ```sql
 CREATE TABLE item (
   id             TEXT PRIMARY KEY,       -- i_<12 hex>

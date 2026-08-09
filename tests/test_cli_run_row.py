@@ -140,6 +140,30 @@ def test_harness_progress_fails_loudly_with_no_state(tmp_path, capsys):
     assert "FAIL" in capsys.readouterr().err
 
 
+# --- `max_parallel` (schema v29): recorded so `resume` can restore it --------
+
+
+def _max_parallel_row(conn, run_id=RUN_ID):
+    return conn.execute(
+        "SELECT max_parallel FROM run WHERE id = ?", (run_id,)
+    ).fetchone()
+
+
+def test_max_parallel_lands_in_the_run_row(conn):
+    """The column `tests/test_resume_parallel.py` said was worth adding: the
+    ceiling was argv-only, so a resume had nothing to restore."""
+    _insert(conn, executor_kind="delegate", max_parallel=4)
+    assert _max_parallel_row(conn) == (4,)
+
+
+def test_max_parallel_unstated_records_the_serial_default(conn):
+    """1, not NULL: a run whose operator named no ceiling ran serial, and the
+    row says so. NULL is reserved for rows written before the column existed,
+    which no new insert may imitate."""
+    _insert(conn, executor_kind="loop")
+    assert _max_parallel_row(conn) == (1,)
+
+
 # --- the §5 run ceiling's two columns, and the refusals that guard them -------
 
 
