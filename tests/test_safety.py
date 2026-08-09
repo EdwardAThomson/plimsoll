@@ -207,6 +207,42 @@ class TestReadFileDoor:
         assert SENTINEL not in "".join(tool_results)
         assert tool_results[0].startswith("refused:")
 
+    @pytest.mark.parametrize("name", [".env.local", ".envrc"])
+    def test_read_file_refuses_the_other_masked_names(self, tmp_path, name):
+        """``MASKED_FILENAMES`` grew past ``.env`` (review feedback,
+        2026-08-08): the common local-override names hold the same secrets
+        and were readable through both doors."""
+        (tmp_path / name).write_text(f"API_KEY={SENTINEL}\n", encoding="utf-8")
+        backend = FauxBackend(
+            script=[
+                tool_call_response([("read_file", {"path": name})]),
+                text_response("done"),
+            ]
+        )
+        _, tool_results = _prepare_with(backend, tmp_path)
+
+        assert SENTINEL not in "".join(tool_results)
+        assert tool_results[0].startswith("refused:")
+        assert name in tool_results[0]
+
+    def test_read_file_masks_root_level_names_only(self, tmp_path):
+        """The documented boundary, held to its documentation: masking
+        builds ``<root>/<name>``, so a ``subdir/.env`` is readable. The
+        README says exactly this; the assertion keeps the README honest
+        rather than optimistic."""
+        sub = tmp_path / "config"
+        sub.mkdir()
+        (sub / ".env").write_text(f"API_KEY={SENTINEL}\n", encoding="utf-8")
+        backend = FauxBackend(
+            script=[
+                tool_call_response([("read_file", {"path": "config/.env"})]),
+                text_response("done"),
+            ]
+        )
+        _, tool_results = _prepare_with(backend, tmp_path)
+
+        assert SENTINEL in tool_results[0]
+
     def test_read_file_refusal_holds_without_the_sandbox(self, tmp_path, monkeypatch):
         """The shell door degrades to a plain shell on a kernel without user
         namespaces. This door must not inherit that degradation."""

@@ -135,11 +135,12 @@ approve tool calls, so the choice is that or no agent at all
 point it at, the agent can do what it likes.
 
 **`.env` masking is by path name.** `safety.is_masked_path` refuses reads and
-writes against files it recognises by name, checked before and after symlink
-resolution. It has no content scanning. A secret in a file called something
-else is not protected, and on the two CLI routes the masking does not apply to
-the agent's own tool loop at all, because that loop belongs to the CLI rather
-than to the harness (SPEC.md §16).
+writes against files it recognises by name (`.env`, `.env.local`, `.envrc`,
+at the target's root only), checked before and after symlink resolution. It
+has no content scanning. A secret in a file called something else, or in an
+`.env` inside a subdirectory, is not protected, and on the two CLI routes the
+masking does not apply to the agent's own tool loop at all, because that loop
+belongs to the CLI rather than to the harness (SPEC.md §16).
 
 **The sandbox is hygiene, not containment.** `unshare` and the `.env` mount
 raise the cost of an accident. They are not written to stop a determined or

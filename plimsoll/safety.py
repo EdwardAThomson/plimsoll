@@ -54,7 +54,9 @@ ENV_BLOCKLIST = ("SSH_AUTH_SOCK",)
 # loop's ``read_file`` tool refuses them outright. One tuple read by both —
 # a second list local to either door is how the two drift apart, which is
 # exactly how the tool door came to be left open (DIVERGENCES.md D11).
-MASKED_FILENAMES = (".env",)
+# Root-level names only: `masked_paths` builds `<root>/<name>`, so a
+# `subdir/.env` is outside this tuple's reach and the README says so.
+MASKED_FILENAMES = (".env", ".env.local", ".envrc")
 
 
 def agent_env(base: dict[str, str] | None = None) -> dict[str, str]:
