@@ -34,6 +34,8 @@ from plimsoll.survey import SurveyEntry, _classify, parse_stamp
 RUN_ID = "r_1234567890ab"
 NOW = 1_753_747_200  # 2025-07-29T00:00:00Z
 DATE = "2025-07-29"
+LATER = NOW + 86_400  # a day into the run: the live clock, not loop start
+LATER_DATE = "2025-07-30"
 
 
 def _git(root, *args):
@@ -351,6 +353,55 @@ class TestAuditCadence:
         assert f"## Doc audit — {DATE}" in blocked
         assert finding["finding"] in blocked
         assert finding["question"] in blocked
+
+    def test_run_end_audit_reads_the_live_clock(self, repo, db, state):
+        """The run-end audit dates its BLOCKED.md heading from the clock, not
+        from the ``now`` frozen at loop start. The wc2 incident (wall_ms 0 on
+        a 26-minute run) was exactly this pattern: the frozen ``now`` reaching
+        code that stamps real time. The stop path already read the clock; this
+        holds the goal-verdict path to the same rule, with a clock a day into
+        the run so a frozen date and a live one cannot be confused."""
+        conn, path = db
+        _mk_items(conn, ["i_aaaaaaaaaaaa"])
+        finding = {
+            "question": audit.AUDIT_QUESTIONS[1],
+            "finding": "item i_aaaaaaaaaaaa decided a format nothing records",
+        }
+        status = lifecycle.run_loop(
+            conn, path, RUN_ID,
+            FauxBackend(script=_passing_item("one") + _audit_reply([finding])),
+            repo, now=NOW, control_root=state, clock=lambda: LATER,
+        )
+        assert status == "goal_verified"
+        blocked = (repo / "BLOCKED.md").read_text(encoding="utf-8")
+        assert f"## Doc audit — {LATER_DATE}" in blocked
+        assert DATE not in blocked, "audit heading dated from the frozen now"
+
+    def test_mid_run_audit_reads_the_live_clock(self, repo, db, state):
+        """Same rule for the every-N-items audit: five items trip the mid-run
+        audit, and its heading carries the clock's date. The run-end audit
+        that follows has an empty window and no findings, so the one heading
+        in BLOCKED.md is the mid-run audit's own."""
+        conn, path = db
+        ids = [f"i_{n}aaaaaaaaaaa" for n in range(5)]
+        _mk_items(conn, ids)
+        finding = {
+            "question": audit.AUDIT_QUESTIONS[1],
+            "finding": "item i_0aaaaaaaaaaa decided a format nothing records",
+        }
+        script = []
+        for iid in ids:
+            script += _passing_item(iid)
+        script += _audit_reply([finding])
+        status = lifecycle.run_loop(
+            conn, path, RUN_ID, FauxBackend(script=script), repo,
+            now=NOW, control_root=state, clock=lambda: LATER,
+        )
+        assert status == "goal_verified"
+        assert [a["mode"] for a in _audit_events(path)] == ["model", "mechanical"]
+        blocked = (repo / "BLOCKED.md").read_text(encoding="utf-8")
+        assert f"## Doc audit — {LATER_DATE}" in blocked
+        assert DATE not in blocked, "audit heading dated from the frozen now"
 
     def test_operator_stop_audits_before_the_run_ends(self, repo, db, state):
         conn, path = db

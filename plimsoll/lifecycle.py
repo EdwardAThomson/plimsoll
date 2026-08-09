@@ -978,7 +978,7 @@ def run_loop(
                 end_reason = goal_verdict(mode, verdict)
                 # Run-end audit (SPEC.md §3, 1b-13) before the row closes.
                 audit.run_audit(
-                    conn, path, run_id, root, backend=backend, model=model, now=now
+                    conn, path, run_id, root, backend=backend, model=model, now=tick()
                 )
                 end_run(
                     conn,
@@ -1089,7 +1089,7 @@ def run_loop(
         # unaudited commits rather than restarting the count.
         if len(audit.commits_since_audit(conn, run_id)) >= audit.AUDIT_EVERY_ITEMS:
             audit.run_audit(
-                conn, path, run_id, root, backend=backend, model=model, now=now
+                conn, path, run_id, root, backend=backend, model=model, now=tick()
             )
         if mode == "open":
             stall.check_stall(conn, path, run_id, window=stall_window)
