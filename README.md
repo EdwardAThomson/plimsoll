@@ -9,7 +9,7 @@ band, rather than continuing to look busy.
 
 Its last unattended run took one sentence and returned a working web
 application in 24 minutes: 6 of 6 items, no retries, its own test suite green
-and the result checked by hand. 1,121 tests, and every claim in the documents
+and the result checked by hand. 1,634 tests, and every claim in the documents
 below carries the command and the exit status behind it.
 
 ## What's here
@@ -32,8 +32,12 @@ below carries the command and the exit status behind it.
 
 ## How it is built
 
-Python 3.12, standard library only. **No runtime dependencies**: `dependencies = []`
-in `pyproject.toml`, and the harness is 47 modules of stdlib plus SQLite. State
+Python 3.12, standard library only, with one declared exception. **No installed
+dependencies**: `dependencies = []` in `pyproject.toml`, and the harness is 57
+modules of stdlib plus SQLite. The exception is the `api` route, which lazily
+imports `llm-backends` (an unshipped sibling project, see "Related" below): as
+cloned, that one route is unavailable and its smoke test skips, while the
+`delegate` route needs only the `claude` CLI. State
 is one SQLite database per run at `<target>/.plimsoll/state.db`, and an
 append-only event stream beside it at `events.jsonl`, which a watcher reads
 without ever opening the database.
@@ -209,6 +213,11 @@ where a reviewed agent does something better, five of them gaps this project
 has not closed.
 
 ## Related, outside this directory
+
+These paths are working checkouts on the author's machine, not published
+repositories. If you are reading this from a clone, the inline citations
+(`[agent]` and the like) point into them and will not resolve for you; they
+are kept because they say which evidence each decision rests on.
 
 - `~/Projects/agent-reviews` — code-level review of 23 open-source agents. The
   prior art for every design question here, cited inline in `docs/SPEC.md` as
