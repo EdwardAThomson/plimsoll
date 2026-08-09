@@ -198,13 +198,16 @@ def record_memo(
     ``evidence``/``obtained_by`` are required and non-empty, matching
     ``finding``'s pattern exactly (operator decision, notes/memory-design.md
     §9.3): a step that could write free text into a memory it will later be
-    handed could talk itself into a false belief and then cite it. There is
-    deliberately no ``memory.recorded`` (or similar) event: SCHEMA.md §3's own
-    events registry is a migration to extend and the operator's brief scoped
-    this build to the one new type the design calls for, ``memory.contradicted``
-    — a memo write is therefore invisible to the event stream and to `stall`,
-    which the final report records as an open question rather than a silent
-    gap.
+    handed could talk itself into a false belief and then cite it.
+
+    ``memo.recorded`` (schema v30) is emitted after the insert, closing the
+    open question this docstring carried from v22: every other durable write
+    has an event, and a memo was invisible to the stream a watcher audits
+    (review feedback, 2026-08-08). It carries ``{scope, kind, key}``, the
+    identity rather than the body, and lands after the row's own transaction
+    the way ``finding.recorded`` does. `stall`'s definition of a result
+    deliberately remains ``finding.recorded`` alone: a memo records a
+    decision, not progress toward the goal.
     """
     if scope not in MEMO_SCOPES:
         raise UnknownScope(f"memo scope must be one of {MEMO_SCOPES}, got {scope!r}")
@@ -245,6 +248,14 @@ def record_memo(
             " a second row rather than silently shadowing the first — this is not"
             " a correction path, so pick a different key or record a distinct one"
         ) from exc
+    append_event(
+        conn,
+        path,
+        run_id,
+        "memo.recorded",
+        item_id=item_id,
+        data={"scope": scope, "kind": kind, "key": key},
+    )
     return mid
 
 

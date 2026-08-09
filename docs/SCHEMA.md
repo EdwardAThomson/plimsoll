@@ -1289,6 +1289,27 @@ from "I stopped receiving" is the failure P6 names.
 | `acceptance.rechecked` | criteria, passed, verified, shell, failed, unrunnable, would_be, amendments, rechecked_at | the corrected criteria were executed again; `run.end_reason` is **not** moved by this |
 | `step.model` | step, model_requested, model_served, input_tokens, output_tokens, cost_usd | which model produced one step of one item |
 | `verify.shadowed` | item_id, verify_cmd_id, command, module, path, authored_by | a verify's `python -m NAME` resolved to a file **inside the run root**. Detection only, never a refusal |
+| `memo.recorded` | scope, kind, key | one memo row inserted (`plimsoll memo`, the only write surface) |
+
+> **Amendment, 2026-08-09 (schema v30).** `memo.recorded` is new and is the
+> row directly above. It closes the open question `record_memo`'s docstring
+> carried from v22 and the review feedback of 2026-08-08 called out (item 7):
+> every other durable write emits an event, and a memo was invisible to the
+> stream a watcher audits. The v22 decision was scoping, not principle (the
+> operator's brief covered the one type the memory design called for,
+> `memory.contradicted`), so this is the deferred half arriving rather than a
+> reversal.
+>
+> Carries `{scope, kind, key}`: the identity, not the body. The stream says a
+> durable belief was recorded and which one; the `memo` row holds the words,
+> exactly as `finding.recorded` carries `{status, claim}` and leaves the
+> evidence on the row. Emitted by `memory.record_memo` after the insert's own
+> transaction, `finding.recorded`'s pattern.
+>
+> `stall`'s definition of a result deliberately remains `finding.recorded`
+> alone. A memo records a decision or a convention, not progress toward the
+> goal, and a loop that could quiet the stall detector by narrating its
+> beliefs would be the self-grading loophole one level down.
 
 > **Amendment, 2026-08-05 (schema v26).** `step.model` is new and is the row
 > directly above, and it is `attempt.model` / `attempt.model_served`'s

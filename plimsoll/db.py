@@ -28,7 +28,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 29
+SCHEMA_VERSION = 30
 
 STATE_DIR = ".plimsoll"
 # Run roots created before the tool was named carry `.harness/`. They are read
@@ -333,6 +333,16 @@ EVENT_TYPES: tuple[str, ...] = (
     # run's commit that introduced the file, `"uncommitted"` for one no commit
     # has taken, or null when the file predates the run.
     "verify.shadowed",
+    # v30. One memo row inserted (`plimsoll memo`, the only write surface).
+    # Closes the open question record_memo's docstring carried from v22:
+    # every other durable write emits an event, and a memo was invisible to
+    # the stream a watcher audits (review feedback, 2026-08-08, item 7).
+    # Carries `{scope, kind, key}`: the identity, not the body. The stream
+    # says a durable belief was recorded and which one; the row holds the
+    # words. `stall`'s definition of a result deliberately stays
+    # `finding.recorded` alone, because a memo records a decision, not
+    # progress toward the goal.
+    "memo.recorded",
 )
 
 _EVENT_TYPE_SQL = ", ".join(f"'{t}'" for t in EVENT_TYPES)
@@ -1201,6 +1211,14 @@ _DDL_V29 = """
 ALTER TABLE run ADD COLUMN max_parallel INTEGER;
 """
 
+# Schema v30: the registry admits `memo.recorded`, so the event table needs
+# the rebuild v8, v9, v12, v17, v21, v22, v23 and v24 each paid for a new
+# type. No new table and no new column, so this is the plain case again:
+# `_EVENT_TYPE_SQL` is interpolated from `EVENT_TYPES` at module load, which
+# by now carries `memo.recorded`, and reusing `_DDL_V8` verbatim is
+# sufficient, exactly as v23 did.
+_DDL_V30 = _DDL_V8
+
 _MIGRATIONS: dict[int, str] = {
     1: _DDL_V1,
     2: _DDL_V2,
@@ -1231,6 +1249,7 @@ _MIGRATIONS: dict[int, str] = {
     27: _DDL_V27,
     28: _DDL_V28,
     29: _DDL_V29,
+    30: _DDL_V30,
 }
 
 TABLES = (

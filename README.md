@@ -9,7 +9,7 @@ band, rather than continuing to look busy.
 
 Its last unattended run took one sentence and returned a working web
 application in 24 minutes: 6 of 6 items, no retries, its own test suite green
-and the result checked by hand. 1,634 tests, and every claim in the documents
+and the result checked by hand. 1,638 tests, and every claim in the documents
 below carries the command and the exit status behind it.
 
 ## What's here

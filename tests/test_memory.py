@@ -196,6 +196,29 @@ class TestRecordMemo:
         row = conn.execute("SELECT scope, kind, key FROM memo WHERE id = ?", (mid,)).fetchone()
         assert row == ("project", "decision", "containerisation")
 
+    def test_a_memo_emits_memo_recorded(self, conn, tmp_path):
+        """Schema v30: the stream carries the identity, the row the words.
+        Before this, a memo was the one durable write invisible to the
+        stream a watcher audits (review feedback, 2026-08-08, item 7)."""
+        self._memo(conn, tmp_path)
+        events = [
+            e for e in read_events(events_path(tmp_path)) if e["type"] == "memo.recorded"
+        ]
+        assert len(events) == 1
+        assert events[0]["data"] == {
+            "scope": "project",
+            "kind": "decision",
+            "key": "containerisation",
+        }
+        assert events[0]["item_id"] is None
+
+    def test_a_refused_memo_emits_nothing(self, conn, tmp_path):
+        """Negative control: the event asserts a row landed, so a refusal
+        must leave the stream untouched."""
+        with pytest.raises(memory.UnknownScope):
+            self._memo(conn, tmp_path, scope="galaxy")
+        assert read_events(events_path(tmp_path)) == []
+
     def test_unknown_scope_is_refused(self, conn, tmp_path):
         with pytest.raises(memory.UnknownScope):
             self._memo(conn, tmp_path, scope="galaxy")
