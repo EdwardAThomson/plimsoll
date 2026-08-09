@@ -12,9 +12,21 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from plimsoll.live_backend import _response_from, _to_anthropic_messages
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _script_python() -> str:
+    """The interpreter ``smoke_live.sh`` will land on, resolved its way.
+
+    The script prefers ``<repo>/.venv/bin/python`` and otherwise falls back
+    to ``python3`` on PATH, which the test below pins to this interpreter.
+    """
+    venv_py = REPO_ROOT / ".venv" / "bin" / "python"
+    return str(venv_py) if os.access(venv_py, os.X_OK) else sys.executable
 
 
 def test_smoke_script_exits_2_without_key():
@@ -35,6 +47,14 @@ def test_smoke_script_exits_2_without_key():
     and it weakens nothing: the two assertions below are untouched, and a
     script that stopped exiting 2 without a key still fails here.
     """
+    # Without the sibling project the script dies on its import with exit 1
+    # before the key check runs, so there is no exit-2 contract to hold it
+    # to: a missing optional dependency, not a broken script.
+    if subprocess.run(
+        [_script_python(), "-c", "import llm_backends"], capture_output=True
+    ).returncode != 0:
+        pytest.skip("llm_backends (the api route's unshipped sibling) is not importable")
+
     env = {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_API_KEY", "CLAUDE_API_KEY")}
     # Not ``.resolve()``: a venv's ``bin/python`` is a symlink to the system
     # interpreter, and following it lands on ``/usr/bin``, the very

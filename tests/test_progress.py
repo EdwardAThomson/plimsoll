@@ -620,11 +620,14 @@ class TestCompactRendering:
         assert "obtained by: pytest tests/test_modes.py" in out
         assert "bears on goal: tests the damper hypothesis" in out
 
-    def test_the_alarms_survive_the_compact_view(self, open_db_fixture):
+    def test_the_alarms_survive_the_compact_view(self, open_db_fixture, tmp_path):
         """The one thing that must never be summarised away."""
         from plimsoll.events import append_event, events_path
 
-        path = events_path(":memory:")  # unused: the table write is what counts
+        # The table write is what these assertions read, but append_event
+        # writes the file too: ":memory:" here left a literal `:memory:/`
+        # directory in the checkout, so the root must be a real one.
+        path = events_path(tmp_path)
         append_event(
             open_db_fixture,
             path,
@@ -641,14 +644,16 @@ class TestMemoryContradictions:
     2026-08-04: ``progress._alarms`` is the site, same shape as the two
     alarms above."""
 
-    def _fire(self, conn, **data):
+    def _fire(self, conn, root, **data):
         from plimsoll.events import append_event, events_path
 
-        path = events_path(":memory:")  # unused: the table write is what counts
-        append_event(conn, path, RUN_ID, "memory.contradicted", data=data)
+        # The table write is what the renderer reads, but append_event writes
+        # the file too, so the root must be a real directory (":memory:" here
+        # left a literal `:memory:/` directory in the checkout).
+        append_event(conn, events_path(root), RUN_ID, "memory.contradicted", data=data)
 
-    def test_a_contradiction_is_reported(self, open_db_fixture):
-        self._fire(open_db_fixture, probe="docker", was=None, now="Docker version 24.0.5")
+    def test_a_contradiction_is_reported(self, open_db_fixture, tmp_path):
+        self._fire(open_db_fixture, tmp_path, probe="docker", was=None, now="Docker version 24.0.5")
         out = render_progress(open_db_fixture, now=NOW)
         assert "CONTRADICTED" in out
         assert "docker: absent → Docker version 24.0.5" in out
@@ -658,12 +663,12 @@ class TestMemoryContradictions:
         out = render_progress(open_db_fixture, now=NOW)
         assert "CONTRADICTED" not in out
 
-    def test_every_probe_is_listed_not_only_the_latest(self, open_db_fixture):
+    def test_every_probe_is_listed_not_only_the_latest(self, open_db_fixture, tmp_path):
         """Unlike a stall or an exhausted queue, there is no single 'current'
         contradiction: two different probes changing are two separate facts,
         neither superseding the other."""
-        self._fire(open_db_fixture, probe="docker", was=None, now="present")
-        self._fire(open_db_fixture, probe="cargo", was="1.70.0", now="1.75.0")
+        self._fire(open_db_fixture, tmp_path, probe="docker", was=None, now="present")
+        self._fire(open_db_fixture, tmp_path, probe="cargo", was="1.70.0", now="1.75.0")
         out = render_progress(open_db_fixture, now=NOW)
         assert "2 probe(s)" in out
         assert "docker: absent → present" in out
@@ -673,7 +678,7 @@ class TestMemoryContradictions:
         """A closed run's plan having been built on a fact that later changed
         is still true after the run stops, unlike a stall or exhaustion."""
         conn, root = running_run
-        self._fire(conn, probe="node", was="present", now=None)
+        self._fire(conn, root, probe="node", was="present", now=None)
         with conn:
             conn.execute(
                 "UPDATE run SET ended_at = ?, end_reason = 'goal_verified'"

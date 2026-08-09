@@ -22,6 +22,7 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -286,6 +287,17 @@ def test_a_real_loop_pauses_and_resumes(tmp_path, monkeypatch):
     cheap; what is under test is the plumbing, not the model.
     """
     from plimsoll.events import events_path
+
+    # Both children here are fresh ``python3 -m plimsoll.detached``
+    # interpreters, and from a bare checkout (no pip install) they cannot
+    # import the package: the round trip died on the child's first line.
+    # Prepending the suite's own copy makes the child import the plimsoll
+    # under test whether or not it is installed.
+    checkout = Path(detached.__file__).resolve().parent.parent
+    monkeypatch.setenv(
+        "PYTHONPATH",
+        os.pathsep.join([str(checkout), *filter(None, [os.environ.get("PYTHONPATH")])]),
+    )
 
     root = tmp_path / "run"
     root.mkdir()

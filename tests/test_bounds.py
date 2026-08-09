@@ -700,13 +700,16 @@ def _attempt(conn, seq: int, cost_usd: float | None):
         )
 
 
-def _growth_turn(conn, round_: int, cost_usd: float | None, *, grew: bool = False):
+def _growth_turn(conn, root, round_: int, cost_usd: float | None, *, grew: bool = False):
     """A `growth.turn` event (schema v23) the way `plan.consider_growth`
     writes one, without going through the whole loop: `bounds.run_spend_usd`
     reads the event stream directly and does not care who wrote to it."""
     append_event(
         conn,
-        events_path(":memory:"),  # unused: the table write is what counts
+        # The table write is what run_spend_usd reads, but append_event
+        # writes the file too, so the root must be a real directory
+        # (":memory:" here left a literal `:memory:/` dir in the checkout).
+        events_path(root),
         RUN_ID,
         "growth.turn",
         data={
@@ -809,7 +812,7 @@ def test_growth_turn_cost_is_added_to_attempt_spend(tmp_path):
     _mk_item(conn)
     _attempt(conn, 0, 1.25)
     try:
-        _growth_turn(conn, 1, 0.30)
+        _growth_turn(conn, tmp_path, 1, 0.30)
         assert bounds.run_spend_usd(conn, RUN_ID) == pytest.approx(1.55)
     finally:
         conn.close()
@@ -820,7 +823,7 @@ def test_growth_turn_cost_counts_even_with_no_attempts_at_all(tmp_path):
     e.g. a preamble-adjacent growth round, and that spend must still surface."""
     conn = _ceiling_db(tmp_path, unit="usd", value=10.0)
     try:
-        _growth_turn(conn, 1, 0.40)
+        _growth_turn(conn, tmp_path, 1, 0.40)
         assert bounds.run_spend_usd(conn, RUN_ID) == pytest.approx(0.40)
     finally:
         conn.close()
@@ -833,7 +836,7 @@ def test_an_unmetered_growth_turn_does_not_turn_null_into_zero(tmp_path):
     _mk_item(conn)
     _attempt(conn, 0, None)
     try:
-        _growth_turn(conn, 1, None)
+        _growth_turn(conn, tmp_path, 1, None)
         assert bounds.run_spend_usd(conn, RUN_ID) is None
     finally:
         conn.close()
@@ -847,7 +850,7 @@ def test_the_dollar_ceiling_sees_growth_spend_too(tmp_path):
     _mk_item(conn)
     _attempt(conn, 0, 0.60)
     try:
-        _growth_turn(conn, 1, 0.60)
+        _growth_turn(conn, tmp_path, 1, 0.60)
         observed = bounds.ceiling_observed(conn, RUN_ID, "usd", now=NOW)
         assert observed == pytest.approx(1.20)
         ceiling = bounds.run_ceiling(conn, RUN_ID)
