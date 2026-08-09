@@ -973,7 +973,8 @@ model returns native `tool_calls` at all need
 that route's only bound.
 
 > **Discharged 2026-08-05 on a second machine, and it cost three fixes
-> (`d6c7d6f`).** Both smokes now pass. Every one of the three breaks was
+> (`10240d1`; that machine's pre-rebase history cited it as `d6c7d6f`, a hash
+> that no longer resolves in this lineage).** Both smokes now pass. Every one of the three breaks was
 > invisible to a fixture: `gpt-5.1-codex` is no longer served over a ChatGPT
 > subscription, so the route's default model moved to `gpt-5.5`; OpenAI's
 > structured-output validation now rejects an object schema without

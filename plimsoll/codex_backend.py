@@ -66,16 +66,20 @@ bill for 1.8% of its output. `step_tools.CONTINUES_SESSION` carries the numbers
 and the argument; `codex_argv` still takes a session id and knows nothing about
 steps, so the decision is made where the step is known, in `CodexExecutor`.
 
-**Not verified against a live call.** Building this route cost no tokens and
-sent nothing to a network service, which was the instruction. The argv is
-verified against ``--help`` by test; the JSONL parse is verified against
-recorded fixtures written from the event names the shipped binary contains
-(``thread.started``, ``turn.started``, ``item.*``, ``turn.completed``,
-``turn.failed``, with ``input_tokens`` / ``cached_input_tokens`` /
-``output_tokens``). What no test here can establish is that a real
-``codex exec`` emits those names in those shapes. ``scripts/smoke_codex.sh`` is
-the operator's one-command discharge of that, and it is the only thing that
-can discharge it.
+**Verified against a live call on 2026-08-05, not before.** Building this
+route cost no tokens and sent nothing to a network service, which was the
+instruction. The argv is verified against ``--help`` by test; the JSONL parse
+is verified against recorded fixtures written from the event names the
+shipped binary contains (``thread.started``, ``turn.started``, ``item.*``,
+``turn.completed``, ``turn.failed``, with ``input_tokens`` /
+``cached_input_tokens`` / ``output_tokens``). What no test here can establish
+is that a real ``codex exec`` emits those names in those shapes;
+``scripts/smoke_codex.sh`` is the operator's one-command discharge of that,
+and it has been run: it took the three fixes this module's docstring
+describes above (the model move, the schema rewrite, the userns fallback) and
+then passed. LATER.md's "what the four routes do and do not guarantee" holds
+the discharge note; a binary or vendor update reopens the question, and
+rerunning the smoke is what closes it again.
 """
 
 from __future__ import annotations

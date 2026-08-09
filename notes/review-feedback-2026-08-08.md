@@ -108,6 +108,12 @@ or to LATER.md if they are not already there in spirit:
 
 15. The codex route has never made a live call (its own docstring says so);
     `scripts/smoke_codex.sh` is the discharge and has not been run.
+    *(Checked 2026-08-09: wrong on the facts. Both smokes ran and passed on
+    2026-08-05; `10240d1` carries the three fixes it took and LATER.md's
+    discharge note records the cost. The review was misled by a stale
+    "Not verified against a live call" paragraph in the module docstring,
+    which the discharge commit forgot to update. The docstring now carries
+    the discharge.)*
 
 ## Housekeeping observation
 
