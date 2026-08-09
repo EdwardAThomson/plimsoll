@@ -164,6 +164,14 @@ belongs to the CLI rather than to the harness (SPEC.md §16).
 raise the cost of an accident. They are not written to stop a determined or
 compromised agent, and they are not tested against one.
 
+**Metered API keys are visible to what the run executes.** `agent_env` strips
+exactly `SSH_AUTH_SOCK`; every other variable, `ANTHROPIC_API_KEY` included,
+reaches every verify command, and the sandbox has no network isolation.
+Verify commands are model-authored, so a steered run can read a key from the
+environment and send it anywhere. The delegate route strips metered keys from
+its own subprocess, but that wall exists for billing and covers only that one
+door. `docs/LATER.md` holds what would close this.
+
 **The untrusted inputs are the repository and the model's output.** Anything
 that can influence what the agent reads (a file in the target, a dependency's
 README, text quoted into an issue) can attempt to influence what it does. The

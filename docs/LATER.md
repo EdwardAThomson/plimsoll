@@ -988,6 +988,25 @@ that route's only bound.
 > recorded fixtures pin the shapes the harness sends, and nothing about a
 > vendor's live validation, model catalogue or sandbox interaction.
 
+## A verify command can read the operator's metered keys, and nothing stops one leaving
+
+Filed 2026-08-09 from the corpus review feedback (item 12).
+`safety.agent_env` strips exactly `SSH_AUTH_SOCK`; every other variable,
+`ANTHROPIC_API_KEY` and its siblings included, reaches every verify command
+and every sandboxed shell, and `sandboxed_argv` builds no network namespace
+(`unshare --user --map-root-user --mount`, no `--net`). Verify commands are
+model-authored, so a steered run has a clean exfiltration path: read the key
+from the environment, post it anywhere. `delegate_env`'s key blocklist shows
+the shape of a fix but is delegate-only and exists for billing (assumption
+A4), not secrecy.
+
+What would close it: strip `DELEGATE_KEY_BLOCKLIST`'s names from `agent_env`
+too, behind an opt-in for the rare verify that legitimately spends a key; or
+`unshare --net` where the kernel allows it, which would also need the run's
+legitimate network needs stated somewhere. Both are a design pass over what a
+verify is allowed to need, not a drive-by, which is why this is filed here
+and named in the README rather than half-fixed.
+
 ## A step can install into the harness's own environment, and nothing records it
 
 Found 2026-08-05 on `r_4ee74497d0f8`, watching rather than reasoning. The run
