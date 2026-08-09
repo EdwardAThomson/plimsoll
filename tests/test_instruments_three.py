@@ -422,8 +422,8 @@ def test_instrument_a_criterion_that_passed_at_freeze_is_rendered_under_progress
     assert "The tree the run builds into exists." in report
     # Under the verdict, not filed at the bottom under something else.
     lines = report.splitlines()
-    assert lines.index(next(l for l in lines if vacuous_id in l)) - lines.index(
-        next(l for l in lines if "goal_verified" in l)
+    assert lines.index(next(ln for ln in lines if vacuous_id in ln)) - lines.index(
+        next(ln for ln in lines if "goal_verified" in ln)
     ) <= 3
 
 

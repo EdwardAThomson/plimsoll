@@ -50,7 +50,7 @@ TOOL = [
 
 
 def main() -> int:
-    from plimsoll.openrouter_backend import KEY_ENV, DEFAULT_MODEL, OpenRouterBackend
+    from plimsoll.openrouter_backend import DEFAULT_MODEL, KEY_ENV, OpenRouterBackend
     from plimsoll.turn import Turn
 
     if not os.environ.get(KEY_ENV):

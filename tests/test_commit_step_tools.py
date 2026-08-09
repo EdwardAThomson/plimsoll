@@ -504,7 +504,7 @@ def _payload(step: str):
 
 
 def _pairs(argv: list[str]) -> list[tuple[str, str]]:
-    return list(zip(argv, argv[1:]))
+    return list(zip(argv, argv[1:], strict=False))
 
 
 def test_declared_commit_tools_reach_the_delegate_invocation_control(

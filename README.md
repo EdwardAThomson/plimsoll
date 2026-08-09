@@ -92,6 +92,20 @@ the emission probe structurally cannot see. At the ending, whatever was already
 true at the baseline is discounted from the verdict rather than counted with a
 footnote.
 
+## Install
+
+Not on PyPI. From a checkout:
+
+```
+pip install .            # the harness and the `plimsoll` entry point
+pip install -e '.[dev]'  # contributing: editable, plus pytest and ruff
+```
+
+There is nothing to resolve: `dependencies = []`, so either line installs
+plimsoll itself and (for `[dev]`) the two tools `pyproject.toml` configures.
+The suite runs from a bare checkout too (`python3 -m pytest`), no install
+needed.
+
 ## Running one unattended
 
 ```

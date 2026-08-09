@@ -428,7 +428,7 @@ def test_commit_session_control_the_payload_is_still_a_note_never_a_transcript(
 
 def _rendered(step: str) -> str:
     """One payload per step, built the way `assemble_payload` builds them."""
-    from plimsoll.payload import StepPayload, PinnedContext
+    from plimsoll.payload import PinnedContext, StepPayload
 
     return StepPayload(
         step=step,
@@ -505,12 +505,16 @@ def _repo_with_change(tmp_path):
     root = tmp_path / "r"
     root.mkdir()
     def g(*a):
-        return subprocess.run(["git", "-C", str(root), *a], capture_output=True, text=True, check=True)
+        return subprocess.run(
+            ["git", "-C", str(root), *a], capture_output=True, text=True, check=True
+        )
     g("init", "-q")
-    g("config", "user.name", "t"); g("config", "user.email", "t@example.invalid")
+    g("config", "user.name", "t")
+    g("config", "user.email", "t@example.invalid")
     g("config", "commit.gpgsign", "false")
     (root / "a.py").write_text("x = 1\n", encoding="utf-8")
-    g("add", "-A"); g("commit", "-q", "-m", "one")
+    g("add", "-A")
+    g("commit", "-q", "-m", "one")
     (root / "a.py").write_text("x = 2\ny = 3\n", encoding="utf-8")
     return root
 
@@ -539,11 +543,12 @@ def test_commit_session_control_a_large_patch_is_cut_and_says_so(tmp_path):
     stopped, is an instrument that lies. This fails if the cap is applied
     quietly, and it fails if the cap is not applied at all.
     """
-    import subprocess
     from plimsoll import repo
 
     root = _repo_with_change(tmp_path)
-    (root / "big.py").write_text("\n".join(f"line_{i} = {i}" for i in range(20_000)), encoding="utf-8")
+    (root / "big.py").write_text(
+        "\n".join(f"line_{i} = {i}" for i in range(20_000)), encoding="utf-8"
+    )
 
     patch = repo.staged_patch(root, limit=4_000)
 

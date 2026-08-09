@@ -274,7 +274,10 @@ def test_two_refused_applies_raise_no_suspicion_of_a_verify_that_never_ran(repo,
     _mk_item(conn, item, ordinal=0, verify="test -f landed.py")
     _freeze(conn)
 
-    _drive(conn, path, repo, _Executor({item: _collides_at_the_run_root(repo, "landed.py")}), max_parallel=1)
+    _drive(
+        conn, path, repo,
+        _Executor({item: _collides_at_the_run_root(repo, "landed.py")}), max_parallel=1,
+    )
 
     errors = _errors(conn, item)
     assert len(errors) == 2 and len(set(errors)) == 1, errors

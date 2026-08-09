@@ -28,19 +28,17 @@ carries "Acceptance", and each control names itself.
 
 from __future__ import annotations
 
-import json
 import sqlite3
-import subprocess
-from pathlib import Path
 
 import pytest
 
-from plimsoll import cli, interpret as interpret_mod, lifecycle, verify as verify_mod
+from plimsoll import cli, lifecycle
+from plimsoll import interpret as interpret_mod
 from plimsoll.db import (
+    _MIGRATIONS,
     END_REASONS,
     EVENT_TYPES,
     SCHEMA_VERSION,
-    _MIGRATIONS,
     db_path,
     open_db,
 )

@@ -7,6 +7,9 @@ dependencies = []
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 
+[project.optional-dependencies]
+dev = ["pytest", "ruff"]
+
 [build-system]
 requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
@@ -24,6 +27,11 @@ extend-exclude = ["wiki", "notes", ".fractal"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.ruff.lint.per-file-ignores]
+# PARKED_ITEM_VERIFY reproduces a real run's verify command verbatim inside a
+# string constant; wrapping it would change the string under test.
+"tests/test_toolchain_quoted_newlines.py" = ["E501"]
 
 [project.scripts]
 plimsoll = "plimsoll.cli:main"

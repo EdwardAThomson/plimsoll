@@ -119,7 +119,7 @@ def _item(conn, item_id=ITEM, *, ordinal=0, verify, statement="write out.txt",
 
 def _attempt(conn, item_id=ITEM):
     cur = conn.cursor()
-    cur.row_factory = lambda c, r: {d[0]: v for d, v in zip(c.description, r)}
+    cur.row_factory = lambda c, r: {d[0]: v for d, v in zip(c.description, r, strict=True)}
     return cur.execute(
         "SELECT * FROM attempt WHERE item_id = ? ORDER BY seq DESC LIMIT 1", (item_id,)
     ).fetchone()

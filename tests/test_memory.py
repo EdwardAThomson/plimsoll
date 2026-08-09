@@ -236,7 +236,9 @@ class TestObserve:
         )
         assert result["value"] is None
         assert result["exit_code"] != 0
-        row = conn.execute("SELECT value, exit_code FROM observation WHERE probe_id = ?", (pid,)).fetchone()
+        row = conn.execute(
+            "SELECT value, exit_code FROM observation WHERE probe_id = ?", (pid,)
+        ).fetchone()
         assert row == (None, result["exit_code"])
 
     def test_a_passing_probe_records_its_value(self, conn, tmp_path, monkeypatch):
@@ -276,7 +278,9 @@ class TestObserve:
         types = [e["type"] for e in read_events(events_path(tmp_path))]
         assert "memory.contradicted" not in types
 
-    def test_a_changed_value_across_runs_fires_with_was_and_now(self, two_runs, tmp_path, monkeypatch):
+    def test_a_changed_value_across_runs_fires_with_was_and_now(
+        self, two_runs, tmp_path, monkeypatch
+    ):
         conn = two_runs
         bindir = _bindir(tmp_path, PROBE_BIN)
         pid = memory.register_probe(conn, scope="run", name="docker", command=PROBE_CMD)
@@ -292,7 +296,9 @@ class TestObserve:
             tmp_path, "/bin/sh", now=LATER,
         )
 
-        events = [e for e in read_events(events_path(tmp_path)) if e["type"] == "memory.contradicted"]
+        events = [
+            e for e in read_events(events_path(tmp_path)) if e["type"] == "memory.contradicted"
+        ]
         assert len(events) == 1
         assert events[0]["data"]["probe"] == "docker"
         assert events[0]["data"]["was"] is None
@@ -409,7 +415,9 @@ class TestDockerReplay:
 
 
 class TestRecheckAbsent:
-    def test_a_present_capability_is_removed_from_the_missing_set(self, conn, tmp_path, monkeypatch):
+    def test_a_present_capability_is_removed_from_the_missing_set(
+        self, conn, tmp_path, monkeypatch
+    ):
         bindir = _bindir(tmp_path, PROBE_BIN)
         monkeypatch.setattr(safety, "agent_env", lambda base=None: _present_env(bindir))
         memory.register_probe(conn, scope="run", name="docker", command=PROBE_CMD)
@@ -434,7 +442,9 @@ class TestRecheckAbsent:
 
 
 class TestProbesContradictingAbsence:
-    def test_a_probe_named_in_the_text_and_present_now_is_returned(self, conn, tmp_path, monkeypatch):
+    def test_a_probe_named_in_the_text_and_present_now_is_returned(
+        self, conn, tmp_path, monkeypatch
+    ):
         bindir = _bindir(tmp_path, PROBE_BIN)
         monkeypatch.setattr(safety, "agent_env", lambda base=None: _present_env(bindir))
         memory.register_probe(conn, scope="run", name="docker", command=PROBE_CMD)

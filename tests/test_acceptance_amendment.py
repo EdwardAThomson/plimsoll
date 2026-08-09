@@ -39,7 +39,8 @@ from pathlib import Path
 
 import pytest
 
-from plimsoll import amend, interpret as interpret_mod, lifecycle
+from plimsoll import amend, lifecycle
+from plimsoll import interpret as interpret_mod
 from plimsoll.cli import main
 from plimsoll.db import EVENT_TYPES, SCHEMA_VERSION, open_db
 from plimsoll.events import append_event, events_path

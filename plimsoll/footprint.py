@@ -85,9 +85,9 @@ import os
 import sqlite3
 import subprocess
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
 
 __all__ = [
     "SAMPLE_INTERVAL_S",

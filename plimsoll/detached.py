@@ -66,7 +66,7 @@ from pathlib import Path
 from plimsoll import inhibit, lifecycle, routes, safety, tiering
 from plimsoll.db import ensure_state_dir, open_db, state_dir
 from plimsoll.events import events_path, read_events
-from plimsoll.executor import DelegateExecutor, LoopExecutor, select_executor
+from plimsoll.executor import LoopExecutor
 from plimsoll.faux_backend import FauxResponse, text_response, tool_call_response
 from plimsoll.turn import Backend
 

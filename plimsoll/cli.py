@@ -53,13 +53,12 @@ from plimsoll import (
     watcher,
 )
 from plimsoll import environment as env_probe
+from plimsoll import interpret as interpret_acceptance
 from plimsoll import turn as turn_module
 from plimsoll import verify as verify_shell
 from plimsoll.db import open_db
 from plimsoll.events import events_path
-from plimsoll.executor import DelegateExecutor
 from plimsoll.findings import FINDINGS_FILENAME, FindingError, record_finding
-from plimsoll import interpret as interpret_acceptance
 from plimsoll.interpret import RefusingHumanOverwrite, interpret
 from plimsoll.lifecycle import run_loop
 from plimsoll.plan import (
@@ -705,7 +704,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         # about, per the operator's resolution that probe commands share it.
         memory.observe_environment(conn, events_path(root), run_id, root, shell, now=now)
         memory.write_memory_index(conn, run_id, root=root, generated_at=generated_at)
-        print(f"memory: environment probed and recorded; {memory.MEMORY_FILENAME} written", flush=True)
+        print(
+            f"memory: environment probed and recorded; {memory.MEMORY_FILENAME} written",
+            flush=True,
+        )
 
         _commit_preamble(root, run_id)
         print("Read SPEC.md and ASSUMPTIONS.md now — a misread prompt is the one", flush=True)
