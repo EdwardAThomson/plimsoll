@@ -36,9 +36,16 @@ def spec_args(**over):
         "goal": "Build a CLI that syncs bookmarks between two browsers.",
         "mode": "closed",
         "mode_reason": "the end state is enumerable up front",
+        # The probe executes these against the unbuilt tmp tree, so they must
+        # fail there on any host. The old flavor commands (`python -m pytest`,
+        # `python -m ruff check .`) were host-dependent: on a machine with
+        # ruff installed, `ruff check` exits 0 over an empty tree, the
+        # criterion probes as vacuous, and INTERPRET's revise call exhausts
+        # every one-response script in this file. CI's own install step was
+        # that machine.
         "acceptance": [
-            {"criterion": "tests pass", "command": "python -m pytest -q"},
-            {"criterion": "lint is clean", "command": "python -m ruff check ."},
+            {"criterion": "the sync CLI exists", "command": "test -f sync.py"},
+            {"criterion": "both browser adapters exist", "command": "test -d adapters"},
         ],
         "scope": ["bookmark sync CLI"],
         "out_of_scope": ["a browser extension"],
@@ -138,7 +145,7 @@ def test_render_stamp_unit_round_trip():
 def test_every_acceptance_entry_carries_a_command(tmp_path):
     args = spec_args(
         acceptance=[
-            {"criterion": "tests pass", "command": "python -m pytest -q"},
+            {"criterion": "the sync CLI exists", "command": "test -f sync.py"},
             {"criterion": "feels intuitive to use"},  # no possible command
         ]
     )
@@ -307,7 +314,7 @@ class TestAssumptionTable:
         conn = db(tmp_path)
         args = spec_args(
             acceptance=[
-                {"criterion": "tests pass", "command": "python -m pytest -q"},
+                {"criterion": "the sync CLI exists", "command": "test -f sync.py"},
                 {"criterion": "feels intuitive to use"},
             ]
         )
