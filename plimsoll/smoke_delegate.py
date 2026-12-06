@@ -86,7 +86,10 @@ def main() -> int:
         executor = DelegateExecutor(claude_bin=claude_bin, timeout=600.0)
         result = executor.run_step("smoke-delegate", root, payload)
 
-        if result.text.startswith("delegate step failed"):
+        # A stop is its own kind of result since 2026-12-06 (`StepResult.stopped`)
+        # and does not start with the failure prefix; for a smoke test it is a
+        # failure like any other, so it takes the same exit.
+        if result.stopped is not None or result.text.startswith("delegate step failed"):
             lowered = result.text.lower()
             if any(marker in lowered for marker in _AUTH_MARKERS):
                 print(

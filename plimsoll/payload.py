@@ -20,7 +20,7 @@ import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
-from plimsoll import assembly, isolation, memory, receipts
+from plimsoll import assembly, isolation, memory, receipts, supervise
 from plimsoll.db import LIVE_VERIFY_SQL
 from plimsoll.findings import fence_for
 from plimsoll.loop_errors import UnknownStep
@@ -94,6 +94,13 @@ class PriorAttempt:
     output_truncated: bool = False  # ...and whether that record was itself a tail
     suspect: str | None = None  # queue.verify_looks_suspect's own words
     conflict_files: tuple[str, ...] = ()  # 'conflicted' only; git's own names
+    # Which of that attempt's steps the harness ended from outside, and why,
+    # as one sentence; ``""`` when none was (`attempt._stopped_sentence`, read
+    # off the failed edge's ``stopped`` key, SCHEMA.md §3 schema v31).
+    # ``'failed'`` only. It changes what the failure means: a verify that
+    # failed against work that was cut off found the work unfinished, which is
+    # not the same finding as the work being wrong.
+    stopped: str = ""
 
 
 @dataclass(frozen=True)
@@ -205,6 +212,24 @@ class PinnedContext:
     # filesystem (see the module docstring). `loop.run_item` composes
     # `repo.tracked_files` with `repomap.build_map` and hands the result down.
     repo_map: str = ""
+    # True when the executor running this item owns its own tool loop (the
+    # delegate, SPEC.md §16): the harness then cannot bound a command the
+    # agent runs, so the agent is told to (`_commands_block`). False, the
+    # default, for the harness-owned loop, whose shell tool carries its own
+    # timeout and whose steps are capped at 25 calls, and for every payload
+    # built before 2026-12-06, which therefore renders as it always did.
+    owns_tool_loop: bool = False
+    # Where this item's progress note lives, relative to the directory the
+    # step works in (`notes.live_relpath`); ``""`` renders nothing. Set
+    # together with ``owns_tool_loop`` by `loop.run_item`: a note costs tool
+    # calls, which a delegate session has and a 25-call step does not.
+    progress_note_path: str = ""
+    # The note the previous attempt of this item left, already cut to
+    # `notes.NOTE_PAYLOAD_CHARS`; ``""`` when there was none. Pinned for
+    # `prior_attempt`'s reason: a retry needs its bearings in PREPARE, and
+    # they must not be condensable away. Read off disk by the caller, not
+    # here, because this module touches no filesystem.
+    prior_note: str = ""
 
 
 @dataclass(frozen=True)
@@ -249,8 +274,116 @@ class StepPayload:
             f"{self._prior_attempt_block()}"
             f"## Open blocked items (do not re-attempt)\n{blocked}\n\n"
             f"{self._findings_block()}"
+            f"{self._commands_block()}"
+            f"{self._progress_note_block()}"
             f"## {self.step} input\n{self.carry}\n"
         )
+
+    def _commands_block(self) -> str:
+        """Every command must be able to end, said to the agent that runs them.
+
+        Run ``r_21c46b3f3730``, item ``i_f1bd31daf757``: PREPARE ran a
+        graphical program with no exit condition in the foreground, in a loop
+        over three seeds, and the step sat there for fifteen minutes until an
+        operator closed the windows by hand. Nothing had told the agent that a
+        command with no end is a step with no end, and on the delegate route
+        the harness cannot bound the command for it: the CLI owns the tool
+        loop (SPEC.md §16).
+
+        Rendered only for an executor that owns its loop
+        (``PinnedContext.owns_tool_loop``) and never for COMMIT, which has no
+        tools. The two thresholds are `supervise`'s own constants, read here
+        so the sentence cannot drift from what the harness does, and they are
+        stated as facts about the run for the reason `_commit_block` gives: an
+        instruction backed by a consequence is weighed differently from one
+        backed by manners.
+
+        This is a prompt and prompts are not guarantees. What does not depend
+        on the agent complying is `supervise.run_supervised`: the alert, the
+        stop, and the kill of everything a step leaves running.
+        """
+        if not self.pinned.owns_tool_loop or self.step == "COMMIT":
+            return ""
+        alert_min = int(supervise.TOOL_CALL_ALERT_S // 60)
+        stop_min = int(supervise.NO_PROGRESS_STOP_S // 60)
+        return (
+            "## Commands you run\n"
+            "Every command you run must be able to end by itself. Anything "
+            "that might not (a server, a watcher, a graphical or interactive "
+            "program, a test or build with no bound of its own) gets an "
+            "explicit timeout sized to the job, for example `timeout 300 "
+            "<command>`. This session has no display: a program that needs a "
+            "window must bring its own (`xvfb-run`) and still needs a way to "
+            "exit. Run in the background only jobs that are genuinely long, "
+            "and check on them; do not sit in the foreground on a command "
+            "with no bound. Leave nothing running when the step ends.\n"
+            "This is enforced, not merely asked. When this step ends, for any "
+            "reason, the harness kills every process the step started, before "
+            "the verify commands run. A single command still in the "
+            f"foreground after {alert_min} minutes is reported to the "
+            f"operator, and a step that shows no activity at all for "
+            f"{stop_min} minutes is stopped where it stands.\n\n"
+        )
+
+    def _progress_note_block(self) -> str:
+        """The progress note: the agent's to keep, and evidence of nothing.
+
+        `plimsoll/notes.py` holds where the file lives and why. Two blocks
+        can come out of here and either can come alone.
+
+        *Keep one*, when ``progress_note_path`` is set. The path is relative
+        to the directory the step is working in, which is the only path the
+        agent can be given that is right in an item's worktree and in the run
+        root alike.
+
+        *What the last attempt left*, when ``prior_note`` is set. Fenced with
+        `findings.fence_for`, for the reason failing verify output is: the
+        note is text a model wrote, and it must not be able to forge the
+        structure of the prompt that carries it.
+
+        **The rule, stated where the note is introduced, to both readers of
+        this prompt: a note never moves an item's state.** The harness reads
+        it for an operator and for a retry and for nothing else. It is said
+        to the agent twice, once per block, because the failure it prevents
+        comes in two shapes: an agent that writes "done" in a note and stops,
+        and a retry that reads "done" in a note and believes it.
+
+        Empty for COMMIT, on `_prior_attempt_block`'s reasoning: no tools, the
+        work is already written, and every line here is re-billed per step.
+        """
+        if self.step == "COMMIT":
+            return ""
+        out = ""
+        if self.pinned.progress_note_path:
+            out += (
+                "## Progress note (keep it as you work)\n"
+                f"Keep a short running note at `{self.pinned.progress_note_path}`"
+                " (relative to the directory you are working in; create it if "
+                "it is not there) and append to it at each milestone, a few "
+                "lines each time: what is done, what you are doing now, and "
+                "anything you are blocked on. Append, never rewrite. The "
+                "harness copies it out when the step ends, however it ends, "
+                "shows the latest entry to the operator while you work, and "
+                "hands it to the next attempt of this item if there is one, "
+                "so write it for a reader who has none of your context. It is "
+                "under a directory git ignores: it is never committed and is "
+                "no part of what you deliver.\n"
+                "The note is evidence of nothing. No note moves this item's "
+                "state, and writing that something is done does not make it "
+                "so: only the verify commands above decide that.\n\n"
+            )
+        if self.pinned.prior_note:
+            fence = fence_for(self.pinned.prior_note)
+            out += (
+                "## The previous attempt's progress note\n"
+                "The last attempt of this item kept the note below as it "
+                "worked. It is that session's own account, for your bearings "
+                "only: nothing in it was checked, it may describe work that "
+                "is not in the tree you have now, and it is evidence of "
+                "nothing. Check the tree before relying on any line of it.\n"
+                f"{fence}\n{self.pinned.prior_note.rstrip(chr(10))}\n{fence}\n\n"
+            )
+        return out
 
     def _commit_block(self) -> str:
         """The one git operation the harness keeps for itself (SPEC.md §9).
@@ -483,6 +616,19 @@ class StepPayload:
             "again is the one response already known not to work, so read what"
             " that attempt got before choosing what to do."
         ]
+        if prior.stopped:
+            # Before the verify line, because it changes how to read it. The
+            # opening sentence above is right about a failure that judged
+            # finished work and wrong about this one.
+            lines.append(
+                "- that attempt was cut off: the harness stopped "
+                f"{prior.stopped} before the step finished. What failed below "
+                "was checked against work that was still in progress, so the "
+                "work being unfinished is the likelier reading than the work "
+                "being wrong. Picking it up again is a reasonable response "
+                "here; find out first why the step stalled, so this attempt "
+                "does not stall the same way."
+            )
         if prior.verify_id:
             lines.append(
                 f"- failed verify: [{prior.verify_id}] `{prior.command}`, exit"

@@ -49,6 +49,24 @@ class TestAgentEnv:
         assert env["PATH"] == "/usr/bin"
         assert env["HOME"] == "/h"
 
+    def test_strips_the_operators_desktop(self):
+        # Not credentials: the operator's screen. With either present, a
+        # graphical program the agent starts opens a window there and can
+        # block a step until it is closed by hand (r_21c46b3f3730).
+        base = {"DISPLAY": ":0", "WAYLAND_DISPLAY": "wayland-0", "PATH": "/usr/bin"}
+        env = safety.agent_env(base)
+        assert "DISPLAY" not in env
+        assert "WAYLAND_DISPLAY" not in env
+        assert env["PATH"] == "/usr/bin"
+
+    def test_a_shell_command_cannot_see_the_desktop(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("DISPLAY", ":0")
+        monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+        exit_code, output = _run_shell(
+            'test -z "$DISPLAY$WAYLAND_DISPLAY"', tmp_path, 30
+        )
+        assert exit_code == 0, output
+
     def test_does_not_mutate_base(self):
         base = {"SSH_AUTH_SOCK": "/tmp/agent.sock"}
         safety.agent_env(base)
@@ -137,6 +155,85 @@ class TestSandbox:
         exit_code, output = _run_shell("printenv SSH_AUTH_SOCK", tmp_path, 30)
         assert exit_code == 1
         assert "/tmp/agent.sock" not in output
+
+    @needs_sandbox
+    def test_a_hung_command_is_exit_124_and_is_dead_afterwards(self, tmp_path):
+        """The timeout must kill the command, not only its wrapper.
+
+        On the ``unshare`` arm the wrapper execs the command, so they are one
+        process. bubblewrap stays alive as the parent, and killing it alone
+        returned 124 and left the command running: measured on Ubuntu 26.04,
+        ``sleep`` survived a SIGKILL of bwrap with ``--die-with-parent`` set.
+        `verify._run_in_group` is the answer.
+        """
+        started = time.monotonic()
+        exit_code, output = _run_shell(
+            "echo $$ > pid; echo started; exec sleep 60", tmp_path, 1
+        )
+        assert exit_code == 124
+        assert "started" in output
+        assert time.monotonic() - started < 20
+        pid = int((tmp_path / "pid").read_text())
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(pid, signal.SIGKILL)
+            pytest.fail(f"the command (pid {pid}) outlived its timeout")
+
+
+class TestSandboxMechanism:
+    """Which sandbox is built is decided by running each one, in order."""
+
+    @pytest.fixture
+    def probe(self, monkeypatch):
+        def _probe(working: set[str]) -> str | None:
+            def fake_run(argv, **kwargs):
+                if argv[0] == "missing":
+                    raise FileNotFoundError(argv[0])
+                return subprocess.CompletedProcess(
+                    argv, 0 if argv[0] in working else 1
+                )
+
+            monkeypatch.setattr(safety.subprocess, "run", fake_run)
+            safety.sandbox_mechanism.cache_clear()
+            return safety.sandbox_mechanism()
+
+        yield _probe
+        # Undo the patch before clearing, so the next caller probes the machine.
+        monkeypatch.undo()
+        safety.sandbox_mechanism.cache_clear()
+
+    def test_unshare_is_preferred_where_it_works(self, probe):
+        assert probe({"unshare", "bwrap"}) == "unshare"
+        assert safety.sandbox_available()
+
+    def test_bwrap_is_the_fallback_where_unshare_is_refused(self, probe):
+        """Ubuntu with ``kernel.apparmor_restrict_unprivileged_userns=1``."""
+        assert probe({"bwrap"}) == "bwrap"
+        assert safety.sandbox_available()
+        assert safety.sandbox_needs_group_kill()
+
+    def test_negative_control_neither_working_is_no_sandbox(self, probe):
+        assert probe(set()) is None
+        assert not safety.sandbox_available()
+        assert not safety.sandbox_needs_group_kill()
+
+    def test_bwrap_masks_only_the_secrets_that_exist(self, tmp_path, monkeypatch):
+        (tmp_path / ".env").write_text("x\n", encoding="utf-8")
+        monkeypatch.setattr(safety, "sandbox_mechanism", lambda: "bwrap")
+        argv = safety.sandboxed_argv("true", tmp_path, shell="/bin/bash")
+        root = tmp_path.resolve()
+        assert argv[:4] == ["bwrap", "--dev-bind", "/", "/"]
+        # --dev-bind, not --bind: a nodev mask fails the read with EACCES and
+        # the door's property is that the read succeeds and is empty.
+        assert argv[4:7] == ["--dev-bind", "/dev/null", str(root / ".env")]
+        assert str(root / ".envrc") not in argv
+        assert argv[-3:] == ["sh", "-c", "exec /bin/bash -c true"]
 
 
 # --- the other door: the read_file tool --------------------------------------

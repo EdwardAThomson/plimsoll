@@ -28,7 +28,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 30
+SCHEMA_VERSION = 31
 
 STATE_DIR = ".plimsoll"
 # Run roots created before the tool was named carry `.harness/`. They are read
@@ -343,6 +343,25 @@ EVENT_TYPES: tuple[str, ...] = (
     # `finding.recorded` alone, because a memo records a decision, not
     # progress toward the goal.
     "memo.recorded",
+    # v31. A delegate step that is still running and has stopped showing
+    # progress: no stream event for `supervise.SILENCE_ALERT_S` with no tool
+    # call in flight, or one tool call in flight for
+    # `supervise.TOOL_CALL_ALERT_S`. An alert and nothing more: the step is
+    # left running. SCHEMA.md §3 rule 1 is why it is a type ("every alerting
+    # condition has an event"), and the watcher turns it into ``QUIET``. Run
+    # r_21c46b3f3730's PREPARE sat fifteen minutes inside one foreground
+    # command and the stream said nothing, because between two step
+    # boundaries the stream had nothing it could say. Carries `{step, signal,
+    # quiet_s, threshold_s, tool, tool_input, tool_running_s, stream_events}`.
+    "step.quiet",
+    # v31. The harness ended a step from outside (`supervise.Stop`): no
+    # progress for `supervise.NO_PROGRESS_STOP_S`, or the wall-clock backstop.
+    # Not folded onto `step.model`, which every step emits and which says who
+    # answered: this says a step did not get to. The same run ticked two
+    # items on steps killed at the hour, and the only trace was a `step.model`
+    # with no model in it. Carries `{step, kind, reason, quiet_s, elapsed_s,
+    # tool, usage_partial, input_tokens, output_tokens, reaped}`.
+    "step.stopped",
 )
 
 _EVENT_TYPE_SQL = ", ".join(f"'{t}'" for t in EVENT_TYPES)
@@ -1219,6 +1238,15 @@ ALTER TABLE run ADD COLUMN max_parallel INTEGER;
 # sufficient, exactly as v23 did.
 _DDL_V30 = _DDL_V8
 
+# Schema v31: the registry admits `step.quiet` and `step.stopped`
+# (`plimsoll/supervise.py`), so the event table is rebuilt once more, the
+# plain case v30 describes: no new table, no new column, `_DDL_V8` verbatim
+# against an `_EVENT_TYPE_SQL` that now carries both. What a stopped step's
+# usage is marked with (`usage_partial` on `step.model`) and what an item's
+# transitions say about it (`stopped` on `item.state_changed`) are keys on
+# existing types and need nothing here.
+_DDL_V31 = _DDL_V8
+
 _MIGRATIONS: dict[int, str] = {
     1: _DDL_V1,
     2: _DDL_V2,
@@ -1250,6 +1278,7 @@ _MIGRATIONS: dict[int, str] = {
     28: _DDL_V28,
     29: _DDL_V29,
     30: _DDL_V30,
+    31: _DDL_V31,
 }
 
 TABLES = (

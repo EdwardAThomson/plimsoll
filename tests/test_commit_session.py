@@ -46,7 +46,7 @@ from pathlib import Path
 
 import pytest
 
-from plimsoll import codex_backend, loop, step_tools
+from plimsoll import codex_backend, loop, step_tools, supervise
 from plimsoll.codex_backend import CodexExecutor
 from plimsoll.db import open_db
 from plimsoll.events import events_path
@@ -64,6 +64,7 @@ EXECUTE_NOTE = (
     " loader in place behind a flag"
 )
 PREPARE_SENTINEL = "PREPARE-SENTINEL-9f3c1d"
+NO_CLI = "plimsoll-test-no-such-claude"
 
 
 # --- the two delegate invocations -------------------------------------------
@@ -87,21 +88,23 @@ def _payload(step: str, item_id: str = A) -> StepPayload:
 def _capture_delegate_argv(monkeypatch) -> list[list[str]]:
     """Record every argv `DelegateExecutor` builds; run no CLI at all.
 
-    Patched at `footprint.run_watched`, which is where the delegate's fork now
-    lives and the last point before a process would exist.
+    Patched at `supervise.run_supervised`, which is where the delegate's fork
+    lives since 2026-12-06 and the last point before a process would exist.
+
+    `NO_CLI` is the second guard. When the fork moved, the old patch point
+    stopped intercepting it and these tests ran the installed CLI for real, on
+    the account of whoever ran the suite. A binary name that cannot exist
+    turns the next such miss into a failed assertion instead of a bill.
     """
     seen: list[list[str]] = []
 
-    class _Done:
-        returncode = 0
-        stdout = '{"result": "ok", "session_id": "sid-1", "num_turns": 1}'
-        stderr = ""
-
     def fake_run(argv, **kwargs):
         seen.append(list(argv))
-        return _Done()
+        return supervise.Supervised.from_output(
+            0, '{"result": "ok", "session_id": "sid-1", "num_turns": 1}'
+        )
 
-    monkeypatch.setattr("plimsoll.executor.footprint.run_watched", fake_run)
+    monkeypatch.setattr("plimsoll.executor.supervise.run_supervised", fake_run)
     return seen
 
 
@@ -139,7 +142,7 @@ def test_commit_starts_a_fresh_delegate_session(tmp_path, monkeypatch):
     the flag's absence is a decision and not an empty dictionary.
     """
     seen = _capture_delegate_argv(monkeypatch)
-    executor = DelegateExecutor(claude_bin="claude")
+    executor = DelegateExecutor(claude_bin=NO_CLI)
 
     executor.run_step(A, tmp_path, _payload("PREPARE"))
     executor.run_step(A, tmp_path, _payload("EXECUTE"))
@@ -182,7 +185,7 @@ def test_commit_session_control_execute_still_resumes_prepare(tmp_path, monkeypa
     made.
     """
     seen = _capture_delegate_argv(monkeypatch)
-    executor = DelegateExecutor(claude_bin="claude")
+    executor = DelegateExecutor(claude_bin=NO_CLI)
     executor.run_step(A, tmp_path, _payload("PREPARE"))
     executor.run_step(A, tmp_path, _payload("EXECUTE"))
     prepare, execute = seen
@@ -210,7 +213,7 @@ def test_commit_session_control_a_retry_starts_fresh_at_prepare(
     reasoning about files that no longer exist.
     """
     seen = _capture_delegate_argv(monkeypatch)
-    executor = DelegateExecutor(claude_bin="claude")
+    executor = DelegateExecutor(claude_bin=NO_CLI)
 
     executor.run_step(A, tmp_path, _payload("PREPARE"))
     executor.run_step(A, tmp_path, _payload("EXECUTE"))
@@ -239,7 +242,7 @@ def test_commit_session_control_the_table_is_read_not_copied(tmp_path, monkeypat
         step_tools, "CONTINUES_SESSION", frozenset({"EXECUTE", "COMMIT"})
     )
     seen = _capture_delegate_argv(monkeypatch)
-    executor = DelegateExecutor(claude_bin="claude")
+    executor = DelegateExecutor(claude_bin=NO_CLI)
     executor.run_step(A, tmp_path, _payload("PREPARE"))
     executor.run_step(A, tmp_path, _payload("COMMIT"))
     assert seen[1][-2:] == ["--resume", "sid-1"]

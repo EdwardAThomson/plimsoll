@@ -34,8 +34,15 @@ from pathlib import Path
 from typing import Any
 
 from plimsoll import safety, structured
-from plimsoll.executor import DELEGATE_STEP_TIMEOUT_S
 from plimsoll.turn import Response, Usage
+
+# One INTERPRET or PLAN call: a single reply with no tool loop inside it. It
+# shared `executor.DELEGATE_STEP_TIMEOUT_S` while that was an hour, and keeps
+# the hour now that the other has become a four-hour backstop behind liveness
+# supervision (`plimsoll/supervise.py`, 2026-12-06). Nothing supervises this
+# call's stream, so for it the wall clock is still the only line there is, and
+# raising it fourfold by inheritance would have been a change nobody chose.
+DELEGATE_CALL_TIMEOUT_S = 3600.0
 
 # Re-exported under their historical names: this module was the only home of
 # the trick and its tests name these. `structured` is now the one implementation
@@ -56,7 +63,7 @@ class DelegateBackend:
     claude_bin: str = "claude"
     model: str = "opus"
     cwd: Path | None = None
-    timeout: float = DELEGATE_STEP_TIMEOUT_S
+    timeout: float = DELEGATE_CALL_TIMEOUT_S
     _last_usage: Usage | None = field(default=None, repr=False)
 
     def complete(

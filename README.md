@@ -9,7 +9,7 @@ band, rather than continuing to look busy.
 
 Its last unattended run took one sentence and returned a working web
 application in 24 minutes: 6 of 6 items, no retries, its own test suite green
-and the result checked by hand. 1,638 tests, and every claim in the documents
+and the result checked by hand. 1,698 tests, and every claim in the documents
 below carries the command and the exit status behind it.
 
 ## What's here
@@ -128,6 +128,12 @@ nobody can see failing is the one unacceptable outcome (`docs/SPEC.md` §7):
   has nothing runnable and will not have, unaided), `ENDED`, `SILENT` (no
   event at all within the TTL) and `UNREADABLE` (it cannot see, which is
   never reported as quiet).
+- on the delegate route it also alerts from inside a step: `QUIET` when a
+  running step's output has gone silent for five minutes or it has been inside
+  one tool call for ten, and `STOPPED` when the harness ended a step that
+  showed no progress for an hour. `QUIET` does nothing to the step. A step is
+  never ended for merely taking long (`plimsoll/supervise.py`), and
+  `plimsoll progress` shows the note the agent is keeping as it works.
 - it beats into `target/.plimsoll/watcher.jsonl`, so something can watch the
   watcher; and it exits when the loop it watches does.
 
@@ -160,12 +166,15 @@ has no content scanning. A secret in a file called something else, or in an
 masking does not apply to the agent's own tool loop at all, because that loop
 belongs to the CLI rather than to the harness (SPEC.md §16).
 
-**The sandbox is hygiene, not containment.** `unshare` and the `.env` mount
-raise the cost of an accident. They are not written to stop a determined or
+**The sandbox is hygiene, not containment.** `unshare` (or `bwrap`, where
+AppArmor refuses the first) and the `.env` mount raise the cost of an accident. They are not written to stop a determined or
 compromised agent, and they are not tested against one.
 
 **Metered API keys are visible to what the run executes.** `agent_env` strips
-exactly `SSH_AUTH_SOCK`; every other variable, `ANTHROPIC_API_KEY` included,
+exactly `SSH_AUTH_SOCK`, `DISPLAY` and `WAYLAND_DISPLAY` (the last two so that
+nothing a run starts can open a window on the operator's desktop; a command
+that needs a display brings its own, as `xvfb-run` does); every other
+variable, `ANTHROPIC_API_KEY` included,
 reaches every verify command, and the sandbox has no network isolation.
 Verify commands are model-authored, so a steered run can read a key from the
 environment and send it anywhere. The delegate route strips metered keys from

@@ -41,6 +41,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import sqlite3
 import subprocess
 import time
@@ -182,11 +183,14 @@ def _run_shell(
     a loop that crashes with an item stranded in ``verifying`` is a worse way to
     find out.
     """
+    sandboxed = safety.sandbox_available()
     argv = (
         safety.sandboxed_argv(command, root, shell=shell)
-        if safety.sandbox_available()
+        if sandboxed
         else [shell, "-c", command]
     )
+    if sandboxed and safety.sandbox_needs_group_kill():
+        return _run_in_group(argv, root, timeout_s, shell)
     try:
         proc = subprocess.run(
             argv,
@@ -201,6 +205,62 @@ def _run_shell(
         return 124, _text(exc.stdout) + _text(exc.stderr)
     except OSError as exc:
         return SHELL_NOT_FOUND, f"cannot run {shell}: {exc}"
+
+
+# How long a timed-out command's pipes are drained after its group is killed.
+# Anything still holding them after this has left the group (``timeout(1)``
+# and ``setsid`` both do that), and waiting on it without a bound would turn
+# a hung verify into a hung loop.
+_DRAIN_S = 5.0
+
+
+def _run_in_group(
+    argv: list[str], root: Path, timeout_s: float, shell: str
+) -> tuple[int, str]:
+    """`_run_shell`'s envelope for a wrapper that outlives its own kill.
+
+    Same contract: exit status and combined output, 124 on timeout, never an
+    exception. The difference is what a timeout kills. ``subprocess.run``
+    kills the one process it started, which on the ``unshare`` arm *is* the
+    command (the wrapper execs it). bubblewrap stays alive as the command's
+    parent, so killing it alone reports exit 124 and leaves the command
+    running, orphaned, against a tree the loop has already moved on from
+    (measured: a ``sleep`` was still alive after its 1 s timeout returned).
+    So the wrapper gets its own process group and the timeout signals the
+    group.
+    """
+    try:
+        proc = subprocess.Popen(
+            argv,
+            cwd=root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=safety.agent_env(),
+            process_group=0,
+        )
+    except OSError as exc:
+        return SHELL_NOT_FOUND, f"cannot run {shell}: {exc}"
+    with proc:
+        try:
+            out, err = proc.communicate(timeout=timeout_s)
+            return proc.returncode, _text(out) + _text(err)
+        except subprocess.TimeoutExpired:
+            try:
+                # The group id is the wrapper's pid (``process_group=0``), and
+                # the wrapper is not yet reaped, so the id cannot have been
+                # reused.
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                out, err = proc.communicate(timeout=_DRAIN_S)
+            except subprocess.TimeoutExpired as exc:
+                out, err = exc.stdout, exc.stderr
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        stream.close()
+            return 124, _text(out) + _text(err)
 
 
 def run_verify(

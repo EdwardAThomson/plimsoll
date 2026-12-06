@@ -87,6 +87,11 @@ CONTROL_VERBS = ("stop", "pause")
 # (3600s). A healthy delegate step could therefore go twelve times the claim
 # TTL without beating.
 #
+# (2026-12-06: that constant is now the 14400 s backstop behind liveness
+# supervision, `plimsoll/supervise.py`, so the multiple is forty-eight and the
+# argument is unchanged. The supervisor could beat the claim from the step's
+# own stream and let this come down; `docs/LATER.md` has that.)
+#
 # It has never bitten, and not because of the numbers. `queue.reclaim_stale`
 # has exactly one caller — the startup sweep in `run_loop` — and `cli.py`
 # refuses to start a second driver while a loop is alive, so the only thing

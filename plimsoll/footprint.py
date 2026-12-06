@@ -97,6 +97,8 @@ __all__ = [
     "Footprint",
     "TreeSampler",
     "WorkerEstimate",
+    "descendants",
+    "start_time",
     "run_watched",
     "record",
     "worker_estimate",
@@ -235,8 +237,66 @@ def subtree_rss_kb(root_pid: int) -> tuple[int, int]:
     return total, counted
 
 
+def _proc_stat(pid: int) -> tuple[str, int] | None:
+    """(state letter, start time in clock ticks) for one pid, or None if gone.
+
+    Start time is field 22 of ``/proc/<pid>/stat`` and, with the pid, names one
+    process for the life of the boot: a recycled pid has a later start time.
+    Parsed from after the last ``)`` because the command name before it may
+    contain spaces and parentheses of its own.
+    """
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    try:
+        fields = raw[raw.rindex(")") + 2 :].split()
+        return fields[0], int(fields[19])
+    except (ValueError, IndexError):
+        return None
+
+
+def start_time(pid: int) -> int | None:
+    """One live process's start time, or None for a dead or zombie one."""
+    stat = _proc_stat(pid)
+    if stat is None or stat[0] == "Z":
+        return None
+    return stat[1]
+
+
+def descendants(root_pid: int) -> dict[int, int]:
+    """Every live process under ``root_pid``, as pid -> start time.
+
+    The same descent `subtree_rss_kb` makes, bounded the same way, and
+    excluding the root, whose identity the caller holds by other means (it is
+    the caller's own unreaped child). The pair is an identity, where a bare
+    pid is only an address: `supervise.reap_tree` kills by it.
+    """
+    found: dict[int, int] = {}
+    seen = {root_pid}
+    stack = _children(root_pid)
+    while stack and len(found) < MAX_TREE_PROCS:
+        pid = stack.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        started = start_time(pid)
+        if started is not None:
+            found[pid] = started
+        stack.extend(_children(pid))
+    return found
+
+
 class TreeSampler:
     """A thread that watches one process subtree and remembers its largest sum.
+
+    It also remembers *who* was in the subtree (`members`, since 2026-12-06):
+    every process seen under the root at any sample, by pid and start time.
+    The peak needs only the sum, but the step's cleanup needs the names, and
+    needs them from before the root exited, because a process whose parent has
+    gone is reparented and can no longer be found by descending from anything
+    (`supervise.reap_tree`). This is the one observer already walking the tree
+    on a timer, so the membership is kept here instead of by a second walker.
 
     Created before the fork and started with the pid the fork returned, so the
     root is never guessed. `result` is readable at any time and is a zero
@@ -263,6 +323,17 @@ class TreeSampler:
         self._peak_kb = 0
         self._peak_procs = 0
         self._samples = 0
+        self._members: dict[int, int] = {}
+
+    @property
+    def members(self) -> dict[int, int]:
+        """pid -> start time for every process seen under the root so far.
+
+        Dead ones included: the reader checks each against ``/proc`` again
+        before acting on it, and a pid whose start time no longer matches is
+        somebody else's process and is left alone.
+        """
+        return dict(self._members)
 
     @property
     def result(self) -> Footprint:
@@ -308,6 +379,15 @@ class TreeSampler:
                 if total > self._peak_kb:
                     self._peak_kb = total
                     self._peak_procs = procs
+            try:
+                # A second descent, separate from the injectable ``read`` so a
+                # test that fakes the measurement does not also have to fake
+                # the membership. One sample of a six-process tree was
+                # measured at 405 microseconds (see `SAMPLE_INTERVAL_S`), so
+                # doubling it is still under a tenth of a percent of a core.
+                self._members.update(descendants(pid))
+            except Exception:  # noqa: BLE001 - a watcher never decides anything
+                pass
             if self._stop.wait(self._interval):
                 return
 
@@ -322,6 +402,12 @@ def run_watched(
     timeout: float | None = None,
 ) -> subprocess.CompletedProcess:
     """``subprocess.run`` with the child's subtree sampled while it runs.
+
+    No longer how a delegate step is forked (2026-12-06): that is
+    `supervise.run_supervised`, which reads the step's output as a stream and
+    takes this function's sampler in the same way. Kept as the plain form of
+    the same idea, for a caller that wants a child watched and has no stream
+    to read.
 
     Same contract as the call it replaces, including that a `TimeoutExpired`
     still leaves here as a `TimeoutExpired`. ``sampler`` is the caller's, so

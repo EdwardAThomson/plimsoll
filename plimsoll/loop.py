@@ -86,6 +86,7 @@ learns that the work happened somewhere else.
 
 from __future__ import annotations
 
+import dataclasses
 import re
 import sqlite3
 import time
@@ -101,6 +102,7 @@ from plimsoll import (
     bounds,
     isolation,
     memory,
+    notes,
     queue,
     receipts,
     repo,
@@ -717,11 +719,36 @@ def run_item(
     # because every worktree in a batch was opened before any landing started;
     # since `LandingOrder.defer` an item may start while a sibling lands, so
     # the exclusion is asked for rather than assumed.
+    # The progress note (`plimsoll/notes.py`), for an executor that owns its
+    # own tool loop. Asked of the executor as a plain attribute compared with
+    # ``True``, so a test double that answers every attribute does not opt in
+    # by accident. Everything it changes about the prompt hangs off this one
+    # answer, which is why a harness-owned loop's payload is byte for byte
+    # what it was.
+    keeps_note = getattr(executor, "owns_tool_loop", False) is True
     with _no_landing_in_flight(landing):
+        if keeps_note and item_scope is None:
+            # Before `open_work_tree` clears whatever a killed harness left of
+            # this item's last worktree: the note in it is the one account of
+            # an attempt nothing else recorded the end of.
+            notes.rescue(root, item_id)
         work = (
             repo.WorkTree(path=root, seed=repo.content_tree(root), root=root)
             if item_scope is not None
             else repo.open_work_tree(root, item_id)
+        )
+    if keeps_note:
+        # After the seed was measured, and under a directory that ignores
+        # itself, so the note's directory is in no tree and no diff.
+        notes.prepare(work.path, item_id)
+        pinned = dataclasses.replace(
+            pinned,
+            owns_tool_loop=True,
+            progress_note_path=notes.live_relpath(work.path, item_id),
+            # What the last attempt of this item wrote as it worked, whatever
+            # became of that attempt. Handed over as that session's account
+            # and labelled as evidence of nothing; see the payload block.
+            prior_note=notes.prior(root, item_id),
         )
     # How this call ended, and whether it ended by handing its landing over.
     # Both are read by the `finally` and both have to be right on the exception
@@ -729,7 +756,15 @@ def run_item(
     deferred = False
     outcome: str | None = None
     try:
-        state = _work_phase(att, work=work, executor=executor, pinned=pinned)
+        try:
+            state = _work_phase(att, work=work, executor=executor, pinned=pinned)
+        finally:
+            if keeps_note:
+                # However the work phase ended, a stop and an exception on
+                # its way up included, and before the worktree is given back:
+                # the note is copied out to where the next attempt and
+                # `progress` can read it. It decides nothing here or anywhere.
+                notes.harvest(root, work.path, item_id, attempt)
         if state is None:
             if landing is not None:
                 # The hand-off. Everything this call still owes the item — the
@@ -739,7 +774,10 @@ def run_item(
                 # the `finally` below, moved to the thread that will run it.
                 queue.start_verifying(
                     conn, path, item_id,
-                    reason=_landing_reason(landing, item_id),
+                    reason=_landing_reason(
+                        landing, item_id, att.verifying_reason()
+                    ),
+                    stopped=att.stopped_steps(),
                 )
                 deferred = True
                 landing.defer(
@@ -1371,8 +1409,14 @@ def _commit_record(
 LANDING_DEFERRED = "landing"
 
 
-def _landing_reason(landing: isolation.LandingOrder, item_id: str) -> str:
+def _landing_reason(
+    landing: isolation.LandingOrder, item_id: str, ended: str = "EXECUTE finished"
+) -> str:
     """What ``verifying`` means for this item: landing now, or queued to.
+
+    ``ended`` is how the work phase ended, in `ItemAttempt.verifying_reason`'s
+    words, which are "EXECUTE finished" for every attempt the harness did not
+    cut short.
 
     The operator's answer to "item 3 finished before item 1, so what is it
     doing". It rides `queue.start_verifying`'s existing reason, which reaches
@@ -1382,9 +1426,9 @@ def _landing_reason(landing: isolation.LandingOrder, item_id: str) -> str:
     """
     waiting = landing.pending_before(item_id)
     if not waiting:
-        return "EXECUTE finished"
+        return ended
     return (
-        f"EXECUTE finished; waiting at the landing barrier behind"
+        f"{ended}; waiting at the landing barrier behind"
         f" {len(waiting)} item(s): {', '.join(waiting)}"
     )
 
@@ -1469,6 +1513,35 @@ def land_work(root: Path, work: repo.WorkTree, item_id: str) -> None:
     repo.transfer(root, root, base, target)
 
 
+def _run_step(
+    att: ItemAttempt, executor: Executor, tree: Path, payload: StepPayload
+) -> StepResult:
+    """``executor.run_step``, with this attempt listening for liveness signals.
+
+    The seam (SPEC.md §16) carries an item, a tree and a payload, and an
+    executor has no database connection, so a step that wants to say "I have
+    gone quiet" mid-flight has nobody to say it to. An executor that can raise
+    such a signal exposes a ``monitors`` mapping (`DelegateExecutor` does);
+    this registers `att.record_quiet` in it under the item's id for the length
+    of the one call and takes it out again on every way out. An executor
+    without the mapping is called exactly as it always was, which is every
+    executor but that one and every test double.
+
+    Keyed by item, because one executor instance serves a whole parallel
+    batch. The callable runs on the thread that called ``run_step``, which is
+    this one and is the thread that owns ``att.conn``.
+    """
+    monitors = getattr(executor, "monitors", None)
+    if not isinstance(monitors, dict):
+        return executor.run_step(att.item_id, tree, payload)
+    step = payload.step
+    monitors[att.item_id] = lambda signal: att.record_quiet(step, signal)
+    try:
+        return executor.run_step(att.item_id, tree, payload)
+    finally:
+        monitors.pop(att.item_id, None)
+
+
 def _work_phase(
     att: ItemAttempt,
     *,
@@ -1493,8 +1566,9 @@ def _work_phase(
     is done and there is something to land.
     """
     try:
-        prepare = executor.run_step(
-            att.item_id,
+        prepare = _run_step(
+            att,
+            executor,
             work.path,
             assemble_payload("PREPARE", pinned, carry=_orientation(work.path)),
         )
@@ -1511,8 +1585,9 @@ def _work_phase(
     if att.pause_requested():
         return att.pause_item()
     try:
-        execute = executor.run_step(
-            att.item_id,
+        execute = _run_step(
+            att,
+            executor,
             work.path,
             assemble_payload("EXECUTE", pinned, carry=prepare.text),
         )
@@ -1670,7 +1745,17 @@ def _land_phase(
     """
     conn, path, root, item_id = att.conn, att.path, att.root, att.item_id
     if not gated:
-        queue.start_verifying(conn, path, item_id, reason="EXECUTE finished")
+        # "EXECUTE finished", unless the harness stopped it, in which case the
+        # record says that instead and carries which step (SCHEMA.md §3,
+        # schema v31). The verify below runs either way: it is the judge of
+        # what is on disk, and a step that was cut off may have done the work.
+        queue.start_verifying(
+            conn,
+            path,
+            item_id,
+            reason=att.verifying_reason(),
+            stopped=att.stopped_steps(),
+        )
     # The run root's history as the harness left it, read at the first
     # instruction of the landing and compared at the last one before the
     # commit. `_foreign_commit` carries the whole argument: which interval,
@@ -1924,7 +2009,7 @@ def _land_phase(
         # ``cwd`` is deliberately not the wall: an absolute path reaches the
         # run root from anywhere, so moving this step to a scratch directory
         # would buy the appearance of a boundary and not a boundary.
-        commit_step = executor.run_step(item_id, root, commit_payload)
+        commit_step = _run_step(att, executor, root, commit_payload)
     except TransientBackendError as exc:
         # Still in 'verifying' — release accepts that too (the COMMIT step
         # runs there), and the passed verify's receipt survives the abandon.

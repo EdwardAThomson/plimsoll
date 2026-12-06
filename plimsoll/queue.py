@@ -672,11 +672,40 @@ def _require_verifying(conn: sqlite3.Connection, item_id: str) -> dict:
     return item
 
 
+def _stopped_extra(stopped: list[dict] | None) -> dict | None:
+    """The ``stopped`` key for an ``item.state_changed`` event, or nothing.
+
+    SCHEMA.md §3's 2026-12-06 amendment (schema v31). Present only on an
+    attempt in which the harness ended a step from outside, so its presence is
+    what a reader matches on, the rule ``landing`` follows: a tick, a failure
+    or a move to ``verifying`` that carries it rests on work that was cut off.
+    A field and not a phrase in ``reason``, per §3 rule 3.
+    """
+    return {"stopped": stopped} if stopped else None
+
+
 def start_verifying(
-    conn: sqlite3.Connection, path: str | Path, item_id: str, *, reason: str
+    conn: sqlite3.Connection,
+    path: str | Path,
+    item_id: str,
+    *,
+    reason: str,
+    stopped: list[dict] | None = None,
 ) -> None:
-    """``running`` → ``verifying``: work done, the tick not yet earned."""
-    _set_state(conn, path, _item(conn, item_id), "verifying", reason=reason)
+    """``running`` → ``verifying``: work done, the tick not yet earned.
+
+    ``stopped`` names the steps of this attempt the harness ended from outside
+    (`_stopped_extra`). "Work done" is then the wrong word and ``reason`` must
+    not say it: `attempt.ItemAttempt.verifying_reason` is where that is kept.
+    """
+    _set_state(
+        conn,
+        path,
+        _item(conn, item_id),
+        "verifying",
+        reason=reason,
+        extra=_stopped_extra(stopped),
+    )
 
 
 def record_success(
@@ -691,11 +720,19 @@ def record_success(
     output_tokens: int | None = None,
     transport_retries: int = 0,
     model_served: str | None = None,
+    stopped: list[dict] | None = None,
 ) -> None:
     """``verifying`` → ``done``; the ONLY clear of ``consecutive_failures``.
 
     Transitions mechanically here; core-plan #12 layers the receipt gate
     around this single entry point to ``done``.
+
+    ``stopped`` rides the ``done`` edge (`_stopped_extra`). The tick itself is
+    earned exactly as any other is, by receipts against this tree, and a
+    stopped step takes nothing away from that. What the key adds is that the
+    record no longer lets such a tick pass for one whose steps all ran to
+    their own end: an agent that was cut off did not get to say it was
+    finished, and the verify commands are then the only thing that did.
     """
     item = _require_verifying(conn, item_id)
     end_attempt(
@@ -717,6 +754,7 @@ def record_success(
         "done",
         reason="verified",
         sets={"consecutive_failures": 0},
+        extra=_stopped_extra(stopped),
     )
 
 
@@ -844,8 +882,13 @@ def record_failure(
     transport_retries: int = 0,
     landing: dict | None = None,
     spend: AttemptSpend = NOTHING_RECORDED,
+    stopped: list[dict] | None = None,
 ) -> str:
     """``verifying`` → ``failed``, then retry or trip the breaker; return new state.
+
+    ``stopped`` rides the ``failed`` edge (`_stopped_extra`): this attempt's
+    work was cut off by the harness, which the retry is then told
+    (`attempt._prior_attempt` reads the key back).
 
     Under the effective limit the item returns to ``ready``; at the limit it
     parks as ``blocked(dependency)`` — the recoverable class (Hermes
@@ -885,7 +928,11 @@ def record_failure(
         "failed",
         reason=error,
         sets={"consecutive_failures": failures},
-        extra=None if landing is None else {"landing": landing},
+        extra={
+            **({} if landing is None else {"landing": landing}),
+            **(_stopped_extra(stopped) or {}),
+        }
+        or None,
     )
     limit = effective_max_retries(item["max_retries"], default_max_retries)
     if failures >= limit:

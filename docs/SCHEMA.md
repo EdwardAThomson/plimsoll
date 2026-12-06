@@ -1290,6 +1290,65 @@ from "I stopped receiving" is the failure P6 names.
 | `step.model` | step, model_requested, model_served, input_tokens, output_tokens, cost_usd | which model produced one step of one item |
 | `verify.shadowed` | item_id, verify_cmd_id, command, module, path, authored_by | a verify's `python -m NAME` resolved to a file **inside the run root**. Detection only, never a refusal |
 | `memo.recorded` | scope, kind, key | one memo row inserted (`plimsoll memo`, the only write surface) |
+| `step.quiet` | step, signal, quiet_s, threshold_s, tool, tool_input, tool_running_s, stream_events | a delegate step that is **still running** has stopped showing progress. An alert, never a decision |
+| `step.stopped` | step, kind, reason, quiet_s, elapsed_s, tool, usage_partial, input_tokens, output_tokens, reaped | the harness ended a step from outside |
+
+> **Amendment, 2026-12-06 (schema v31).** `step.quiet` and `step.stopped` are
+> new and are the two rows directly above. Until them the stream could not see
+> inside a step at all: between two step boundaries it carried
+> `loop.heartbeat` and nothing else. Run `r_21c46b3f3730` is the bill. Two
+> EXECUTE steps (`i_0b0fb45de95e`, `i_f1bd31daf757`) were killed at exactly
+> 3600 s while working, and the only trace was a `step.model` with no model in
+> it followed by `item.state_changed ... reason: EXECUTE finished`. A PREPARE
+> sat fifteen minutes inside one foreground command and the stream said
+> nothing, because it had nothing it could say. `plimsoll/supervise.py` reads
+> the delegate's own output as a stream now, and these are what it reports.
+>
+> `step.quiet` is rule 1's event for a condition that is otherwise invisible
+> ("every alerting condition has an event"). `signal` is `silence` (no stream
+> event for `threshold_s`, with no tool call in flight) or `tool_call` (one
+> call in flight for `threshold_s`; `tool` is its name, `tool_input` one
+> clipped line of its input, `tool_running_s` its age). The step is running
+> when this is emitted and nothing is done to it. At most
+> `supervise.QUIET_ALERTS_PER_STEP` per step. The watcher raises `QUIET` on
+> it, once per event.
+>
+> `step.stopped` says the harness ended the step. `kind` is `no_progress`
+> (nothing on the stream for `supervise.NO_PROGRESS_STOP_S`), `tool_call` (one
+> call in flight that long) or `backstop` (`supervise.STEP_BACKSTOP_S` of wall
+> clock); `reason` is the sentence. `tool` is `{name, input}` for the call in
+> flight, or null. `input_tokens` and `output_tokens` are what the stream had
+> shown, NULL if it had shown none, and `usage_partial` says whether they are
+> a floor. `reaped` is how many processes the step had left running, which
+> were killed before the event was written. Emitted by
+> `attempt.ItemAttempt.step_done`, beside `step.model` and for that event's
+> reason: it is the one funnel every executor's result passes through. The
+> watcher raises `STOPPED` on it.
+>
+> Two keys on existing types came with them, both present only when they
+> apply, so a reader matches on presence (rule 3, and the form `landing`
+> takes):
+>
+> - `step.model` gains `usage_partial: true` when its token counts are a
+>   stream's running total and not the CLI's own closing report. `cost_usd` is
+>   NULL beside it, because the CLI prices a session only in that report. This
+>   closes the last sentence of the first 2026-12-06 amendment further down:
+>   the usage of a stopped step is no longer lost, it is a floor and is
+>   labelled as one. NULL tokens still mean what that amendment says, and now
+>   occur only for a step that ended before its first reply.
+> - `item.state_changed` gains `stopped`, a list of `{step, kind, reason}`,
+>   on every edge an attempt takes after one of its steps was stopped:
+>   `running` to `verifying`, and then `verifying` to `done` or to `failed`.
+>   On the first of those the `reason` no longer reads `EXECUTE finished`
+>   either. **A tick that carries `stopped` was earned the way every tick is**,
+>   by receipts against the committed tree; what the key records is that the
+>   agent was cut off before it could say it was finished, so the verify
+>   commands are the only thing that did. Whether such a tick should be
+>   allowed at all was considered and kept: refusing it would discard work a
+>   receipt attests to, on the strength of what a model did not get to say.
+>
+> No table and no column. `_DDL_V31` is `_DDL_V8`, the event-table rebuild
+> every new type has paid.
 
 > **Amendment, 2026-08-09 (schema v30).** `memo.recorded` is new and is the
 > row directly above. It closes the open question `record_memo`'s docstring
@@ -1340,6 +1399,22 @@ from "I stopped receiving" is the failure P6 names.
 > agrees with the request erases the only signal a substitution could produce.
 > `cost_usd` is NULL on a subscription route, where the dollars are notional.
 > 0.0 would be a lie, as everywhere else in this schema.
+>
+> **Amendment, 2026-12-06 (no schema change).** `input_tokens` and
+> `output_tokens` follow the rule the paragraph above gives the other two
+> fields: NULL where the route reported no usage at all, never 0. They were
+> written as a sum, and an empty sum is 0. Run `r_21c46b3f3730`, item
+> `i_0b0fb45de95e`: `step.model` for EXECUTE read `model_served: null,
+> input_tokens: 0, output_tokens: 0, cost_usd: null`, stamped
+> `10:00:09.663Z` against PREPARE's `09:00:09.534Z`, which is
+> `executor.DELEGATE_STEP_TIMEOUT_S` (3600 s) to the tenth of a second. The
+> session was killed, `claude -p --output-format json` prints its one report
+> at exit, and an hour of work was recorded as a measurement of zero tokens.
+> `attempt.input_tokens` and `attempt.output_tokens` take the same rule
+> (`attempt._reported_tokens`): NULL when no step reported. Where some steps
+> reported and one did not, the attempt's tokens and `cost_usd` are a floor,
+> and the `step.model` event with NULL tokens is what says so. The usage
+> itself is still lost; `docs/LATER.md` holds what would recover it.
 
 > **Amendment, 2026-08-04 (schema v23, ROADMAP item 6).** `growth.turn` is
 > new and is the row directly above. `plan.consider_growth` makes a real
