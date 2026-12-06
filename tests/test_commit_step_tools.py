@@ -44,7 +44,7 @@ from pathlib import Path
 
 import pytest
 
-from plimsoll import findings, loop, step_tools
+from plimsoll import findings, loop, step_tools, supervise
 from plimsoll.db import open_db
 from plimsoll.events import events_path, read_events
 from plimsoll.executor import DelegateExecutor
@@ -467,25 +467,30 @@ def test_a_stamped_rewrite_is_the_named_limit_control(repo, db):
 def _capture_argv(monkeypatch) -> list[list[str]]:
     """Record every argv `DelegateExecutor` builds; run no CLI at all.
 
-    Patched at `footprint.run_watched` since schema v28 (2026-08-06): the
-    delegate step's fork moved behind that wrapper so the child's process
-    subtree can be sampled while it runs (`plimsoll/footprint.py`). Same seam,
-    one name further out, and this is still the last point before a process
-    would exist. What the argv carries is unchanged and is what this asserts.
+    Patched at `supervise.run_supervised` since 2026-12-06, when the delegate
+    step's fork moved there so its stream can be read while it runs
+    (`plimsoll/supervise.py`); it was `footprint.run_watched` from schema v28.
+    Still the last point before a process would exist, and what the argv
+    carries is what this asserts.
+
+    `NO_CLI` is the second guard. When the fork moved, the old patch point
+    stopped intercepting it and this test ran the installed CLI for real, on
+    the account of whoever ran the suite. A binary name that cannot exist
+    turns the next such miss into a failed assertion instead of a bill.
     """
     seen: list[list[str]] = []
 
-    class _Done:
-        returncode = 0
-        stdout = '{"result": "ok", "session_id": "sid-1", "num_turns": 1}'
-        stderr = ""
-
     def fake_run(argv, **kwargs):
         seen.append(list(argv))
-        return _Done()
+        return supervise.Supervised.from_output(
+            0, '{"result": "ok", "session_id": "sid-1", "num_turns": 1}'
+        )
 
-    monkeypatch.setattr("plimsoll.executor.footprint.run_watched", fake_run)
+    monkeypatch.setattr("plimsoll.executor.supervise.run_supervised", fake_run)
     return seen
+
+
+NO_CLI = "plimsoll-test-no-such-claude"
 
 
 def _payload(step: str):
@@ -526,7 +531,7 @@ def test_declared_commit_tools_reach_the_delegate_invocation_control(
       holding its own copy of the table would fail to do.
     """
     seen = _capture_argv(monkeypatch)
-    executor = DelegateExecutor(claude_bin="claude")
+    executor = DelegateExecutor(claude_bin=NO_CLI)
 
     executor.run_step(A, tmp_path, _payload("PREPARE"))
     executor.run_step(A, tmp_path, _payload("EXECUTE"))

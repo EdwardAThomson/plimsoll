@@ -61,6 +61,19 @@ def _attempt_cost(usages: list[Usage]) -> float | None:
     return sum(metered)
 
 
+def _reported_tokens(usages: list[Usage], field_name: str) -> int | None:
+    """A token total, or ``None`` when no usage was reported at all.
+
+    The same rule as `_attempt_cost` and `_served_model`, for the two columns
+    that did not follow it: an empty sum is 0, and 0 reads as a measurement.
+    Nothing reported is NULL. Where some steps reported and one did not, the
+    sum of what was reported is a floor, as it is for cost.
+    """
+    if not usages:
+        return None
+    return sum(getattr(u, field_name) for u in usages)
+
+
 def _served_model(usages: list[Usage]) -> str | None:
     """What actually answered, as opposed to what was asked for.
 
@@ -95,6 +108,7 @@ def _tick(
     output_tokens: int,
     transport_retries: int = 0,
     model_served: str | None = None,
+    stopped: list[dict] | None = None,
 ) -> None:
     """The single path from verify-passed to done; runs only behind a gate
     verdict of ``ok`` (core-plan #12)."""
@@ -109,6 +123,7 @@ def _tick(
         output_tokens=output_tokens,
         transport_retries=transport_retries,
         model_served=model_served,
+        stopped=stopped,
     )
 
 
@@ -146,17 +161,39 @@ def _last_landing(conn: sqlite3.Connection, item_id: str) -> dict | None:
     correlation column is needed to know it. The cursor is walked lazily and
     broken at the first match, so this reads one row in the ordinary case.
     """
+    landing = _last_failed_edge(conn, item_id).get("landing")
+    return landing if isinstance(landing, dict) else None
+
+
+def _last_failed_edge(conn: sqlite3.Connection, item_id: str) -> dict:
+    """The ``data`` of this item's most recent move to ``failed``; ``{}`` if none.
+
+    `_last_landing`'s read, shared since 2026-12-06 with the second key a
+    failed edge can carry: ``stopped`` (SCHEMA.md §3, schema v31). Both are
+    matched on as fields, and both belong to the same edge for the reason
+    that docstring gives, so there is one walk and two readers of it.
+    """
     for (data,) in conn.execute(
         "SELECT data FROM event WHERE item_id = ? AND type = 'item.state_changed'"
         " ORDER BY seq DESC",
         (item_id,),
     ):
         recorded = json.loads(data)
-        if recorded.get("to") != "failed":
-            continue
-        landing = recorded.get("landing")
-        return landing if isinstance(landing, dict) else None
-    return None
+        if recorded.get("to") == "failed":
+            return recorded
+    return {}
+
+
+def _stopped_sentence(stopped: object) -> str:
+    """A failed edge's ``stopped`` key as one sentence for the retry's prompt."""
+    if not isinstance(stopped, list):
+        return ""
+    parts = [
+        f"{entry.get('step')} ({entry.get('reason')})"
+        for entry in stopped
+        if isinstance(entry, dict)
+    ]
+    return "; ".join(parts)
 
 
 def _prior_attempt(conn: sqlite3.Connection, item_id: str) -> PriorAttempt | None:
@@ -204,6 +241,11 @@ def _prior_attempt(conn: sqlite3.Connection, item_id: str) -> PriorAttempt | Non
     # `effective_max_retries` is compared against, so the attempt number is
     # derived from the same pair `record_failure` will judge this attempt on.
     landing = _last_landing(conn, item_id)
+    # Which of that attempt's steps the harness ended from outside, if any.
+    # Rendered for the retry because a verify that failed against work that
+    # was cut off says the work was unfinished, not that it was wrong, and
+    # the failed block's opening advice assumes the second.
+    stopped = _stopped_sentence(_last_failed_edge(conn, item_id).get("stopped"))
     if landing is not None and landing.get("phase") == "apply":
         # PARALLEL-BUILD.md stage 3. The apply is the landing's first act, so
         # this attempt never reached its verify: there is no receipt to read,
@@ -239,6 +281,7 @@ def _prior_attempt(conn: sqlite3.Connection, item_id: str) -> PriorAttempt | Non
             attempt_no=failures + 1,
             limit=queue.effective_max_retries(max_retries),
             error=error or "",
+            stopped=stopped,
         )
     verify_cmd_id, command, exit_code, output_tail, output_truncated = receipt
     recorded = output_tail or ""
@@ -255,6 +298,7 @@ def _prior_attempt(conn: sqlite3.Connection, item_id: str) -> PriorAttempt | Non
         output_chars=len(recorded),
         output_truncated=bool(output_truncated),
         suspect=queue.verify_looks_suspect(conn, item_id),
+        stopped=stopped,
     )
 
 
@@ -325,6 +369,13 @@ class ItemAttempt:
     # reason: written where the fact happens, read where it is needed, on the
     # one object both phases already hold.
     execute_note: str = ""
+    # The steps of this attempt the harness ended from outside, in order, as
+    # ``{step, kind, reason}``. Filled by `step_done` and read by every ending
+    # that moves the item: it is the ``stopped`` key on ``item.state_changed``
+    # (SCHEMA.md §3, schema v31). Empty for an attempt whose steps all ran to
+    # their own end, which is every attempt before 2026-12-06 and nearly all
+    # since.
+    stopped: list[dict] = field(default_factory=list)
 
     @property
     def usages(self) -> list[Usage]:
@@ -347,8 +398,8 @@ class ItemAttempt:
         usages = self.usages
         return queue.AttemptSpend(
             cost_usd=_attempt_cost(usages),
-            input_tokens=sum(u.prompt_tokens for u in usages),
-            output_tokens=sum(u.completion_tokens for u in usages),
+            input_tokens=_reported_tokens(usages, "prompt_tokens"),
+            output_tokens=_reported_tokens(usages, "completion_tokens"),
             model_served=_served_model(usages),
         )
 
@@ -372,6 +423,7 @@ class ItemAttempt:
         self.spent += sum(u.cost_usd for u in result.usages if u.cost_usd is not None)
         self.transport += result.transport_retries
         self._record_step_model(result)
+        self._record_stopped(result)
         self._record_footprint(result)
         # 1b-15: a metering backend that missed its price table announces the
         # gap in the event stream — once per distinct model per step — so an
@@ -445,25 +497,164 @@ class ItemAttempt:
         ``attempt.model_served`` follows. NULL where nothing was reported,
         never backfilled from intent, because a guess that agrees with the
         request erases the only signal a substitution could produce.
+
+        The token counts follow the same rule (`_reported_tokens`): a step
+        whose route reported no usage at all records NULL, not 0. The case
+        that taught this is a delegate EXECUTE killed at
+        `executor.DELEGATE_STEP_TIMEOUT_S` while that was an hour and the step
+        ran under ``--output-format json``, which prints its one report at
+        exit: the killed session reported nothing, and an hour of model work
+        was written down as zero tokens. The rule outlived the cause. NULL is
+        still what a step records when it ended before its first reply.
+
+        ``usage_partial`` (2026-12-06) is present, and true, only when the
+        counts are what a stream had shown before the step was cut off
+        (`turn.Usage.partial`): a floor, with no cost beside it. Absent on
+        every step that totalled its own usage, so a reader matches on the
+        key's presence and every earlier event reads as it did.
         """
         if not result.step:
             return
+        usages = list(result.usages)
         costs = [u.cost_usd for u in result.usages if u.cost_usd is not None]
+        data = {
+            "step": result.step,
+            "model_requested": result.model_requested or self.model,
+            "model_served": _served_model(usages),
+            "input_tokens": _reported_tokens(usages, "prompt_tokens"),
+            "output_tokens": _reported_tokens(usages, "completion_tokens"),
+            "cost_usd": sum(costs) if costs else None,
+        }
+        if any(u.partial for u in usages):
+            data["usage_partial"] = True
         append_event(
             self.conn,
             self.path,
             self.run_id,
             "step.model",
             item_id=self.item_id,
+            data=data,
+        )
+
+    def _record_stopped(self, result: StepResult) -> None:
+        """`step.stopped` (schema v31): the harness ended this step from outside.
+
+        Beside `_record_step_model` and for its reason: every executor's every
+        result passes through `step_done`, so an executor that learns to stop
+        a step later reports it without a second wiring.
+
+        Two records, because two readers. The event is the stream's: the
+        watcher turns it into a ``STOPPED`` alert, and it carries what the
+        step had spent and what it was inside. ``self.stopped`` is the
+        attempt's: every ending that moves the item reads it, so the
+        ``verifying``, ``done`` and ``failed`` edges all say the attempt rests
+        on a step that was cut off (`verifying_reason`, `stopped_steps`).
+
+        Also where a step that left processes running is said out loud. The
+        processes are already dead (`supervise.reap_tree` ran before the
+        executor returned), and an operator reading ``run.log`` is owed the
+        sentence, because the alternative is finding out from a verify that
+        behaved differently for no visible reason.
+        """
+        if result.reaped and result.step:
+            isolation.log(
+                f"{self.item_id}: {result.step} left {result.reaped} process(es)"
+                " running when it ended; they were killed before anything else"
+                " ran in the tree"
+            )
+        stop = result.stopped
+        if stop is None or not result.step:
+            return
+        self.stopped.append(
+            {"step": result.step, "kind": stop.kind, "reason": stop.reason}
+        )
+        usages = list(result.usages)
+        isolation.log(
+            f"{self.item_id}: {result.step} stopped by the harness: {stop.reason}"
+        )
+        append_event(
+            self.conn,
+            self.path,
+            self.run_id,
+            "step.stopped",
+            item_id=self.item_id,
             data={
                 "step": result.step,
-                "model_requested": result.model_requested or self.model,
-                "model_served": _served_model(list(result.usages)),
-                "input_tokens": sum(u.prompt_tokens for u in result.usages),
-                "output_tokens": sum(u.completion_tokens for u in result.usages),
-                "cost_usd": sum(costs) if costs else None,
+                "kind": stop.kind,
+                "reason": stop.reason,
+                "quiet_s": stop.quiet_s,
+                "elapsed_s": stop.elapsed_s,
+                "tool": stop.tool,
+                "usage_partial": any(u.partial for u in usages),
+                "input_tokens": _reported_tokens(usages, "prompt_tokens"),
+                "output_tokens": _reported_tokens(usages, "completion_tokens"),
+                "reaped": result.reaped,
             },
         )
+
+    def record_quiet(self, step: str, signal: object) -> None:
+        """`step.quiet` (schema v31): a running step has stopped showing progress.
+
+        Called by the executor, mid-step, on this attempt's own thread
+        (`loop._run_step` registers it; `supervise.run_supervised` says why
+        the thread matters). ``signal`` is a `supervise.Liveness`, taken as an
+        object so this module does not import the supervisor for one method.
+
+        An alert and nothing else. No state moves, the step keeps running,
+        and whatever goes wrong in here is swallowed: this is a watcher's
+        write, and a watcher that could end the step it watches would be the
+        blunt timeout again by another route.
+        """
+        try:
+            data = {"step": step, **signal.data()}  # type: ignore[attr-defined]
+            append_event(
+                self.conn,
+                self.path,
+                self.run_id,
+                "step.quiet",
+                item_id=self.item_id,
+                data=data,
+            )
+        except Exception:  # noqa: BLE001 - a watcher never decides anything
+            return
+
+    def stopped_steps(self) -> list[dict] | None:
+        """The ``stopped`` key for this attempt's transitions, or None."""
+        return list(self.stopped) or None
+
+    def verifying_reason(self) -> str:
+        """Why the item is moving to ``verifying``: never "finished" for a stop.
+
+        ``EXECUTE finished`` was the reason on every such move, including the
+        two in run ``r_21c46b3f3730`` whose EXECUTE had been killed at the
+        hour. What is on disk is still verified, because the verify commands
+        are the judge and a stopped step may well have done the work. The
+        record just stops saying something that did not happen.
+        """
+        by_step = {entry["step"]: entry for entry in self.stopped}
+        if "EXECUTE" in by_step:
+            return (
+                "EXECUTE stopped by the harness"
+                f" ({by_step['EXECUTE']['reason']}); verifying what it left"
+            )
+        if by_step:
+            names = ", ".join(by_step)
+            return f"EXECUTE finished, after {names} was stopped by the harness"
+        return "EXECUTE finished"
+
+    def _with_stop(self, error: str) -> str:
+        """``error``, saying so when this attempt's work was cut off.
+
+        On the attempt row and in the ``failed`` edge's reason, so a failure
+        after a stop cannot be read as the work having been judged wrong. It
+        also keeps `queue.verify_looks_suspect` honest: that heuristic reads
+        two identical errors as a sign the *verify* is wrong, and two attempts
+        that were both stopped are evidence of nothing about the verify.
+        """
+        if not self.stopped:
+            return error
+        steps = "; ".join(f"{e['step']}: {e['reason']}" for e in self.stopped)
+        return f"{error} [this attempt was cut off by the harness: {steps}]"
 
     def _record_footprint(self, result: StepResult) -> None:
         """`worker_footprint` (schema v28): what this step's process tree cost.
@@ -602,10 +793,11 @@ class ItemAttempt:
                 self.item_id,
                 self.attempt,
                 now=at,
-                error=error,
+                error=self._with_stop(error),
                 transport_retries=self.transport,
                 landing=landing,
                 spend=self.spend,
+                stopped=self.stopped_steps(),
             ),
             at=at,
         )
@@ -874,4 +1066,5 @@ class ItemAttempt:
             output_tokens=spend.output_tokens,
             transport_retries=self.transport,
             model_served=spend.model_served,
+            stopped=self.stopped_steps(),
         )

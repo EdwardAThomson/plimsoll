@@ -24,15 +24,15 @@ executor-agnostic and never learns which one ran.
 from __future__ import annotations
 
 import json
-import subprocess
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Protocol, runtime_checkable
 
-from plimsoll import bounds, footprint, loop, routes, safety, step_tools
+from plimsoll import bounds, footprint, loop, routes, safety, step_tools, supervise
 from plimsoll.loop import StepPayload, StepResult
+from plimsoll.step import StepStop
 from plimsoll.turn import Backend, Usage, backend_for_model
 
 __all__ = [
@@ -155,10 +155,16 @@ class LoopExecutor:
         )
 
 
-# A delegate step is a whole agent session, not one API turn — it plans,
-# edits and runs tools before answering. An hour is the "something is wedged"
-# line, not a latency expectation.
-DELEGATE_STEP_TIMEOUT_S = 3600.0
+# A delegate step is a whole agent session, not one API turn: it plans, edits
+# and runs tools before answering. This used to be 3600 and to be the
+# "something is wedged" line, and on 2026-12-06 it killed two steps of run
+# r_21c46b3f3730 that were not wedged at all. Whether a step is wedged is now
+# read off its stream (`plimsoll/supervise.py`, which holds every threshold),
+# and this is only the far wall-clock backstop behind that. The name is kept
+# because `lifecycle.DELEGATE_CLAIM_TTL_S` and
+# `progress.DELEGATE_HEARTBEAT_TTL_S` are derived from it: a claim must
+# outlive the longest step that can still be legitimately running.
+DELEGATE_STEP_TIMEOUT_S = supervise.STEP_BACKSTOP_S
 
 
 @dataclass(frozen=True)
@@ -166,10 +172,28 @@ class DelegateExecutor:
     """``claude -p`` behind the seam: the delegate owns the tool loop (§16).
 
     One ``run_step`` is one ``claude -p`` invocation in the worktree — prompt
-    on stdin, ``--output-format json`` parsed *here*, never through
+    on stdin, its output parsed *here*, never through
     ``llm_backends.claude_cli_interface``, whose ``_parse_json_result``
     returns a bare string and drops the ``usage`` and ``total_cost_usd`` this
     class exists to keep (SPEC.md §16: usage must be parsed, not inherited).
+
+    **The output is a stream, read as it arrives** (2026-12-06;
+    ``--output-format stream-json``, where it was ``json``). The single report
+    the json format prints at exit is the stream's last ``result`` event, so
+    nothing a finished step reported is lost by the change, and three things
+    are gained that the blob could not give: what a step had spent when it was
+    cut off, whether it is doing anything, and which tool call it is inside.
+    `plimsoll/supervise.py` owns the reading and the judgement; what the
+    stream actually carries is on record in
+    ``notes/claude-stream-json-spike-2026-12-06.md``.
+
+    **A step is supervised by liveness, not by a wall clock.** ``timeout`` is
+    still a field and is now only the far backstop. `supervise.Limits` holds
+    the lines that matter: when a quiet stream or one long tool call raises an
+    alert (the step keeps running), and how long with no progress at all
+    before the step is stopped. A stopped step returns a `StepResult` whose
+    ``stopped`` says so and whose usage is what the stream had shown, marked
+    partial.
 
     Session scoping, and why the seam carries ``item_id``: the *work phase*
     steps of one attempt share one delegate session (PREPARE's ``session_id`` is
@@ -190,13 +214,25 @@ class DelegateExecutor:
     puts EXECUTE's closing note in the carry, beside the diff stat and the
     verify outcome that were already there.
 
-    Failure is an answer, never a crash: a non-zero exit, a timeout, a
-    missing binary or unparseable JSON returns a ``StepResult`` that records
-    the failure and carries no usage. The harness-side verify — which runs
-    outside the delegate regardless (§16 P1) — then fails, and
+    Failure is an answer, never a crash: a non-zero exit, a stop, a missing
+    binary or output with no result in it returns a ``StepResult`` that
+    records the failure. The harness-side verify (which runs outside the
+    delegate regardless, §16 P1) then judges what is on disk, and
     ``queue.record_failure`` moves the item through the state machine,
-    parked by the breaker if it repeats.
+    parked by the breaker if it repeats. A non-zero exit still carries no
+    usage, which `tests/test_delegate_executor.py` pins; a stop and a stream
+    that ended without a result carry what was seen.
+
+    **Whatever a step started is dead before it returns**, on every one of
+    those endings (`supervise.reap_tree`), so nothing an agent left running
+    is still writing to the tree when the verify reads it.
     """
+
+    # Read by `loop.run_item` to decide what the step prompt says: an executor
+    # that owns its own tool loop is told how to bound its commands and where
+    # to keep its progress note (`payload.PinnedContext.owns_tool_loop`). Not
+    # a dataclass field (no annotation), so it is a fact about the class.
+    owns_tool_loop = True
 
     claude_bin: str = "claude"
     # Passed as ``--model``. Without it the delegate silently inherits whatever
@@ -213,10 +249,28 @@ class DelegateExecutor:
     # item_id -> the delegate session to resume; mutated in place (a frozen
     # dataclass pins the binding, not the dict's contents).
     sessions: dict[str, str] = field(default_factory=dict)
+    # The liveness thresholds. ``None`` is `supervise.Limits()` with
+    # ``timeout`` as its backstop, which is what every run uses; a test hands
+    # in small ones.
+    limits: supervise.Limits | None = None
+    # item_id -> who to tell when that item's step raises a liveness signal.
+    # Mutated in place like ``sessions``, and for a related reason: the seam
+    # (`Executor.run_step`) carries an item, a tree and a payload, and this
+    # executor has no database connection to write an event with. The caller
+    # that does (`loop._run_step`) registers a callable here for the length of
+    # one step. Called on the thread that called ``run_step``.
+    monitors: dict[str, Callable[[supervise.Liveness], None]] = field(
+        default_factory=dict
+    )
 
     def model_for(self, step: str) -> str:
         """The model this step runs on: the tier if one is set, else the run's."""
         return self.step_models.get(step) or self.model
+
+    def _limits(self) -> supervise.Limits:
+        if self.limits is not None:
+            return self.limits
+        return supervise.Limits(backstop_s=self.timeout)
 
     def run_step(
         self, item_id: str, worktree: Path, payload: StepPayload
@@ -234,9 +288,16 @@ class DelegateExecutor:
             self.claude_bin,
             "-p",
             "--output-format",
-            "json",
+            "stream-json",
             "--permission-mode",
             "bypassPermissions",
+            # Print mode refuses stream-json without it.
+            "--verbose",
+            # Two things the stream lacks without this, both measured in the
+            # spike: a message's final token count (an ``assistant`` event
+            # repeats the count from when the message began), and any sign of
+            # life while one long message is being generated.
+            "--include-partial-messages",
             "--model",
             self.model_for(payload.step),
         ]
@@ -260,105 +321,192 @@ class DelegateExecutor:
             argv += ["--resume", session]
         # The one place in this harness that forks a worker, and therefore the
         # only place with the root a footprint sampler needs. `sampler` is
-        # created here rather than inside `run_watched` so that what it saw
-        # survives every way out of the call below, including the timeout: a
-        # step that ran for an hour and was killed is the most memory-hungry
-        # step a run has, and discarding its footprint because it failed would
-        # leave the distribution describing only the steps that were cheap
-        # enough to finish. See `plimsoll/footprint.py` on why the root is
-        # `Popen.pid` and not something found by scanning `/proc`.
+        # created here rather than inside `run_supervised` so that what it saw
+        # survives every way out of the call below, including a stop: a step
+        # that ran for hours and was stopped is the most memory-hungry step a
+        # run has, and discarding its footprint because it failed would leave
+        # the distribution describing only the steps that were cheap enough to
+        # finish. See `plimsoll/footprint.py` on why the root is `Popen.pid`
+        # and not something found by scanning `/proc`.
         sampler = footprint.TreeSampler()
         try:
-            proc = footprint.run_watched(
+            done = supervise.run_supervised(
                 argv,
                 sampler=sampler,
                 cwd=worktree,
                 input=payload.render(),
                 env=safety.delegate_env(),
-                timeout=self.timeout,
-            )
-        except subprocess.TimeoutExpired:
-            return self._failure(
-                f"timed out after {self.timeout:g}s", payload.step, sampler.result
+                limits=self._limits(),
+                on_liveness=self.monitors.get(item_id),
             )
         except OSError as exc:
             return self._failure(
                 f"could not start {self.claude_bin!r}: {exc}", payload.step
             )
         watched = sampler.result
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout).strip()
+        state = done.state
+        if done.stop is not None:
+            return self._stopped(item_id, payload.step, done, watched)
+        if done.returncode != 0:
+            detail = (done.stderr or done.stdout).strip()
             return self._failure(
-                f"exited {proc.returncode}: {detail[:1000]}", payload.step, watched
-            )
-        try:
-            report = json.loads(proc.stdout)
-        except json.JSONDecodeError as exc:
-            return self._failure(
-                f"output was not JSON ({exc}): {proc.stdout[:1000]!r}",
+                f"exited {done.returncode}: {detail[:1000]}",
                 payload.step,
                 watched,
+                reaped=done.reaped,
             )
-        text = report.get("result") if isinstance(report, dict) else None
-        if not isinstance(text, str):
+        if not state.results:
+            # No ``result`` event. Before calling that a failure, the one
+            # other shape a report has ever had: a single JSON object that is
+            # the whole of stdout, which is what ``--output-format json``
+            # printed and what a CLI that ignored the stream flags would. A
+            # one-line object is already taken by `StreamState.feed`; this is
+            # the same object spread over several lines.
+            try:
+                report = json.loads(done.stdout)
+            except json.JSONDecodeError as exc:
+                if state.events == 0:
+                    return self._failure(
+                        f"output was not JSON ({exc}): {done.stdout[:1000]!r}",
+                        payload.step,
+                        watched,
+                        reaped=done.reaped,
+                    )
+                # A stream that stopped without its result, from a process
+                # that exited 0. Whatever it cost is on the stream.
+                partial = state.usage_so_far()
+                return self._failure(
+                    f"the stream ended without a result event after"
+                    f" {state.events} event(s), the last of type"
+                    f" {state.last_type!r}",
+                    payload.step,
+                    watched,
+                    usages=(partial,) if partial else (),
+                    reaped=done.reaped,
+                )
+            if isinstance(report, dict) and isinstance(report.get("result"), str):
+                state.results.append(report)
+                session = report.get("session_id")
+                if isinstance(session, str) and session:
+                    state.session_id = session
+            else:
+                return self._failure(
+                    f"JSON carries no 'result': {done.stdout[:1000]!r}",
+                    payload.step,
+                    watched,
+                    reaped=done.reaped,
+                )
+        text = state.text
+        if text is None:
             return self._failure(
-                f"JSON carries no 'result': {proc.stdout[:1000]!r}",
+                f"JSON carries no 'result': {done.stdout[:1000]!r}",
                 payload.step,
                 watched,
+                reaped=done.reaped,
             )
-        session_id = report.get("session_id")
-        if isinstance(session_id, str) and session_id:
-            self.sessions[item_id] = session_id
+        if state.session_id:
+            self.sessions[item_id] = state.session_id
+        usage = state.reported_usage()
         return StepResult(
             text=text,
             # num_turns is the closest available analogue to the harness's
             # tool-call count; the real per-step bounds are conceded (§16).
-            tool_calls=int(report.get("num_turns") or 0),
+            tool_calls=state.turns,
             requeries=0,
             transport_retries=0,
-            usages=(self._usage(report),),
+            usages=(usage,) if usage else (),
             step=payload.step,
             model_requested=self.model_for(payload.step),
             footprint=watched,
+            reaped=done.reaped,
+        )
+
+    def _stopped(
+        self,
+        item_id: str,
+        step: str,
+        done: supervise.Supervised,
+        watched: footprint.Footprint | None,
+    ) -> StepResult:
+        """The result of a step the harness ended from outside.
+
+        Three things differ from a failure, and each is something run
+        ``r_21c46b3f3730`` lacked.
+
+        It says it was stopped (``stopped``), so `attempt.step_done` can emit
+        ``step.stopped`` and the item's move to ``verifying`` can stop
+        claiming the step finished.
+
+        It carries usage. What the CLI totalled, if the stop came after a
+        ``result`` (a session that answered and then never exited); otherwise
+        what the stream had shown message by message, marked partial. Nothing
+        at all only when the step was stopped before its first reply, and
+        that is recorded as NULL.
+
+        It keeps the session. The id is on the stream's first line, so a
+        stopped PREPARE's session is the one EXECUTE resumes
+        (`step_tools.session_to_resume`), and the reading PREPARE did is not
+        thrown away with the step. The spike resumed a session that had been
+        SIGKILLed mid tool call and it answered with its full history
+        (capture s7). Across *attempts* nothing is resumed, here or anywhere:
+        PREPARE drops the id, and `docs/LATER.md` says what continuing would
+        take.
+        """
+        stop = done.stop
+        assert stop is not None
+        state = done.state
+        if state.session_id:
+            self.sessions[item_id] = state.session_id
+        usage = state.reported_usage() or state.usage_so_far()
+        answered = state.text
+        text = (
+            f"delegate step stopped by the harness: {stop.reason}. This is the"
+            " harness's account, not a note from the step: the session was"
+            " ended from outside and did not finish."
+        )
+        if answered:
+            # It had already answered and then would not exit. The answer is
+            # the agent's and is passed on as such; the stop is still a stop.
+            text = (
+                f"{answered}\n\n[harness: this step answered and then its"
+                f" process did not exit; it was stopped. {stop.reason}]"
+            )
+        return StepResult(
+            text=text,
+            tool_calls=state.turns or state.tool_calls,
+            requeries=0,
+            transport_retries=0,
+            usages=(usage,) if usage else (),
+            step=step,
+            model_requested=self.model_for(step),
+            footprint=watched,
+            stopped=StepStop(
+                kind=stop.kind,
+                reason=stop.reason,
+                quiet_s=int(stop.quiet_s),
+                elapsed_s=int(stop.elapsed_s),
+                tool=(
+                    {"name": stop.tool.name, "input": stop.tool.summary}
+                    if stop.tool
+                    else None
+                ),
+            ),
+            reaped=done.reaped,
         )
 
     @staticmethod
-    def _usage(report: dict[str, Any]) -> Usage:
-        raw = report.get("usage") or {}
-        prompt = sum(
-            int(raw.get(key) or 0)
-            for key in (
-                "input_tokens",
-                "cache_creation_input_tokens",
-                "cache_read_input_tokens",
-            )
-        )
-        # ``modelUsage`` is keyed by model and often carries more than one:
-        # the delegate bills internal work (titles, small subagents) to a
-        # cheaper model alongside the one doing the task. Taking the first key
-        # reports whichever the CLI happened to insert first — it reported
-        # haiku for an opus run. Attribute the step to the model that produced
-        # the most output.
-        by_model: dict[str, Any] = report.get("modelUsage") or {}
-        model = max(
-            by_model,
-            key=lambda name: int((by_model[name] or {}).get("outputTokens") or 0),
-            default="claude-delegate",
-        )
-        # A report with no total_cost_usd is unmetered (subscription): the
-        # attempt's cost stays NULL per SCHEMA.md, never a fabricated $0. An
-        # explicit 0.0 from the delegate is a reported figure and is kept.
-        raw_cost = report.get("total_cost_usd")
-        return Usage(
-            prompt_tokens=prompt,
-            completion_tokens=int(raw.get("output_tokens") or 0),
-            cost_usd=float(raw_cost) if raw_cost is not None else None,
-            model=model,
-        )
+    def _usage(report: dict) -> Usage:
+        """One CLI report's usage. The rule itself lives with the stream."""
+        return supervise.usage_of_results([report])
 
     @staticmethod
     def _failure(
-        reason: str, step: str = "", watched: footprint.Footprint | None = None
+        reason: str,
+        step: str = "",
+        watched: footprint.Footprint | None = None,
+        *,
+        usages: tuple[Usage, ...] = (),
+        reaped: int = 0,
     ) -> StepResult:
         """A failed step still reports what it cost while it was failing.
 
@@ -371,7 +519,8 @@ class DelegateExecutor:
             tool_calls=0,
             requeries=0,
             transport_retries=0,
-            usages=(),
+            usages=usages,
             step=step,
             footprint=watched,
+            reaped=reaped,
         )

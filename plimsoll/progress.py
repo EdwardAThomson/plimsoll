@@ -51,7 +51,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from plimsoll import blocked, detached, safety, tiering
+from plimsoll import blocked, detached, notes, safety, tiering
 from plimsoll.db import db_path, open_db
 from plimsoll.events import events_path
 from plimsoll.executor import DELEGATE_STEP_TIMEOUT_S
@@ -93,6 +93,11 @@ _LIVE_STATES = ("running", "verifying")
 # budget is that wedge line plus the same harness-side tail. Imported rather
 # than copied: two numbers that must stay in step drift the moment one of them
 # is edited alone.
+#
+# (2026-12-06: whether a step is wedged is now read off its stream,
+# `plimsoll/supervise.py`, and the constant is the wall-clock backstop behind
+# that. It is still the longest a live step can run without the loop beating,
+# so it is still the right number to derive this from.)
 #
 # Not disabled and not unbounded: a beat older than this is a loop that is
 # past even its own step timeout, which nothing else reports, and SPEC.md §7's
@@ -1221,6 +1226,55 @@ def _stale_suffix(state: str, alive: bool | None) -> str:
     return f" ({state})"
 
 
+# How many of a progress note's last lines the window shows, and how wide.
+# The note is the agent's running account and can be long; the end of it is
+# "what I am doing now", which is the question an operator opens this to ask.
+NOTE_LINES_SHOWN = 3
+NOTE_LINE_CHARS = 160
+
+
+def _note_lines(
+    root: str | None, item_id: str, now: float, indent: str, full: bool
+) -> list[str]:
+    """The latest progress note for an item in flight, with its age.
+
+    `plimsoll/notes.py`: a file the item's agent appends to as it works, read
+    here straight off disk, so it is current while a step is still running,
+    which nothing in the database is (a delegate step writes no row until it
+    ends). Run ``r_21c46b3f3730`` is why: an operator watching a step fifty
+    minutes old could not tell whether it was getting anywhere.
+
+    Labelled as the agent's own account wherever it is shown, and shown with
+    its age, because both are what stop it being read as more than it is. A
+    note is evidence of nothing and moves no state; an old one beside a
+    running step is itself worth seeing, which is why the age comes first.
+
+    Nothing without a root (the renderer's own tests pass none), and nothing
+    for an item that has written no note, which is every item on a route that
+    is not asked to keep one.
+    """
+    if root is None:
+        return []
+    try:
+        note = notes.latest(root, item_id)
+    except OSError:
+        return []
+    if note is None:
+        return []
+    body = [line.strip() for line in note.text.splitlines() if line.strip()]
+    shown = body if full else body[-NOTE_LINES_SHOWN:]
+    kind = "note" if note.live else "note from an earlier attempt"
+    age = _fmt_duration(max(0.0, now - note.mtime))
+    lines = [f"{indent}{kind}, last written {age} ago (the agent's own account):"]
+    if len(shown) < len(body):
+        lines.append(f"{indent}  ... {len(body) - len(shown)} earlier line(s)")
+    for line in shown:
+        lines += _wrap(
+            _clip(line, NOTE_LINE_CHARS, full), f"{indent}  ", f"{indent}    "
+        )
+    return lines
+
+
 def _render_closed(
     conn: sqlite3.Connection,
     run: sqlite3.Row,
@@ -1240,7 +1294,8 @@ def _render_closed(
 
     items = _rows(
         conn,
-        "SELECT ordinal, statement, state FROM item WHERE run_id = ? ORDER BY ordinal",
+        "SELECT id, ordinal, statement, state FROM item WHERE run_id = ?"
+        " ORDER BY ordinal",
         (run_id,),
     )
     done = sum(1 for i in items if i["state"] == "done")
@@ -1257,6 +1312,7 @@ def _render_closed(
                 f"current: #{c['ordinal']} {c['statement']}"
                 f"{_stale_suffix(c['state'], alive)}"
             )
+            lines += _note_lines(git_root, c["id"], now, "  ", full)
     else:
         lines.append("current: none")
     nxt = [i for i in items if i["state"] == "ready"] or [
@@ -1539,7 +1595,7 @@ def _render_open(
     placeholders = ", ".join("?" * len(_TERMINAL_STATES))
     frontier = _rows(
         conn,
-        "SELECT ordinal, statement, state, bears_on FROM item"
+        "SELECT id, ordinal, statement, state, bears_on FROM item"
         f" WHERE run_id = ? AND state NOT IN ({placeholders}) ORDER BY ordinal",
         (run_id, *_TERMINAL_STATES),
     )
@@ -1554,6 +1610,8 @@ def _render_open(
             )
             if full and i["bears_on"]:
                 lines.append(f"      bears on goal: {i['bears_on']}")
+            if i["state"] in _LIVE_STATES:
+                lines += _note_lines(root, i["id"], now, "      ", full)
     else:
         lines.append("FRONTIER  (empty)")
     lines.append("")

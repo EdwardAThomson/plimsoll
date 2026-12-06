@@ -71,6 +71,12 @@ class Usage:
     # that distinguishes "this backend never meters" (cost_usd None, normal)
     # from "this backend meters but does not know this model" (None + event).
     unpriced_model: bool = False
+    # Set when the route was cut off before it totalled its own usage, so
+    # these counts are what had been seen by then: a floor, never the whole.
+    # Only `supervise.StreamState.usage_so_far` sets it, for a delegate step
+    # that was stopped or died mid-stream; ``cost_usd`` is None beside it,
+    # because the CLI prices a session only in its closing report.
+    partial: bool = False
 
 
 @dataclass(frozen=True)

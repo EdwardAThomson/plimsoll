@@ -6,7 +6,9 @@ SPEC.md §8–§9 in one module, three legs:
   agent-side process. It removes ``SSH_AUTH_SOCK`` because the credential
   must not be *reachable* from where the agent runs, not merely unused
   (SPEC.md §9: anything the loop ran could otherwise authenticate as its
-  operator to every host trusting that key). ``delegate_env`` layers the
+  operator to every host trusting that key). It also removes ``DISPLAY`` and
+  ``WAYLAND_DISPLAY``, so nothing the agent runs can open a window on the
+  operator's desktop and wait there (see ``ENV_BLOCKLIST``). ``delegate_env`` layers the
   delegate subprocess's extra walls on top (SPEC.md §16 / core-plan 1b-2);
   both live here so env construction keeps exactly one enforcement point.
 - ``sandboxed_argv`` wraps an agent shell command in an unprivileged user
@@ -15,7 +17,9 @@ SPEC.md §8–§9 in one module, three legs:
   agent cannot'" (SPEC.md §8, the NanoClaw pattern). ``sandbox_available``
   probes once per process whether the kernel permits this; callers degrade
   to a plain shell when it does not, because a hardened kernel without
-  user namespaces must not brick the loop.
+  user namespaces must not brick the loop. Where ``unshare`` is refused but
+  bubblewrap is permitted (Ubuntu's AppArmor userns restriction), the same
+  masks are built with ``bwrap`` instead (``sandbox_mechanism``).
 - ``MASKED_FILENAMES`` / ``is_masked_path`` name that same set of secrets
   for the loop's ``read_file`` and ``write_file`` tools, which are the
   other door onto the worktree and run in-process, where no mount can
@@ -47,7 +51,21 @@ from functools import lru_cache
 from pathlib import Path
 
 # Removed from every agent-side environment. Extend here, nowhere else.
-ENV_BLOCKLIST = ("SSH_AUTH_SOCK",)
+#
+# ``DISPLAY`` and ``WAYLAND_DISPLAY`` are here for a different reason from the
+# first entry: they are not credentials, they are the operator's desktop. A
+# run started from a desktop terminal inherits both, so a graphical program
+# the agent launches opens a window on the operator's screen and, if it has no
+# exit of its own, blocks the step until somebody closes it by hand. Run
+# r_21c46b3f3730, item i_f1bd31daf757 (2026-12-06): PREPARE ran a game binary
+# with a report flag and no frame limit, once per seed; each wrote its report
+# in seconds and then sat in a window, one for ten minutes, until the operator
+# closed it. With neither variable the same launch fails at once with "no
+# display", which is an error an agent can read and act on, where a window on
+# a locked screen is not. A command that needs a display brings its own
+# (``xvfb-run`` sets ``DISPLAY`` for its child), and an unattended run is the
+# case this harness exists for.
+ENV_BLOCKLIST = ("SSH_AUTH_SOCK", "DISPLAY", "WAYLAND_DISPLAY")
 
 # The worktree-relative secrets both doors close over: ``sandboxed_argv``
 # shadow-mounts each one over ``/dev/null`` for shell commands, and the
@@ -117,23 +135,46 @@ def delegate_env(base: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
-@lru_cache(maxsize=1)
-def sandbox_available() -> bool:
-    """Probe once per process: can this kernel build the userns sandbox?
+# The two ways this module knows to get a private mount namespace without
+# privilege, in the order they are tried. ``unshare`` is the original and is
+# preferred wherever it works, so a machine it worked on is unchanged.
+# ``bwrap`` is the fallback for a kernel that allows an unprivileged user
+# namespace but strips its capabilities, which is what Ubuntu does from 23.10
+# with ``kernel.apparmor_restrict_unprivileged_userns=1``: the namespace is
+# created, then the write to ``/proc/self/uid_map`` is refused (measured on
+# Ubuntu 26.04, Linux 7.0: ``unshare: write failed /proc/self/uid_map:
+# Operation not permitted``, exit 1, while ``unshare --user true`` exits 0).
+# The distribution ships an AppArmor profile that exempts ``/usr/bin/bwrap``
+# from that restriction, so bubblewrap can still bind-mount there.
+_SANDBOX_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("unshare", ("unshare", "--user", "--map-root-user", "--mount", "true")),
+    ("bwrap", ("bwrap", "--dev-bind", "/", "/", "true")),
+)
 
-    Long-form flags on purpose — short ``unshare`` flags vary across
-    util-linux versions. The probe result, not any cached belief about the
-    machine, decides whether commands run sandboxed.
+
+@lru_cache(maxsize=1)
+def sandbox_mechanism() -> str | None:
+    """Probe once per process: which sandbox can this kernel build, if any?
+
+    ``'unshare'``, ``'bwrap'`` or ``None``. Long-form flags on purpose: short
+    ``unshare`` flags vary across util-linux versions. The probe result, not
+    any cached belief about the machine, decides whether commands run
+    sandboxed, and each probe runs the mechanism itself instead of reading a
+    sysctl, because the sysctl is one of several things that can refuse.
     """
-    try:
-        proc = subprocess.run(
-            ["unshare", "--user", "--map-root-user", "--mount", "true"],
-            capture_output=True,
-            timeout=10,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return proc.returncode == 0
+    for name, argv in _SANDBOX_PROBES:
+        try:
+            proc = subprocess.run(list(argv), capture_output=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode == 0:
+            return name
+    return None
+
+
+def sandbox_available() -> bool:
+    """Can this kernel build the sandbox, by either mechanism?"""
+    return sandbox_mechanism() is not None
 
 
 def masked_paths(root: str | Path) -> tuple[Path, ...]:
@@ -180,6 +221,8 @@ def sandboxed_argv(
     the masks are unchanged.
     """
     root = Path(root).resolve()
+    if sandbox_mechanism() == "bwrap":
+        return _bwrap_argv(command, root, shell=shell)
     setup = ""
     for secret in masked_paths(root):
         quoted = shlex.quote(str(secret))
@@ -189,6 +232,50 @@ def sandboxed_argv(
         f" exec {shlex.quote(shell)} -c {shlex.quote(command)}"
     )
     return ["unshare", "--user", "--map-root-user", "--mount", "sh", "-c", setup]
+
+
+def _bwrap_argv(command: str, root: Path, *, shell: str) -> list[str]:
+    """`sandboxed_argv` on the bubblewrap arm: the same masks, another tool.
+
+    ``--dev-bind / /`` keeps the whole filesystem as it is, writable, which is
+    what the ``unshare`` arm gives; the only thing that differs inside is the
+    masks. They are ``--dev-bind`` too and that is load-bearing: a plain
+    ``--bind`` mounts ``/dev/null`` nodev, so a read of the mask fails with
+    EACCES, and the property this door has is that the read *succeeds* and is
+    empty (measured: ``--bind`` gives ``cat: .env: Permission denied``,
+    ``--dev-bind`` gives exit 0, no output, and a write that leaves the real
+    file intact). Fail-closed like the ``&&`` chain: bwrap exits non-zero
+    without running the command if a bind cannot be made.
+
+    Three differences from the ``unshare`` arm, none hidden. The command runs
+    as the operator's own uid, not as a mapped root. Which secrets exist is
+    decided here, in the harness, an instant before the command starts, where
+    the other arm tests inside the namespace. And bwrap stays alive as the
+    command's parent where ``unshare`` is replaced by it, so killing the
+    wrapper does not kill the command: ``--die-with-parent`` is passed, but on
+    the kernels this arm exists for it was measured not to work (the AppArmor
+    profile change at exec clears the parent-death signal, by inference), so
+    `sandbox_needs_group_kill` tells the caller to kill the process group.
+    """
+    argv = ["bwrap", "--dev-bind", "/", "/"]
+    for secret in masked_paths(root):
+        if secret.exists():
+            argv += ["--dev-bind", "/dev/null", str(secret)]
+    # The same two shells as the other arm, for the same reason: the inner one
+    # is the caller's, and a shell that does not exist is the outer ``sh``'s
+    # exit 127 on both arms, where bwrap's own failed exec would be exit 1.
+    inner = f"exec {shlex.quote(shell)} -c {shlex.quote(command)}"
+    return [*argv, "--die-with-parent", "--chdir", str(root), "--", "sh", "-c", inner]
+
+
+def sandbox_needs_group_kill() -> bool:
+    """Whether a timed-out sandboxed command outlives a kill of its wrapper.
+
+    True on the bwrap arm only (see `_bwrap_argv`). The caller that enforces a
+    timeout must then start the wrapper in its own process group and signal
+    the group; `verify._run_shell` is that caller.
+    """
+    return sandbox_mechanism() == "bwrap"
 
 
 def _is_harness_worktree(root: str | Path, entry: Path) -> bool:

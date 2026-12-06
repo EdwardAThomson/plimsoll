@@ -984,6 +984,45 @@ process reading the event stream and the queue, alerting on:
 matters most and the one usually forgotten. Every other alert requires the run
 to be alive enough to emit something.
 
+> **Amendment, 2026-12-06 (schema v31; inside a step).** The set above gains
+> `QUIET` and `STOPPED`, and the reason is the phrase "the expected step time"
+> in the paragraph it follows. On the delegate route a step is a whole agent
+> session (§16) and there is no expected time for one: the steps run
+> `r_21c46b3f3730` finished took between 15 s and 1838 s. The harness
+> answered that with a wall clock, `DELEGATE_STEP_TIMEOUT_S` at 3600 s, and
+> on 2026-12-06 it killed two steps that were working, recorded them as
+> `EXECUTE finished`, and lost their usage; while a third step sat fifteen
+> minutes inside one foreground command, at 40% CPU, and nothing fired,
+> because a busy wedge and a busy worker look the same to anything that
+> watches a clock or a process tree.
+>
+> So a delegate step is now supervised by its own output
+> (`plimsoll/supervise.py`, which holds every threshold and the evidence for
+> each). Two signals raise `step.quiet`, which the watcher delivers as
+> `QUIET`, and **leave the step running**: no stream event for 300 s with no
+> tool call in flight, and one tool call in flight for 600 s. The second is
+> read off the stream, so it does not care how busy the tree is. The step is
+> stopped only after 3600 s with no progress whatever, or at a 14400 s
+> wall-clock backstop, and then the record says so: `step.stopped`,
+> `STOPPED`, and a `stopped` key on every transition the attempt goes on to
+> make (`SCHEMA.md` §3). `QUIET` is the alert that arrives while there is
+> still something to look at, which is what the paragraph above asks of
+> `SILENT` and what `SILENT` cannot do from outside a step.
+>
+> `SILENT` itself is unchanged and is still the run-level signal. Its TTL on
+> the delegate route is still derived from the longest step that can be
+> legitimately running, which is now the backstop.
+
+**The agent's progress note** (2026-12-06, `plimsoll/notes.py`). A delegate is
+asked to keep a short running note per item (what is done, what it is doing,
+what it is blocked on), under the state directory where no commit and no check
+can see it. `progress` shows the latest one for each item in flight, with its
+age; it survives a stopped step; and the next attempt of the same item is
+handed it. **It is evidence of nothing.** No note moves an item's state, a
+note that says "done" beside a failing verify is a failed item, and both
+readers are told so where they meet it. This is P1 applied to one more thing a
+model can say.
+
 **Three failure modes, all observed, all designed against:**
 
 1. **The watcher dies and its silence reads as all-clear.** So the watcher
@@ -1585,6 +1624,43 @@ from this spec — they describe `LoopExecutor`, and they return with an API key
 Receipts, the item queue, sticky blocks, the failure counter, per-item commits,
 `progress`, the event stream, the watcher, lifecycle, detached operation,
 INTERPRET and PLAN are all harness-side and unaffected.
+
+> **Amendment, 2026-12-06 (what the harness keeps over a delegated step).**
+> The table above is what is conceded, and until this date one more thing was
+> conceded without being listed: any view of a step while it ran. The step
+> was one `claude -p --output-format json` process, opaque until it exited,
+> bounded by a wall clock. It is now run with `--output-format stream-json`
+> and read as it goes (`plimsoll/supervise.py`; what the stream carries was
+> measured and is in `notes/claude-stream-json-spike-2026-12-06.md`). Three
+> things come back to the harness side of the seam, and none of them is the
+> tool loop, which stays Claude's:
+>
+> - **Liveness.** The time of the last stream event and the tool call in
+>   flight, from which a quiet or wedged step is alerted on and, much later,
+>   stopped (§7's amendment of this date). The per-step bounds in the table
+>   stay conceded; this is not a call budget, it is a pulse.
+> - **Usage that survives a stop.** Per-message usage is on the stream, so a
+>   step that is cut off records what it had spent, marked partial, where the
+>   json report recorded nothing.
+> - **The step's processes.** When a step ends, by any road, every process it
+>   started is killed before the verify runs (`supervise.reap_tree`). The CLI
+>   puts each tool command in a session of its own, so this is done by tree
+>   membership sampled while the step ran, and its limits are stated there.
+>
+> What a stop means for the item is decided by P1, the paragraph below, and
+> not by this amendment: the verify runs against whatever the stopped step
+> left, and its answer stands. A stopped step that had finished the work
+> ticks, with `stopped` on the record; one that had not fails and is retried
+> from the last commit, told that its predecessor was cut off and handed its
+> progress note. The session is continued within an attempt (a stopped
+> PREPARE's session is the one EXECUTE resumes) and never across attempts;
+> `LATER.md` holds the design for that and what it would cost.
+>
+> The delegate's step prompt also gains two instructions it did not have
+> (`payload.StepPayload._commands_block`, `_progress_note_block`): every
+> command must be able to end by itself, and keep a progress note. Both are
+> prompts and prompts are not guarantees; the three bullets above are what
+> does not depend on them.
 
 **P1 is untouched and matters more.** The harness runs every `verify` itself,
 outside the delegate, binding the result to a tree SHA with a negative control.

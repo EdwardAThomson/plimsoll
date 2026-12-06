@@ -1168,3 +1168,208 @@ share one predicate rather than two lists that drifted apart once already.
 > move: an item that really strayed is still reported, and reported alone.
 > Re-measured on `r_43aca2c63ab3`, which raised five of these and every one of
 > them was `DEVLOG.md` by itself, not the one this entry recorded.
+
+## A delegate step killed at its timeout reports no usage, and nothing says it was killed
+
+Found 2026-12-06 in run `r_21c46b3f3730` (delegate route, `opus`), item
+`i_0b0fb45de95e`. `events.jsonl` seq 40 is PREPARE's `step.model` at
+`09:00:09.534Z`; seq 42 is EXECUTE's at `10:00:09.663Z` with
+`model_served: null`, 0 tokens and no cost. 3600.13 s apart, and
+`executor.DELEGATE_STEP_TIMEOUT_S` is 3600. The next item's EXECUTE ran 16
+minutes and recorded normally (seq 82, 9,013,106 input tokens, 4.16 USD), so
+the transport is sound and the timeout arm is the difference:
+`footprint.run_watched` kills the CLI, `DelegateExecutor._failure` returns
+`usages=()`, and `--output-format json` prints its single report only at
+exit. `attempt.ended` then reported 1.6356 USD, which is PREPARE plus COMMIT.
+That the arm taken was the timeout is inferred from the timing; the failure
+text went into COMMIT's carry and is in no event.
+
+Closed the same day, in part: the record no longer says zero. `step.model`
+and the attempt row write NULL tokens where nothing was reported
+(`attempt._reported_tokens`, `docs/SCHEMA.md` §3's amendment of this date,
+`tests/test_delegate_executor.py -k "killed or reported_nothing"`: 2 failed
+before, 2 passed after).
+
+Still open, three things:
+
+- **The usage is lost.** Recovering it needs the CLI to report as it goes:
+  `--output-format stream-json --verbose` emits a usage block per assistant
+  message and ends with the same `result` object, so a killed session would
+  leave a partial stream to sum. Not done here because it changes the
+  transport of every delegate step and nothing in this change ran the real
+  CLI to check the stream's shape. The sum would be a floor, with no cost.
+- **Nothing in the stream says the step was killed.** The item moved to
+  `verifying` with reason `EXECUTE finished`, its verifies passed against what
+  the killed session had already written, and it was ticked. That is §16's
+  "failure is an answer" working as written, but a watcher cannot tell a
+  step that finished from one that was cut off at the hour.
+- **Whether an hour is the right line.** The constant's comment calls it the
+  "something is wedged" line. This step was working, not wedged.
+
+> **Closed 2026-12-06, later the same day, all three.** The delegate step now
+> runs with `--output-format stream-json` and is read as it goes
+> (`plimsoll/supervise.py`). What the stream carries was measured first, by
+> running the real CLI eight times: `notes/claude-stream-json-spike-2026-12-06.md`.
+>
+> - *The usage.* Kept per message from the stream, so a stopped step records
+>   what it had spent, marked `usage_partial` on `step.model` (`SCHEMA.md` §3,
+>   schema v31). With `--include-partial-messages` the per-message sum equals
+>   the CLI's own total for every message that completed (spike capture s3:
+>   89 + 45 = 134). No cost: the CLI prices only in its closing report.
+> - *Saying so.* `step.stopped`, a `STOPPED` alert, and a `stopped` key on the
+>   item's `verifying`, `done` and `failed` edges; the `verifying` reason
+>   reads `EXECUTE stopped by the harness (...)`.
+> - *The line.* There is no longer one line. A quiet stream or one long tool
+>   call alerts (`step.quiet`, `QUIET`) at 300 s and 600 s and leaves the step
+>   running; the step is stopped at 3600 s of no progress at all, or at a
+>   14400 s backstop. `supervise.py` gives the reason for each number.
+>
+> `tests/test_step_supervision.py` (35 tests) and `tests/test_progress_notes.py`
+> (16): `.venv/bin/python -m pytest -q tests/test_step_supervision.py
+> tests/test_progress_notes.py` gives 51 passed. With `supervise.reap_tree`
+> replaced by a no-op, the four tests about a step's leftover processes fail
+> (`-k "left_running or was_running or orphaned or outside_the_tree"`: 4
+> failed), which is the control that they test the kill and not the fake.
+> Two of the behaviours were also run against the tree as it stood before:
+> a two-test file using only `loop.run_item` and `DelegateExecutor(claude_bin,
+> timeout)`, with `PYTHONPATH` at an extract of `git archive HEAD plimsoll`
+> and then at this tree. Before, a step the harness cut off was recorded as
+> `EXECUTE finished` and a process a step left running was alive when its
+> verify ran (2 failed); after, 2 passed. That file was a scratch file and is
+> not in the tree; `test_step_supervision.py` holds the same two claims
+> against the new API.
+> And one real step went through the new transport end to end (haiku, a
+> scratch directory): the result, usage and session were parsed, a `tool_call`
+> alert fired at a 3 s test threshold during an 8 s command and the step was
+> left to finish, and the agent wrote its note at the path it was given, where
+> `git status` did not see it.
+
+## Delegate step supervision: what was left out, and one thing found
+
+Added 2026-12-06 with the change above. Each of these was seen while building
+it and none is closed.
+
+### Continuing a stopped step's session on the next attempt
+
+Within an attempt it is done: the session id is on the stream's first line, so
+a stopped PREPARE's session is the one EXECUTE resumes
+(`DelegateExecutor._stopped`). Across attempts it is not, and the retry of an
+item whose EXECUTE was stopped starts a fresh session in a fresh worktree,
+with the stopped attempt's progress note and a sentence saying its predecessor
+was cut off. The CLI side is feasible, measured: the spike SIGKILLed a session
+mid tool call and `--resume <id>` answered with its whole history, including
+that the call never returned (capture s7). What it would take on the harness
+side, and why it was not done in the same pass:
+
+1. **The tree has to survive with the session.** A resumed transcript refers
+   to files the session wrote. `repo.open_work_tree` is per attempt by
+   decision (its docstring gives the reason), and a retry after a recorded
+   failure resets to the last commit (`loop.run_item`). The route that already
+   exists is §4's: a transport-exhausted abandon lands its partial work in the
+   run root uncommitted and the next attempt is seeded from it. A stop would
+   join that route, as a release and not a failure, which is the honest
+   classification anyway (nothing judged the work).
+2. **That route does not exist in a parallel batch**, on purpose: unverified
+   half-work in the run root is swept into the next sibling's commit. So in a
+   batch a stopped item would still restart, as a transport abandon does.
+3. **The breaker.** A release consumes no attempt, so an item that is stopped
+   every time would be released forever. It needs its own bound (stops per
+   item), and at that bound the park is sticky and for an operator.
+4. **The verify would stop running on stopped work**, which is a behaviour
+   change with a cost: today a stopped step that had in fact finished ticks.
+   Verify first, and release only if it fails, keeps that.
+5. **PREPARE has to be skipped or told.** The executor drops the session at
+   PREPARE by rule (SPEC.md §16, per-item freshness). Continuing means the
+   next attempt's first step resumes instead, so `step_tools.CONTINUES_SESSION`
+   stops being a fact about a step and becomes a fact about a step and how the
+   last attempt ended.
+6. **Cost.** A resume re-reads the transcript. `step_tools.CONTINUES_SESSION`
+   records what that cost COMMIT (37% of a run's bill), and the session being
+   resumed here is by construction a long one. It is the right trade only if
+   redoing the work costs more, which is likely for an hour-long step and has
+   not been measured.
+
+Until then the progress note is the continuity, and it is the cheap kind.
+
+### A non-zero exit still records no usage
+
+`tests/test_delegate_executor.py::test_nonzero_exit_is_a_failure_result` pins
+`usages == ()` for a CLI that prints a report and exits 3, and that pin was
+held. The stream now has the usage in hand on that arm exactly as it does on a
+stop, so a CLI that crashes an hour in loses its usage for a reason that is
+now only the test. One line in `DelegateExecutor.run_step` and one assertion.
+
+### The step's text is the last result, which may not be the agent's note
+
+A session that leaves a background job running prints a result, stays alive
+until the job ends, is woken, and prints another (spike capture s4). The json
+format printed the last one and the stream transport keeps that, so nothing
+changed. But the last one is then a remark about the job ("The background
+command finished with exit code 0") and the first is the note the step was
+asked for, and that text is what EXECUTE hands to COMMIT. The step prompt now
+says to leave nothing running, which makes this rarer and does not remove it.
+
+The same capture is why token counts changed for such a session: each
+result's `usage` covers the turns since the previous one, so the json
+transport reported 24 of 182 output tokens there. The stream transport sums
+them. A step with one result, which is nearly all of them, is unaffected.
+
+### A cgroup per step would close the gap in the cleanup
+
+`supervise.reap_tree` kills what the sampler saw under the step's root, by pid
+and start time. A process that double-forks away and exits its parent between
+two looks of the sampler (`footprint.SAMPLE_INTERVAL_S`, 1 s) was never seen
+and is not killed. A cgroup holds its members whatever they do to their
+parentage. `systemd-run --user --scope` would give one per step where a user
+systemd is running; it was not tried, and the harness runs on machines where
+it is not there.
+
+### The claim TTL is now four hours
+
+`lifecycle.DELEGATE_CLAIM_TTL_S` and `progress.DELEGATE_HEARTBEAT_TTL_S` are
+derived from `DELEGATE_STEP_TIMEOUT_S`, which became the 14400 s backstop. A
+loop that dies mid-step therefore takes that long to be called dead by the
+heartbeat alone (the pid check in `progress.loop_liveness` is much faster and
+is unaffected). The supervisor sees the step's stream every second and could
+beat the claim and the loop's heartbeat from it, after which both TTLs could
+come down to minutes. Not done: it changes what a heartbeat means and deserves
+its own change.
+
+### The Codex route is not supervised this way
+
+`codex_backend.CodexExecutor` still runs its step under a wall-clock timeout
+and is not asked to keep a note or bound its commands. Everything here hangs
+off `DelegateExecutor`; nothing was run against `codex exec` to see what its
+stream carries.
+
+## The bubblewrap sandbox arm, and what it does not match
+
+Added 2026-12-06. On Ubuntu 26.04 (Linux 7.0.0-44) the probe
+`unshare --user --map-root-user --mount true` exits 1 with `unshare: write
+failed /proc/self/uid_map: Operation not permitted`, while `unshare --user
+true` exits 0: `kernel.apparmor_restrict_unprivileged_userns` is 1, so the
+namespace is created under the `unprivileged_userns` AppArmor profile, which
+denies every capability. The setuid `newuidmap` route gets the map written
+and then fails at the mount (`cannot change root filesystem propagation:
+Permission denied`). `/usr/bin/bwrap` has its own profile and works, so
+`safety.sandbox_mechanism` falls back to it and the run is sandboxed on this
+machine without any system setting changing.
+
+What the arm does not match, each measured:
+
+- A command inside it cannot start a second bubblewrap (`bwrap: No
+  permissions to create a new namespace`, exit 1). A verify that drives
+  something sandboxed with bwrap (flatpak, some browser test rigs) would fail
+  there and pass unsandboxed. There is no flag to turn the sandbox off.
+- `--die-with-parent` does not kill the command when bwrap is killed, so the
+  timeout kills the process group (`verify._run_in_group`). A command that
+  leaves the group (`timeout(1)`, `setsid`) survives it, as it survives the
+  kill on the other two arms.
+- Which secrets exist is decided in the harness before the command starts,
+  not inside the namespace.
+
+The system setting that makes the `unshare` arm work instead, not applied:
+`sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0` (machine wide,
+and it removes the restriction for every program). An AppArmor profile
+granting `userns` to `/usr/bin/unshare` alone would be narrower; that one is
+untested here.

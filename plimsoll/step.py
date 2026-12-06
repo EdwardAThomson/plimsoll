@@ -60,6 +60,28 @@ class LadderRecord:
 
 
 @dataclass(frozen=True)
+class StepStop:
+    """A step the harness ended from outside, and why (`plimsoll/supervise.py`).
+
+    Carried on the `StepResult` so the one method every result passes through
+    (`attempt.ItemAttempt.step_done`) can say so in the record. Before this
+    existed a step killed at its timeout was indistinguishable from one that
+    finished: run ``r_21c46b3f3730`` ticked two items on steps that had been
+    killed mid-work, under the reason ``EXECUTE finished``.
+
+    ``kind`` is ``'no_progress'``, ``'tool_call'`` or ``'backstop'``;
+    ``reason`` is the sentence an operator reads. ``tool`` is the call that was
+    in flight, as ``{name, input}``, when there was one.
+    """
+
+    kind: str
+    reason: str
+    quiet_s: int = 0
+    elapsed_s: int = 0
+    tool: dict | None = None
+
+
+@dataclass(frozen=True)
 class StepResult:
     text: str
     tool_calls: int  # calls charged to the cap — garbage counts too (#14)
@@ -94,6 +116,14 @@ class StepResult:
     # report, and conflating that with a zero-byte worker is how a measured
     # reservation could quietly become a measurement of the wrong thing.
     footprint: Footprint | None = None
+    # Set when the harness ended this step from outside. None is a step that
+    # ran to its own end, whatever that end was. ``text`` is then the
+    # harness's account of the stop, not anything the agent said, and
+    # ``usages`` holds what the stream had shown, marked ``partial``.
+    stopped: StepStop | None = None
+    # How many processes the step had left running when it ended, which the
+    # harness killed before returning this result (`supervise.reap_tree`).
+    reaped: int = 0
 
 
 # The user-role splice that stands in for a condensed span. A marker, not a

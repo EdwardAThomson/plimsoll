@@ -26,6 +26,19 @@ operator read it at 11:00 because no alert kind matched. ``SILENT`` would
 have fired eventually, on the accident of the heartbeat stopping and only
 after a TTL, which is the right answer by the wrong route.
 
+``QUIET`` and ``STOPPED`` (2026-12-06, schema v31) are the two alerts about
+the inside of a step, which until then the stream could not see at all:
+between two step boundaries it carried a heartbeat and nothing else, so a step
+wedged on one command for fifteen minutes and a step working normally for
+fifty looked the same from here. ``QUIET`` is ``step.quiet``: a running
+delegate step whose stream has gone silent, or which has been inside one tool
+call too long (`plimsoll/supervise.py` holds both thresholds). The step is
+still running when it fires, which is the point: it is the alert that lets an
+operator look before the harness has to act. ``STOPPED`` is ``step.stopped``:
+the harness did act. Both are raised once per event and not once per item,
+because a second quiet stretch in the same item is new information and the
+first alert's key would swallow it (`_key`).
+
 There is deliberately no standing alert for ``blocked(dependency)``, and
 SPEC.md §7's alert set (``BLOCKED(sticky)``) still says what it means. A
 dependency block is the recoverable class: `queue.promote_ready` clears it as
@@ -106,6 +119,8 @@ ALERT_KINDS = (
     "ENDED",
     "SILENT",
     "UNREADABLE",
+    "QUIET",
+    "STOPPED",
 )
 
 WATCHER_FILENAME = "watcher.jsonl"
@@ -156,6 +171,34 @@ def _alert(
         "detail": detail,
         "data": data,
     }
+
+
+def _key(alert: dict) -> tuple:
+    """What makes two alerts the same alert, for raising each one once.
+
+    Kind, run and item, which is what it always was, plus the ``seq`` of the
+    event behind it for the kinds that carry one. Only ``QUIET`` and
+    ``STOPPED`` do. The others are standing conditions and one alert per item
+    is right for them; those two are occurrences, and an item whose EXECUTE
+    goes quiet after its PREPARE already did is not repeating itself.
+    """
+    return (alert["kind"], alert["run_id"], alert["item_id"], alert.get("seq"))
+
+
+def _quiet_detail(item_id: str | None, data: dict) -> str:
+    """One line an operator can act on, from the parsed ``step.quiet`` fields."""
+    step = data.get("step")
+    if data.get("signal") == "tool_call":
+        tool = data.get("tool") or "a tool"
+        what = f" ({data['tool_input']})" if data.get("tool_input") else ""
+        return (
+            f"item {item_id} {step}: one {tool} call has been running for"
+            f" {data.get('tool_running_s')}s{what}. The step is still running"
+        )
+    return (
+        f"item {item_id} {step}: no stream event for {data.get('quiet_s')}s and"
+        " no tool call in flight. The step is still running"
+    )
 
 
 # --- scanning ---------------------------------------------------------------
@@ -229,6 +272,30 @@ def scan(
                 alerts.append(
                     _alert("STALL", rid, event["item_id"], "stall detected", data)
                 )
+            elif etype == "step.quiet":
+                # Not suppressed when the step later ends: by then the
+                # operator's chance to look has passed either way, and the
+                # alert is the record that there was one.
+                alert = _alert(
+                    "QUIET",
+                    rid,
+                    event["item_id"],
+                    _quiet_detail(event["item_id"], data),
+                    data,
+                )
+                alert["seq"] = event["seq"]
+                alerts.append(alert)
+            elif etype == "step.stopped":
+                alert = _alert(
+                    "STOPPED",
+                    rid,
+                    event["item_id"],
+                    f"item {event['item_id']} {data.get('step')} was stopped by"
+                    f" the harness: {data.get('reason', '')}",
+                    data,
+                )
+                alert["seq"] = event["seq"]
+                alerts.append(alert)
             elif etype == "blocked.raised" and data.get("block_kind") == "sticky":
                 sticky[event["item_id"]] = data
             elif etype == "blocked.cleared":
@@ -305,7 +372,7 @@ def scan(
     seen: set[tuple] = set()
     deduped: list[dict] = []
     for alert in alerts:
-        key = (alert["kind"], alert["run_id"], alert["item_id"])
+        key = _key(alert)
         if key not in seen:
             seen.add(key)
             deduped.append(alert)
@@ -512,12 +579,8 @@ def main(argv: list[str] | None = None) -> int:
         alerts = scan(
             args.root, run_id=args.run_id, now=now, silent_ttl_s=args.ttl_s
         )
-        fresh = [
-            a
-            for a in alerts
-            if (a["kind"], a["run_id"], a["item_id"]) not in delivered
-        ]
-        delivered.update((a["kind"], a["run_id"], a["item_id"]) for a in fresh)
+        fresh = [a for a in alerts if _key(a) not in delivered]
+        delivered.update(_key(a) for a in fresh)
         deliver(fresh, args.notify_cmd, alert_log=alert_log)
         if args.once or final or any(a["kind"] == "ENDED" for a in alerts):
             return 0

@@ -135,13 +135,20 @@ def test_usage_populated_from_json(tmp_path):
     assert call["stdin"] == _payload().render()
     # bypassPermissions is load-bearing: without it a headless -p run denies
     # every file edit (found by smoke_delegate, 1b-3).
+    # stream-json since 2026-12-06 (it was json): the one report the json
+    # format printed at exit is the stream's last ``result`` event, which is
+    # what this fake prints and what every assertion above was read from.
     assert call["argv"][:5] == [
         "-p",
         "--output-format",
-        "json",
+        "stream-json",
         "--permission-mode",
         "bypassPermissions",
     ]
+    # Print mode refuses stream-json without --verbose, and without partial
+    # messages a message's final token count never reaches the stream.
+    assert "--verbose" in call["argv"]
+    assert "--include-partial-messages" in call["argv"]
 
 
 # --- the env walls ----------------------------------------------------------
@@ -301,3 +308,88 @@ def test_timeout_parks_the_item_not_a_raise(repo, db, tmp_path):
     ).fetchone()
     assert outcome == "failed"
     assert "verify failed (1): test -f out.txt" in error
+
+
+# --- a killed step reports nothing, and the record says nothing, not zero ----
+
+
+def _step_models(conn: sqlite3.Connection) -> dict[str, dict]:
+    rows = conn.execute(
+        "SELECT data FROM event WHERE type = 'step.model' ORDER BY seq"
+    ).fetchall()
+    return {d["step"]: d for d in (json.loads(r[0]) for r in rows)}
+
+
+def test_a_killed_execute_records_unreported_usage_not_zero(repo, db, tmp_path):
+    """Run r_21c46b3f3730, item i_0b0fb45de95e: PREPARE reported, EXECUTE ran
+    into `DELEGATE_STEP_TIMEOUT_S` and was killed. `--output-format json`
+    prints its one report at exit, so a killed session reports nothing, and the
+    step was written down as 0 input and 0 output tokens: an hour of work
+    recorded as a measurement of none. Unreported is NULL (SCHEMA.md §3).
+
+    The fake reports on a fresh session and hangs on ``--resume``, which is
+    EXECUTE and only EXECUTE.
+    """
+    conn, path = db
+    _mk_item(conn)
+    script = tmp_path / "claude-hangs-on-resume"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys, time\n"
+        "sys.stdin.read()\n"
+        "if '--resume' in sys.argv:\n"
+        "    time.sleep(30)\n"
+        f"print(json.dumps({REPORT!r}))\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+
+    loop.run_item(
+        conn,
+        path,
+        ITEM,
+        backend=None,
+        root=repo,
+        now=NOW,
+        executor=DelegateExecutor(claude_bin=str(script), timeout=2.0),
+    )
+
+    steps = _step_models(conn)
+    # The control: the step that did report is recorded as it always was.
+    assert steps["PREPARE"]["input_tokens"] == 150
+    assert steps["PREPARE"]["output_tokens"] == 40
+    assert steps["PREPARE"]["cost_usd"] == 0.25
+    execute = steps["EXECUTE"]
+    assert execute["model_served"] is None
+    assert execute["cost_usd"] is None
+    assert execute["input_tokens"] is None
+    assert execute["output_tokens"] is None
+    # The attempt's totals are what was reported: a floor, and not NULL.
+    assert conn.execute(
+        "SELECT input_tokens, output_tokens, cost_usd FROM attempt"
+        " WHERE item_id = ?",
+        (ITEM,),
+    ).fetchone() == (150, 40, 0.25)
+
+
+def test_an_attempt_that_reported_nothing_records_null_tokens(repo, db, tmp_path):
+    """Every step killed: the attempt row holds NULL, as its cost always did."""
+    conn, path = db
+    _mk_item(conn)
+    script, _ = _fake_claude(tmp_path, REPORT, sleep_s=30.0)
+
+    loop.run_item(
+        conn,
+        path,
+        ITEM,
+        backend=None,
+        root=repo,
+        now=NOW,
+        executor=DelegateExecutor(claude_bin=str(script), timeout=0.5),
+    )
+
+    assert conn.execute(
+        "SELECT input_tokens, output_tokens, cost_usd FROM attempt"
+        " WHERE item_id = ?",
+        (ITEM,),
+    ).fetchone() == (None, None, None)
