@@ -523,4 +523,7 @@ class DelegateExecutor:
             step=step,
             footprint=watched,
             reaped=reaped,
+            # A fact beside the sentence in ``text`` (`step.StepResult.failed`):
+            # this step produced no answer of its own.
+            failed=True,
         )

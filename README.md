@@ -9,7 +9,7 @@ band, rather than continuing to look busy.
 
 Its last unattended run took one sentence and returned a working web
 application in 24 minutes: 6 of 6 items, no retries, its own test suite green
-and the result checked by hand. 1,698 tests, and every claim in the documents
+and the result checked by hand. 1,758 tests, and every claim in the documents
 below carries the command and the exit status behind it.
 
 ## What's here
@@ -67,6 +67,8 @@ flowchart TD
     W --> B{"landing barrier<br/>ordinal order, one at a time"}
     B --> LA["land phase<br/>apply diff into the run root"]
     LA --> V["run the verifies"]
+    V -->|"failed, and the work had finished:<br/>once per attempt"| RP["REPAIR step<br/>fix the cause in the worktree,<br/>never the check"]
+    RP -->|"every verify again"| V
     V --> G{"receipt gate<br/>exit 0, tree sha matches,<br/>negative control failed"}
     G -->|refused| RT["retry, or park blocked"]
     G -->|ok| CG{"did anything else<br/>touch the tree?<br/>foreign commit,<br/>unaccounted write"}
@@ -87,6 +89,14 @@ Independent items run their work phases concurrently, each in its own worktree,
 and land one at a time in checklist order. The barrier is what keeps a receipt
 honest: nothing else touches the run root while an item's verify runs against
 it.
+
+When an item's work finished and one of its verifies then fails, the item is
+handed back once, with the failing command and what it printed, to fix the
+cause on the tree it already built. Every verify is then run again from the
+first, and only if that still fails is the attempt recorded as failed and the
+tree reset for a retry. `--max-repairs 0` turns this off. It is not taken after
+a step that was stopped or crashed, nor inside a parallel batch's landing
+(`plimsoll/repair.py`).
 
 The acceptance criteria are checked at three moments, and the three are not
 redundant. At emission, a criterion that cannot fail is sent back once and then

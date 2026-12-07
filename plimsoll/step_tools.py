@@ -63,6 +63,14 @@ STEP_TOOLS: dict[str, tuple[dict[str, Any], ...]] = {
     "PREPARE": (READ_FILE_TOOL,),
     "EXECUTE": (READ_FILE_TOOL, WRITE_FILE_TOOL),
     "COMMIT": (),
+    # EXECUTE's set, exactly, and through the same door: a repair edits the
+    # tree the work phase built (`plimsoll/repair.py`), so every refusal
+    # `_dispatch_tool` makes for EXECUTE (a masked secret, a write outside a
+    # parallel item's part directory, a path outside the worktree) is made for
+    # REPAIR by being the same code. It gets no tool EXECUTE lacks. Unlike
+    # COMMIT it runs before the verify that will be gated on, not after it,
+    # which is why it may write at all.
+    "REPAIR": (READ_FILE_TOOL, WRITE_FILE_TOOL),
 }
 
 # ``claude --help`` on the installed CLI (2.1.221):
@@ -207,7 +215,18 @@ def codex_sandbox_for(step: str) -> str:
 # EXECUTE's carry is a summary of PREPARE's plan rather than the plan; and
 # nothing measured says that hand-off is waste. Removing it would be a second,
 # larger change wearing this one's evidence.
-CONTINUES_SESSION: frozenset[str] = frozenset({"EXECUTE"})
+#
+# REPAIR joins it (2026-12-07), on EXECUTE's argument and with EXECUTE's
+# caveat. It is a work step of the same attempt in the same worktree, it runs
+# only when the session it continues finished by itself, and what it is being
+# asked to do is change work that session wrote: a fresh session would spend
+# its first minutes re-reading sixteen files to learn what the resumed one
+# already holds, which is the cost the step exists to avoid. That is reasoned,
+# not measured. No run has yet priced a resumed repair against a fresh one,
+# and the COMMIT measurement above is the standing reminder that a resume can
+# cost more than it saves; if a run shows that here, removing the word is the
+# whole change. Nothing crosses an attempt either way: PREPARE drops the id.
+CONTINUES_SESSION: frozenset[str] = frozenset({"EXECUTE", "REPAIR"})
 
 
 def session_to_resume(step: str, session_id: str | None) -> str | None:

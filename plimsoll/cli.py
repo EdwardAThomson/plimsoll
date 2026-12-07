@@ -251,6 +251,7 @@ def _insert_run_row(
     backend_id: str | None = None,
     model_tiers: str | None = None,
     max_parallel: int = 1,
+    max_repairs: int = bounds.DEFAULT_MAX_REPAIRS,
 ) -> None:
     """The run row at run start, `backend` and `executor` kept distinct.
 
@@ -290,13 +291,22 @@ def _insert_run_row(
     parallel came back serial. Recorded here, it is `resume`'s default; alone
     in the family it may still be overridden there, because it is an operator
     budget rather than part of what the run's numbers mean.
+
+    `max_repairs` (schema v32) is the seventh: how many repair steps one
+    attempt may take after a failed verify before the failure is recorded and
+    the tree reset (`plimsoll/repair.py`). Recorded because it changes what a
+    run's attempt counts and costs mean, and written explicitly even at the
+    default, because NULL is reserved for a run that predates the column and
+    reads back as none (`bounds.LEGACY_MAX_REPAIRS`).
     """
     with conn:
         conn.execute(
             "INSERT INTO run (id, prompt, mode, goal, disposition, backend,"
             " model, preset, executor, started_at, ceiling_unit, ceiling_value,"
-            " verify_shell, on_foreign_commit, model_tiers, max_parallel)"
-            " VALUES (?, ?, 'closed', '', 'create', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " verify_shell, on_foreign_commit, model_tiers, max_parallel,"
+            " max_repairs)"
+            " VALUES (?, ?, 'closed', '', 'create', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,"
+            " ?)",
             (
                 run_id,
                 prompt,
@@ -311,6 +321,7 @@ def _insert_run_row(
                 on_foreign_commit,
                 model_tiers,
                 max_parallel,
+                max_repairs,
             ),
         )
 
@@ -571,6 +582,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             backend_id=route.id,
             model_tiers=plan.to_json(),
             max_parallel=args.max_parallel,
+            max_repairs=args.max_repairs,
         )
 
         interp = interpret(
@@ -899,6 +911,27 @@ def _recorded_field(run, name: str, default=None):
         return default
 
 
+def _set_max_repairs(root: Path, run_id: str, value: int | None) -> int | None:
+    """Write ``run.max_repairs``; return what the row held before.
+
+    The raw column, NULL included, so `cmd_resume` can put back exactly what
+    was there: a run that predates schema v32 holds NULL, and restoring it as
+    0 would turn "never recorded" into "an operator said no".
+    """
+    conn = open_db(root)
+    try:
+        (previous,) = conn.execute(
+            "SELECT max_repairs FROM run WHERE id = ?", (run_id,)
+        ).fetchone()
+        with conn:
+            conn.execute(
+                "UPDATE run SET max_repairs = ? WHERE id = ?", (value, run_id)
+            )
+        return previous
+    finally:
+        conn.close()
+
+
 def cmd_resume(args: argparse.Namespace) -> int:
     """Restart a detached loop over an existing run's queue.
 
@@ -926,12 +959,31 @@ def cmd_resume(args: argparse.Namespace) -> int:
     explicit flag wins over the row. It is printed below because an operator
     resuming a run is owed the regime it will run under, exactly as they are
     already told its executor and model.
+
+    `--max-repairs` (schema v32) is the second flag of that kind, and unlike
+    `--max-parallel` it is **written to the row** when given, not passed to
+    the child: the loop reads `bounds.repair_limit` off the row for every
+    item, so the row has to be the one copy. It is offered here because the
+    alternative is worse. A run started before v32 recorded nothing and reads
+    back as no repairs, which is right as a default (a resume must not change
+    regime unasked) and would otherwise be permanent: the run most likely to
+    want a repair step is the long one already under way. An explicit flag is
+    the operator asking, and the regime is printed below either way. Every
+    repair is also its own record in the event stream (`repair` on
+    `item.state_changed`), so a run whose bound moved halfway can still be
+    read attempt by attempt.
     """
     root = Path(args.directory).expanduser().resolve()
     _require_state(root)
     conn = open_db(root)
     try:
         run = _latest_open_run(conn)
+        # The row's copy, read the way every other recorded setting is read
+        # here. NULL, and a row from a database predating schema v32, read
+        # back as none: that is how every such run has always run.
+        max_repairs = _recorded_field(
+            run, "max_repairs", bounds.LEGACY_MAX_REPAIRS
+        )
     finally:
         conn.close()
 
@@ -975,14 +1027,30 @@ def cmd_resume(args: argparse.Namespace) -> int:
         if args.max_parallel is not None
         else _recorded_field(run, "max_parallel", 1)
     )
-    pid = detached.start(
-        root,
-        run_id=run["id"],
-        backend="live" if executor_kind == "loop" else "faux",
-        model=model,
-        executor=executor_kind,
-        max_parallel=max_parallel,
-    )
+    # `--max-repairs`, written last: after every refusal above, so a resume
+    # that was never going to happen (an ended run, a live loop, a recorded
+    # shell this machine lacks) has not moved the run's recorded regime on
+    # its way to saying no. Before the child starts, because the child reads
+    # the row for its first item. And put back if the start itself fails, for
+    # the same reason: a setting changed by a command that did nothing is a
+    # change nobody asked for and nobody was told about.
+    asked = getattr(args, "max_repairs", None)
+    previous = _set_max_repairs(root, run["id"], asked) if asked is not None else None
+    try:
+        pid = detached.start(
+            root,
+            run_id=run["id"],
+            backend="live" if executor_kind == "loop" else "faux",
+            model=model,
+            executor=executor_kind,
+            max_parallel=max_parallel,
+        )
+    except BaseException:
+        if asked is not None:
+            _set_max_repairs(root, run["id"], previous)
+        raise
+    if asked is not None:
+        max_repairs = asked
     tier_note = (
         "  tiers=" + ",".join(f"{k}:{v}" for k, v in sorted(tiers.items()))
         if tiers
@@ -992,6 +1060,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
         f"resumed {run['id']}  route={route_id}  executor={executor_kind}"
         f"  model={model}{tier_note}"
         f"  max-parallel={max_parallel}"
+        f"  max-repairs={max_repairs}"
         f"  on-foreign-commit={_recorded_foreign_policy(run)}\n"
         f"detached, pid {pid}. Follow with: plimsoll progress {root}"
     )
@@ -1468,6 +1537,22 @@ def cmd_progress(args: argparse.Namespace) -> int:
     return progress.main([str(root)] + (["--full"] if args.full else []))
 
 
+def _non_negative_int(text: str) -> int:
+    """``--max-repairs``'s type: a whole number, zero allowed, nothing below it.
+
+    Refused at the parser rather than by the column's CHECK, so the operator
+    gets a usage error naming the flag and not an ``IntegrityError`` from a
+    database they did not know they were writing to.
+    """
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a whole number, got {text!r}") from None
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"must be 0 or more, got {value}")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="plimsoll")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1522,6 +1607,20 @@ def build_parser() -> argparse.ArgumentParser:
         " being billed at the same time. It is not the only bound: the machine"
         " is re-read at every dispatch and narrows the batch further when"
         " there is not memory for it, saying so on stderr when it does.",
+    )
+    run.add_argument(
+        "--max-repairs",
+        type=_non_negative_int,
+        default=bounds.DEFAULT_MAX_REPAIRS,
+        help="how many repair steps one attempt of an item may take after its"
+        f" verify fails (default {bounds.DEFAULT_MAX_REPAIRS}). When an item's"
+        " work finished and a verify command then failed, the model is handed"
+        " that failure and the tree it built, once, and the whole verify"
+        " sequence is run again; only if that still fails is the attempt"
+        " recorded as failed and the tree reset for a retry. 0 turns it off:"
+        " every failed verify resets, as before schema v32. Not taken after a"
+        " step that was stopped or crashed, a verify that hung or exited 2, or"
+        " inside a parallel build batch's landing. Recorded on the run row.",
     )
     # Named for the event, not for a temperament. `--foreign-commits strict`
     # was the obvious pair and `strict`/`lenient` invite exactly the reading
@@ -1624,6 +1723,16 @@ def build_parser() -> argparse.ArgumentParser:
         " A run recorded before the column existed stored nothing and resumes"
         " serial, as it always did. Pass the flag to override the recorded"
         " value either way, e.g. to retighten the ceiling on a busier machine",
+    )
+    res.add_argument(
+        "--max-repairs",
+        type=_non_negative_int,
+        default=None,
+        help="how many repair steps one attempt may take after a failed"
+        " verify, as on `run`. Inherited when omitted. A run recorded before"
+        " schema v32 stored nothing and resumes with none, as it always ran;"
+        " pass the flag to give such a run the repair step, or to change the"
+        " recorded value. The new value is written to the run row",
     )
     res.set_defaults(func=cmd_resume)
 

@@ -157,6 +157,40 @@ def harvest(
     return target
 
 
+def reopen(
+    root: str | Path, tree: str | Path, item_id: str, attempt_id: str
+) -> None:
+    """Put this attempt's archived note back where its step can append to it.
+
+    `harvest` runs when the work phase ends and removes the live file. A
+    repair step (`plimsoll/repair.py`) is the same attempt working again in
+    the same tree, so it continues the same note: without this it would start
+    an empty one, and the harvest that follows it would overwrite the account
+    of an hour's work with the account of a five-minute fix. A live file that
+    is already there is left alone, and so is an attempt that kept no note.
+    """
+    source = _archive_dir(root, item_id) / f"{attempt_id}.md"
+    target = live_path(tree, item_id)
+    if target.exists() or not source.exists():
+        return
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+    except OSError:
+        return
+
+
+def of_attempt(root: str | Path, item_id: str, attempt_id: str) -> str:
+    """One attempt's archived note, cut to what a prompt should carry.
+
+    ``""`` when that attempt left none. `prior` is the newest archived note
+    whichever attempt wrote it; this is the named attempt's, for the repair
+    step, which is handed the note of the attempt it belongs to.
+    """
+    note = _read(_archive_dir(root, item_id) / f"{attempt_id}.md", live=False)
+    return tail(note.text, NOTE_PAYLOAD_CHARS) if note is not None else ""
+
+
 def rescue(root: str | Path, item_id: str) -> Path | None:
     """Archive a note stranded in a worktree no attempt is using any more.
 

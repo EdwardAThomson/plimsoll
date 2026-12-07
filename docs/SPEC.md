@@ -411,6 +411,95 @@ of truth. It stays the operator's channel; the queue is the loop's.
 records its own failure. An item that failed three different ways is diagnostic;
 an item whose failure field was overwritten twice tells you nothing.
 
+> **Amendment, 2026-12-07 (the repair step; schema v32).** The diagram and the
+> table above stand and gain one edge: `verifying ──▶ running`, taken at most
+> `run.max_repairs` times per attempt (one, for a run started since v32) and
+> only for a **repair step**. Everything else on the page is as it was,
+> including what a failed attempt costs and what the retry after it starts
+> from.
+>
+> **What was wrong.** A failed `verify` had exactly one consequence whatever
+> had failed: the attempt was recorded, the tree was reset to the last commit
+> and the item was started again from nothing. Run `r_dfba67967637`, item
+> `i_6c033a203b4d`, is the bill: an hour of work, 843 lines across 16 files,
+> five verify commands passed, and the sixth failed one line of a self-test.
+> The whole tree was discarded and about an hour and eight dollars went on
+> rebuilding work that needed a small fix. §4 already has the sentence, written
+> about transport: *a retry that discards finished work is worse than no retry,
+> because it spends again to reach a state it already had.* `[Goose]`'s
+> `SuccessCheck::Shell` (§15) has the cheaper behaviour and always did: on a
+> failed check the agent is told and carries on.
+>
+> **What happens now.** When the work phase finished by itself and a verify
+> command then exits non-zero, the item goes back to `running` for one REPAIR
+> step. The step is handed the failing command and the tail of what it
+> printed, which commands passed and which were never reached, EXECUTE's
+> closing note and the attempt's progress note. It edits the tree the work
+> phase built. The item then returns to `verifying` and **the whole verify
+> sequence runs again from its first command**. A pass is an ordinary pass:
+> the receipt gate, COMMIT, the tick, one commit. A failure is the ordinary
+> recorded failure, with the reset and the retry it has always had.
+>
+> **Why the reset is still sound, and why this does not defeat it.** The spec
+> gives the reset two reasons and the repair is refused wherever either
+> applies. *"A half-finished item's tree is not a state the loop reasoned
+> about"* (claim expiry, below) is about work nobody finished: so no repair is
+> taken after a step the harness stopped, a step that crashed, a pause, or a
+> reclaim, and all of those reset exactly as before. And a failed attempt's
+> debris must not make a later verify pass spuriously: so a repair never ticks
+> anything by itself. What it earns is a second verify, and the tick is then
+> earned the only way one ever is, by receipts written after the repair against
+> the tree about to be committed. The first sequence's receipts stay on the
+> attempt as history (the paragraph above: recorded, not overwritten) and can
+> tick nothing (`SCHEMA.md` §1, amended the same day).
+>
+> **What it must not become** is a way to make a check pass without making the
+> work right, which is the obvious thing for a model to do when told which
+> check stands between it and a commit. The step is told not to weaken, skip
+> or delete the check. What does not depend on it agreeing: the verify
+> commands are frozen rows no step can edit; the one door in the freeze
+> (`amend-verify`) is shut for this step, and a repair during which the item's
+> verify set changed is refused; the full sequence runs, so a fix that breaks
+> an earlier check is caught by it; rule 2 below still compares assertion
+> counts against the previous receipt, which is now the pre-repair one, so
+> passing by running fewer tests halts the item; a repair that changed nothing
+> is not verified again, because the same commands over the same tree can only
+> pass by being flaky; and the files a repair touched are named in the event
+> stream.
+>
+> **What a repair leaves behind when it does not work.** The attempt is
+> recorded under the failed verify's own sentence, unchanged by the repair, so
+> `verify.suspect` still sees two attempts that failed one check as the same
+> failure. How the repair ended and what the step reported go on the `failed`
+> edge, and the retry's prompt carries them. That matters most for a repair
+> that changes nothing because it concludes the check is wrong: its note is
+> the diagnosis, and the retry is the session with the correction path.
+>
+> **Where it is not taken.** Exit 2 (rule 1 below: nothing was asserted). A
+> verify that hung, which the harness reports as 124 and which judged nothing.
+> Work that was cut off: a step the harness stopped, one that crashed, or one
+> the harness-owned loop autosubmitted at its tool-call or requery bound.
+> Any gate anomaly, which is a lying verify and not a defect in the work. And a
+> landing through a parallel build batch's barrier (`PARALLEL-BUILD.md`): a
+> model session inside the barrier would stall every sibling behind it, and
+> the item's worktree does not hold what its siblings landed, which may be the
+> very thing its verify failed on.
+>
+> **What it costs and how it is bounded.** One more model step in the attempt.
+> Its spend is the attempt's, the §5 item ceiling is checked after it as after
+> any step, and it opens no new attempt, so it uses none of the run's
+> iteration budget and no rung of the two-attempt ladder. On the delegate it
+> continues the work phase's session, under D14's concession in §4, which was
+> already per attempt; that choice is reasoned and not yet measured
+> (`step_tools.CONTINUES_SESSION`). `--max-repairs 0` turns the step off, and
+> a run recorded before v32 resumes without it unless `resume --max-repairs`
+> says otherwise.
+>
+> `review-gated` and the other presets are untouched: a repair happens inside
+> an item, before its commit, and the gate is at the item boundary.
+>
+> Code: `plimsoll/repair.py`, called from `loop._land_phase`.
+
 ### Surviving its own death — claim expiry
 
 A run you walk away from for three days will be killed by something: OOM, a
@@ -430,6 +519,13 @@ Adopt it:
 
 Without this a crash mid-item leaves an item claimed forever and a tree in an
 unreasoned state, which is worse than a crash that loses the item outright.
+
+> **Amendment, 2026-12-07.** The fourth bullet stands for every case it was
+> written about, and the repair step (the amendment above) is deliberately
+> not one of them: a repair is offered only to a tree whose work phase ran to
+> its own end, never to a reclaimed, paused, stopped or crashed one. A harness
+> killed *during* a repair leaves the item in `running` with a claim, so it is
+> reclaimed and reset by exactly this mechanism.
 Resume granularity stays per-item (§13 Q4); the claim is what makes per-item
 resume survive an unclean exit rather than only a clean one.
 
@@ -511,6 +607,12 @@ measurement rather than taste:
 | requeries per step | 3, then autosubmit | `[SWE-agent]` |
 | attempts per item | 2, then `BLOCKED.md` | fractal had no bound here |
 | iterations per run | `ceil(1.5 × items)` | fractal ran 28 for 24 items (1.17×) |
+
+> **Amendment, 2026-12-07.** One bound joins the table: **repair steps per
+> attempt, 1** (`bounds.DEFAULT_MAX_REPAIRS`, recorded per run as
+> `run.max_repairs`), from run `r_dfba67967637`. The four rows above are
+> unchanged by it: a repair is a step inside an attempt, so it is neither an
+> attempt nor an iteration.
 
 Cost caps are relative, per §5: `max_step_cost` trips at 4× the running median
 step, `max_item_cost` at 3× the running median item. Neither arms until 5

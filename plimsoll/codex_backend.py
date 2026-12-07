@@ -488,6 +488,8 @@ def _failure(reason: str, step: str) -> StepResult:
         transport_retries=0,
         usages=(),
         step=step,
+        # `step.StepResult.failed`: no answer of the step's own, as a fact.
+        failed=True,
     )
 
 

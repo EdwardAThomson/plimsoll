@@ -274,6 +274,7 @@ def run_verify(
     now: int,
     item_scope: Path | None = None,
     tidy: Callable[[], object] | None = None,
+    sequence: int = 0,
 ) -> tuple[str, int, receipts.VerifyWindow]:
     """Run the item's verify commands in order; stop at the first non-zero.
 
@@ -343,8 +344,18 @@ def run_verify(
     ``tidy`` runs here rather than the SHA being taken once at the end: a
     receipt that named a tree containing the harness's litter would be naming
     a tree the commit will never contain.
+
+    ``sequence`` is which verify sequence of the attempt this is: 0 for the
+    one every attempt runs, 1 and up for the one that follows a repair step
+    (`plimsoll/repair.py`). It is always the whole sequence, every live
+    command from the first, never only the command that failed; the number
+    exists so the second run's receipts get ids of their own
+    (`receipts.receipt_id`) and the first run's stay on record beside them.
+    The window says where it opened for the same reason
+    (`receipts.VerifyWindow.opened_after`).
     """
     shell = shell_for_run(conn, run_id)
+    opened_after = receipts.last_receipt_rowid(conn, item_id)
     rows = conn.execute(
         "SELECT id, command, timeout_s, negative_control, assertion_regex"
         " FROM verify_cmd WHERE item_id = ?"
@@ -401,6 +412,7 @@ def run_verify(
             # The output itself, not only its fingerprint. `output_sha256`
             # still covers the whole stream; this is the part a human reads.
             output=output,
+            sequence=sequence,
         )
         append_event(
             conn,
@@ -428,7 +440,9 @@ def run_verify(
     if tidy is not None:
         tidy()
     window = receipts.VerifyWindow(
-        attempt_id=attempt_id, closed_on=receipts.worktree_sha(root, item_scope)
+        attempt_id=attempt_id,
+        closed_on=receipts.worktree_sha(root, item_scope),
+        opened_after=opened_after,
     )
     return command, exit_code, window
 

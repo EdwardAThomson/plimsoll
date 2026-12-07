@@ -147,10 +147,33 @@ def parse_assertion_count(output: str, regex: str | None = None) -> int | None:
     )
 
 
-def receipt_id(verify_cmd_id: str, attempt_id: str) -> str:
-    """Mechanical ``r_<12 hex>``: one command runs at most once per attempt."""
-    digest = hashlib.sha256(f"{verify_cmd_id}:{attempt_id}:receipt".encode()).hexdigest()
+def receipt_id(verify_cmd_id: str, attempt_id: str, sequence: int = 0) -> str:
+    """Mechanical ``r_<12 hex>``: one command runs at most once per sequence.
+
+    An attempt runs the item's verify sequence once, and ``sequence`` is then
+    0 and the id is what it has always been. A repair step earns the attempt
+    one more sequence (`plimsoll/repair.py`), numbered from 1, and its
+    receipts need ids of their own: the failed sequence's receipts stay where
+    they are, because every execution is recorded and none is overwritten.
+    """
+    suffix = f":{sequence}" if sequence else ""
+    digest = hashlib.sha256(
+        f"{verify_cmd_id}:{attempt_id}:receipt{suffix}".encode()
+    ).hexdigest()
     return f"r_{digest[:12]}"
+
+
+def last_receipt_rowid(conn: sqlite3.Connection, item_id: str) -> int:
+    """The newest receipt this item holds, as a rowid; 0 when it holds none.
+
+    Read by `verify.run_verify` the instant before a verify sequence starts,
+    so a `VerifyWindow` can say which receipts were written inside it without
+    relying on there being one sequence per attempt.
+    """
+    (rowid,) = conn.execute(
+        "SELECT COALESCE(MAX(rowid), 0) FROM receipt WHERE item_id = ?", (item_id,)
+    ).fetchone()
+    return rowid
 
 
 OUTPUT_TAIL_CHARS = 8000
@@ -198,6 +221,7 @@ def write_receipt(
     negative_control_exit: int | None,
     ran_at: int,
     output: str = "",
+    sequence: int = 0,
 ) -> str:
     """Insert one receipt row; return its id.
 
@@ -206,7 +230,7 @@ def write_receipt(
     control. Staleness is a property of the *tree at gate time*, not of the
     row, so it cannot be judged here.
     """
-    rid = receipt_id(verify_cmd_id, attempt_id)
+    rid = receipt_id(verify_cmd_id, attempt_id, sequence)
     tail, truncated = output_tail(output)
     with conn:
         conn.execute(
@@ -257,10 +281,21 @@ class VerifyWindow:
     A window is the harness's answer to a question it can actually settle —
     *when* were my own commands running — in place of one it cannot: *what*
     kind of file is this. See `check_gate`.
+
+    ``opened_after`` (2026-12-07) is the newest receipt rowid the item held
+    when the window opened. "Exactly once per attempt" stopped being true
+    when a failed verify could be followed by a repair step and a second
+    sequence in the same attempt (`plimsoll/repair.py`), and the attempt id
+    then names two windows. The receipts of the failed one must not be able
+    to tick the tree the repair left, so the gate asks for receipts newer
+    than this as well as for the attempt. 0, the default, is every window
+    built before that and admits every receipt the attempt wrote, which is
+    what the attempt id alone used to mean.
     """
 
     attempt_id: str
     closed_on: str
+    opened_after: int = 0
 
 
 @dataclass(frozen=True)
@@ -351,21 +386,38 @@ def check_gate(
     for vid, command, control in commands:
         rows = conn.execute(
             "SELECT exit_code, tree_sha, assertion_count, negative_control_exit,"
-            " attempt_id FROM receipt WHERE verify_cmd_id = ?"
+            " attempt_id, rowid FROM receipt WHERE verify_cmd_id = ?"
             " ORDER BY ran_at DESC, rowid DESC LIMIT 2",
             (vid,),
         ).fetchall()
         if not rows:
             return GateVerdict("missing", f"no receipt for `{command}`")
-        exit_code, receipt_tree, count, control_exit, receipt_attempt = rows[0]
-        if len(rows) == 2:
-            previous_count = rows[1][2]
-            if count is not None and previous_count is not None and count < previous_count:
-                return GateVerdict(
-                    "drop",
-                    f"assertion count fell {previous_count} → {count} for"
-                    f" `{command}` — green over less ground is not green",
-                )
+        exit_code, receipt_tree, count, control_exit, receipt_attempt, rowid = rows[0]
+        # Two baselines, and the count may fall below neither. The receipt
+        # just before this one is what the rule has always read. Until an
+        # attempt could verify twice that was always an earlier attempt's;
+        # after a repair step (`plimsoll/repair.py`) it is this attempt's own
+        # pre-repair receipt, which is the right thing to hold a repair to
+        # and the wrong thing to stop at: an attempt that covered six
+        # assertions before its repair and six after has not dropped against
+        # itself and may still have dropped against the ten the last attempt
+        # covered. So the newest receipt from before this attempt is read as
+        # well. Where there was no repair the two are the same row.
+        baselines = [rows[1][2]] if len(rows) == 2 else []
+        earlier = conn.execute(
+            "SELECT assertion_count FROM receipt WHERE verify_cmd_id = ?"
+            " AND attempt_id <> ? ORDER BY ran_at DESC, rowid DESC LIMIT 1",
+            (vid, receipt_attempt),
+        ).fetchone()
+        if earlier is not None:
+            baselines.append(earlier[0])
+        known = [b for b in baselines if b is not None]
+        if count is not None and known and count < max(known):
+            return GateVerdict(
+                "drop",
+                f"assertion count fell {max(known)} → {count} for"
+                f" `{command}` — green over less ground is not green",
+            )
         if exit_code != 0:
             return GateVerdict("failed", f"latest receipt for `{command}` has exit {exit_code}")
         if control is not None and (control_exit is None or control_exit == 0):
@@ -390,6 +442,16 @@ def check_gate(
                 "stale",
                 f"latest receipt for `{command}` was earned by attempt"
                 f" {receipt_attempt}, not by this verify ({window.attempt_id})",
+            )
+        elif rowid <= window.opened_after:
+            # This attempt's, but from a sequence that closed before this one
+            # opened: the verify a repair step was run to fix. It attests to
+            # the tree as it was before the repair and to nothing since.
+            return GateVerdict(
+                "stale",
+                f"latest receipt for `{command}` was earned by an earlier"
+                " verify sequence of this attempt, before the repair step"
+                " changed the tree",
             )
     if window is not None and commands and window.closed_on != tree_sha:
         # Said of the item, not of one command, because it is one fact about

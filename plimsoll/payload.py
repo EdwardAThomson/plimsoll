@@ -27,6 +27,15 @@ from plimsoll.loop_errors import UnknownStep
 
 STEPS = ("PREPARE", "EXECUTE", "COMMIT")
 
+# The one step that is not in `STEPS`, because `STEPS` is what every attempt
+# runs and this is what an attempt runs only after its verify failed against
+# work that had finished (`plimsoll/repair.py`). Kept out of the tuple rather
+# than appended to it so that "every step of an attempt" still means the three
+# it always meant, to the tier table, to the tests that walk it and to a
+# reader; `ALL_STEPS` is the set a payload may be assembled for.
+REPAIR_STEP = "REPAIR"
+ALL_STEPS = (*STEPS, REPAIR_STEP)
+
 
 @dataclass(frozen=True)
 class BlockedEntry:
@@ -101,6 +110,195 @@ class PriorAttempt:
     # failed against work that was cut off found the work unfinished, which is
     # not the same finding as the work being wrong.
     stopped: str = ""
+    # That attempt's repair step, when it took one (`plimsoll/repair.py`):
+    # how it ended, as one sentence, and what the step itself reported, both
+    # read off the failed edge's ``repair`` key (`attempt._repair_account`).
+    # ``'failed'`` only, and ``""`` for an attempt that took none. The note
+    # matters most when the repair changed nothing: a step that concludes the
+    # check is wrong is told to say so and stop, and this retry is the
+    # session that can act on it.
+    repair: str = ""
+    repair_note: str = ""
+
+
+@dataclass(frozen=True)
+class RepairBrief:
+    """What a failed verify found, for the REPAIR step asked to fix it.
+
+    The REPAIR step's ``carry`` (`plimsoll/repair.py` builds it from the
+    receipts the failed sequence wrote). Step-specific rather than pinned,
+    because it describes one verify sequence of one attempt and is wrong the
+    moment that sequence is run again.
+
+    ``passed`` and ``not_run`` are ``(verify id, command)`` pairs. They are
+    kept apart because `verify.run_verify` stops at the first non-zero exit:
+    a command after the failing one was not run, and listing only what passed
+    would let "five passed" read as "five of five".
+
+    ``verify_root`` is where the verify ran when that is not the directory
+    the step works in (a serial item works in its own worktree and is
+    verified in the run root); ``""`` when the two are the same tree.
+    """
+
+    round: int
+    limit: int
+    verify_id: str
+    command: str
+    exit_code: int
+    output: str = ""
+    output_chars: int = 0  # what the receipt recorded, before this slice
+    output_truncated: bool = False  # ...and whether that record was itself a tail
+    passed: tuple[tuple[str, str], ...] = ()
+    not_run: tuple[tuple[str, str], ...] = ()
+    execute_note: str = ""
+    progress_note: str = ""
+    verify_root: str = ""
+    # Whether the step can run a command, which is whether its executor owns
+    # the tool loop (`PinnedContext.owns_tool_loop`). The harness-owned loop's
+    # REPAIR holds `read_file` and `write_file`, both rooted at its worktree
+    # (`step_tools._dispatch_tool`): it cannot run the failing command and it
+    # cannot read the run root, and a path outside the worktree is
+    # `PathEscapesRoot`. Telling it to do either was an instruction it could
+    # only fail, so the wording follows the tools. False, the default, is the
+    # narrower step.
+    runs_commands: bool = False
+
+    def render(self) -> str:
+        """The REPAIR input: the failure, the rule, and what backs the rule.
+
+        Three things are said and each is there because its absence has a
+        known cost.
+
+        *What failed and what did not.* The failing command by id, its exit
+        and what it printed, fenced with `findings.fence_for` like every
+        other recorded output in this module, then the commands that passed
+        and the ones never reached.
+
+        *That the check is not the step's to change.* A model told which check
+        stands between it and a commit has an obvious shortcut, and this is
+        the step where the shortcut is nearest. The amendment door
+        (`_correction_block`) is deliberately not offered here: a repair that
+        concludes the check is wrong is asked to say so and stop, and the
+        retry that follows is offered the door with the finding in hand.
+
+        *That it is enforced.* For `_commit_block`'s reason: an instruction
+        backed by a consequence is weighed differently from one backed by
+        manners. Every sentence in that paragraph is a property of the code
+        (`repair.run_round`, `receipts.check_gate`), not a reassurance.
+        """
+        lines = [
+            "The work on this item finished, the harness ran the item's verify"
+            " commands, and one of them failed. This step is one bounded chance"
+            f" (repair {self.round} of {self.limit}) to fix the cause in place,"
+            " on the tree as it stands. If the verify still fails afterwards,"
+            " the harness discards this attempt's whole tree and the item"
+            " starts again from the last commit.",
+            "",
+            f"Failed: [{self.verify_id}] `{self.command}`, exit {self.exit_code}",
+        ]
+        if self.output.strip():
+            fence = fence_for(self.output)
+            lines += [
+                f"What it printed{self._output_note()}:",
+                fence,
+                self.output.rstrip("\n"),
+                fence,
+            ]
+        else:
+            lines.append(
+                "It printed nothing the harness captured. A command that"
+                " redirects its own output to a file leaves the reason there,"
+                " so read the command."
+            )
+        if self.passed:
+            lines.append("Passed before it, and will be run again:")
+            lines += [f"- [{vid}] `{command}`" for vid, command in self.passed]
+        if self.not_run:
+            lines.append(
+                "Not run yet, because the sequence stops at the first failure."
+                " These must pass too:"
+            )
+            lines += [f"- [{vid}] `{command}`" for vid, command in self.not_run]
+        if self.verify_root and self.runs_commands:
+            lines += [
+                "",
+                f"The verify ran in `{self.verify_root}`, not in the directory"
+                " you are working in. Files it wrote there (logs, reports,"
+                " build output) can be read at that path. Edit nothing there:"
+                " only changes in your working directory are carried over.",
+            ]
+        lines += [
+            "",
+            "What to do:",
+            (
+                "- Find out why that command fails, by reading its output and"
+                " running it yourself if you need to, and fix the cause in the"
+                " work."
+                if self.runs_commands
+                else "- Find out why that command fails, from its output above"
+                " and the files in your working directory, and fix the cause"
+                " in the work. You cannot run commands in this step, and paths"
+                " outside your working directory cannot be read."
+            )
+            + " Keep the fix as small as the cause allows. Everything that"
+            " passed must still pass.",
+            "- The check is not yours to change. Do not weaken, skip, delete,"
+            " disable or special-case the failing check, or any test, fixture,"
+            " expected value or script it reads, and do not make the work"
+            " behave differently when it is being verified. Changing an"
+            " expected value is right only when the item itself calls for the"
+            " new value, and then say so in your note.",
+            "- The verify commands are frozen and `plimsoll amend-verify` is"
+            " not available to this step. If you establish that the check"
+            " itself is wrong, so that no correct work can satisfy it, change"
+            " nothing to get round it: say what you found in your closing"
+            " note and stop. The next attempt is offered the correction path.",
+            "- Reply with a short note saying what the cause was and what you"
+            " changed.",
+            "",
+            "This is enforced, not merely asked. When this step ends the"
+            " harness runs the full verify sequence again from the first"
+            " command, against the tree you leave. A command whose assertion"
+            " count is lower than it was before this step parks the item as a"
+            " verify that covers less than it did. If the item's verify"
+            " commands changed during this step, the repair is refused. A step"
+            " that changes nothing is not verified again. The files this step"
+            " changes are named in the run's record.",
+        ]
+        if self.execute_note.strip():
+            fence = fence_for(self.execute_note)
+            lines += [
+                "",
+                "The EXECUTE step's closing note, verbatim (its own account,"
+                " written before the verify ran):",
+                fence,
+                self.execute_note.strip(),
+                fence,
+            ]
+        if self.progress_note.strip():
+            fence = fence_for(self.progress_note)
+            lines += [
+                "",
+                "This attempt's progress note so far (the agent's own account,"
+                " evidence of nothing):",
+                fence,
+                self.progress_note.rstrip("\n"),
+                fence,
+            ]
+        return "\n".join(lines)
+
+    def _output_note(self) -> str:
+        """`StepPayload._output_note`'s disclosure, for this brief's slice."""
+        shown = len(self.output)
+        parts = []
+        if shown < self.output_chars:
+            parts.append(f"last {shown} of {self.output_chars} recorded characters")
+        if self.output_truncated:
+            parts.append(
+                f"the record is itself the last {receipts.OUTPUT_TAIL_CHARS}"
+                " characters of a longer stream"
+            )
+        return f" ({'; '.join(parts)})" if parts else ""
 
 
 @dataclass(frozen=True)
@@ -238,7 +436,8 @@ class StepPayload:
 
     ``carry`` is the one step-specific field: repo orientation for PREPARE,
     PREPARE's returned note for EXECUTE, diff stat + verify outcome for
-    COMMIT. There is no transcript field on purpose.
+    COMMIT, and the failed verify (`RepairBrief.render`) for REPAIR. There is
+    no transcript field on purpose.
     """
 
     step: str
@@ -372,7 +571,10 @@ class StepPayload:
                 "state, and writing that something is done does not make it "
                 "so: only the verify commands above decide that.\n\n"
             )
-        if self.pinned.prior_note:
+        if self.pinned.prior_note and self.step != REPAIR_STEP:
+            # Not for REPAIR. That note is an earlier attempt's, about a tree
+            # that was reset; this step is fixing the tree in front of it and
+            # is handed this attempt's own note in its input instead.
             fence = fence_for(self.pinned.prior_note)
             out += (
                 "## The previous attempt's progress note\n"
@@ -588,7 +790,13 @@ class StepPayload:
         (`_conflict_block`).
         """
         prior = self.pinned.prior_attempt
-        if prior is None or self.step == "COMMIT":
+        if prior is None or self.step in ("COMMIT", REPAIR_STEP):
+            # REPAIR as well as COMMIT, for a different reason. What REPAIR is
+            # fixing is this attempt's own failed verify, which its input
+            # carries; an earlier attempt's failure beside it would be two
+            # failures to read and one of them about a tree that is gone. And
+            # this block ends with the amendment door, which a repair step is
+            # the one step not offered (`RepairBrief.render`).
             return ""
         if prior.kind == "interrupted":
             # SPEC.md §4, 1b-8: transport exhaustion abandons an attempt with
@@ -639,6 +847,24 @@ class StepPayload:
             lines.append(f"- what that verify printed{self._output_note(prior)}:")
             fence = fence_for(prior.output)
             lines += [fence, prior.output.rstrip("\n"), fence]
+        if prior.repair:
+            # After the failure itself and before the harness's reading of it.
+            # The tree that step worked on was reset with the rest of the
+            # attempt, so this is an account and not a state to resume.
+            lines.append(
+                "- A repair step was also tried on that attempt's tree, before"
+                f" the tree was reset. How it ended: {prior.repair}."
+            )
+            if prior.repair_note:
+                fence = fence_for(prior.repair_note)
+                lines += [
+                    "- what that repair step reported (its own account, checked"
+                    " by nothing; if it says the check is wrong, establish that"
+                    " yourself before acting on it):",
+                    fence,
+                    prior.repair_note.rstrip("\n"),
+                    fence,
+                ]
         if prior.suspect:
             # The harness's own sentence, not a paraphrase: `record_failure`
             # emits this same string as `verify.suspect` when the item parks,
@@ -837,7 +1063,9 @@ class StepPayload:
             "summarising it. It is stored verbatim and rendered inside a code "
             "block, so it cannot disturb the structure of FINDINGS.md. The "
             "claim must be a single line.\n\n"
-            f"{self._amend_block()}"
+            # Not for REPAIR, the one step that may not amend the verify it
+            # has just been told is failing (`plimsoll/repair.py`).
+            f"{'' if self.step == REPAIR_STEP else self._amend_block()}"
         )
 
     def _amend_block(self) -> str:
@@ -885,8 +1113,8 @@ class StepPayload:
 
 def assemble_payload(step: str, pinned: PinnedContext, carry: str = "") -> StepPayload:
     """The one payload constructor — a step cannot receive what this omits."""
-    if step not in STEPS:
-        raise UnknownStep(f"step must be one of {STEPS}, got {step!r}")
+    if step not in ALL_STEPS:
+        raise UnknownStep(f"step must be one of {ALL_STEPS}, got {step!r}")
     return StepPayload(step=step, pinned=pinned, carry=carry)
 
 

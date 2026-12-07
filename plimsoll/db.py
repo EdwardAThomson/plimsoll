@@ -28,7 +28,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 31
+SCHEMA_VERSION = 32
 
 STATE_DIR = ".plimsoll"
 # Run roots created before the tool was named carry `.harness/`. They are read
@@ -1247,6 +1247,31 @@ _DDL_V30 = _DDL_V8
 # existing types and need nothing here.
 _DDL_V31 = _DDL_V8
 
+# Schema v32: `run.max_repairs`, how many repair steps one attempt may take
+# after a failed verify (`plimsoll/repair.py`, `bounds.repair_limit`). The
+# seventh member of the family `cli._insert_run` lists, recorded for that
+# family's reason: a run that does not say whether its failed verifies were
+# reset or repaired cannot be compared with one that does.
+#
+# Nullable ADD COLUMN, v20's and v29's shape, and deliberately no more than
+# that. NULL is a run written before this column existed and reads back as
+# `bounds.LEGACY_MAX_REPAIRS`, which is none: that run had no repair step, and
+# a resume must not change what a failed verify does to it. No trigger fires
+# on `run`, so this is the migration shape `open_db`'s note records as
+# survivable under a live loop, though `open_db` still refuses to apply it
+# while one is running.
+#
+# No event type, so no event-table rebuild: a repair is recorded as two
+# transitions `item.state_changed` already carries (``verifying`` to
+# ``running`` and back) with a `repair` key on them, the form `landing` and
+# `stopped` take, and the step itself reports through `step.model` like any
+# other. The new ``verifying`` to ``running`` edge is admitted in
+# `queue._ALLOWED`; the item table has never had a CHECK on transitions.
+_DDL_V32 = """
+ALTER TABLE run ADD COLUMN max_repairs INTEGER
+  CHECK (max_repairs IS NULL OR max_repairs >= 0);
+"""
+
 _MIGRATIONS: dict[int, str] = {
     1: _DDL_V1,
     2: _DDL_V2,
@@ -1279,6 +1304,7 @@ _MIGRATIONS: dict[int, str] = {
     29: _DDL_V29,
     30: _DDL_V30,
     31: _DDL_V31,
+    32: _DDL_V32,
 }
 
 TABLES = (

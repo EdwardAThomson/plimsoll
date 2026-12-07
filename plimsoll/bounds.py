@@ -382,6 +382,40 @@ def foreign_commit_policy(conn: sqlite3.Connection, run_id: str) -> str:
     return row[0]
 
 
+# --- repair steps (SPEC.md §3, `plimsoll/repair.py`) --------------------------
+
+# How many repair steps one attempt may take after a failed verify, for a run
+# that names no figure. One, because the case it exists for is one: finished
+# work, one failing check, a small fix. A second repair of the same attempt is
+# a model that has already misjudged the failure once being asked again with
+# less tree to trust, and the §3 retry (a reset and a fresh attempt, told what
+# failed) is the better instrument for that. Raising it is `--max-repairs`.
+DEFAULT_MAX_REPAIRS = 1
+
+# What a run that never recorded an answer is read as, on
+# `LEGACY_FOREIGN_COMMIT_POLICY`'s reasoning: a row from before schema v32
+# belongs to a run that had no repair step, and resuming it must not change
+# what a failed verify does to its items halfway through. The same value
+# answers a run id that is not in the table at all, which is every unit test
+# that drives an item without a run row, so adding the step re-scored none of
+# them. An operator who wants repairs on a resumed run says so
+# (`plimsoll resume --max-repairs`), and the row then records it.
+LEGACY_MAX_REPAIRS = 0
+
+
+def repair_limit(conn: sqlite3.Connection, run_id: str) -> int:
+    """This run's recorded bound on repair steps per attempt (schema v32)."""
+    try:
+        row = conn.execute(
+            "SELECT max_repairs FROM run WHERE id = ?", (run_id,)
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return LEGACY_MAX_REPAIRS
+    if row is None or row[0] is None:
+        return LEGACY_MAX_REPAIRS
+    return max(0, int(row[0]))
+
+
 # --- the run ceiling (SPEC.md §5) --------------------------------------------
 #
 # A different mechanism from the item cap above, and conflating the two is what
