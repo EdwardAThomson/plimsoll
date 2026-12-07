@@ -98,6 +98,15 @@ def _last_failing_output(conn: sqlite3.Connection, run_id: str) -> list[tuple]:
     anywhere recorded its output, so BLOCKED.md could say what was run and
     never what went wrong. Item i_d425db3b8fee of run r_b2c588921361 failed
     four times in one afternoon and left no error message behind.
+
+    A failing receipt that the same attempt ran again is not "what the verify
+    said" any more (2026-12-07). An attempt may now verify twice, with a
+    repair step between (`plimsoll/repair.py`), and the second run of a
+    command is that attempt's answer for it: if it passed, the item parked
+    for some other reason and the first run's output would send an operator
+    after a check that is fine; if it failed, the second run is the newer
+    failure and is the row this picks. Receipts of other attempts are read as
+    they always were.
     """
     rows = _rows(
         conn,
@@ -106,6 +115,10 @@ def _last_failing_output(conn: sqlite3.Connection, run_id: str) -> list[tuple]:
         " FROM receipt r JOIN item i ON i.id = r.item_id"
         " WHERE i.run_id = ? AND i.state IN ('blocked', 'failed')"
         "   AND r.exit_code <> 0"
+        "   AND NOT EXISTS (SELECT 1 FROM receipt n"
+        "                   WHERE n.attempt_id = r.attempt_id"
+        "                     AND n.verify_cmd_id = r.verify_cmd_id"
+        "                     AND n.rowid > r.rowid)"
         " GROUP BY r.item_id",
         (run_id,),
     )

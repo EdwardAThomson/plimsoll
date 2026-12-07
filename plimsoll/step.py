@@ -124,6 +124,23 @@ class StepResult:
     # How many processes the step had left running when it ended, which the
     # harness killed before returning this result (`supervise.reap_tree`).
     reaped: int = 0
+    # True when the executor is reporting that the step did not run to an
+    # answer of its own: the delegate could not be started, exited non-zero or
+    # produced no result, and ``text`` is the executor's account of that. A
+    # step ends with an answer, never a crash, so until this flag such a step
+    # was told apart from a finished one only by the wording of ``text``. One
+    # reader needs the difference as a fact: `repair.refusal`, which offers a
+    # repair step only to work that finished. Nothing else changes: the verify
+    # still judges what is on disk.
+    failed: bool = False
+    # True when the step hit one of its own per-step bounds (the tool-call cap
+    # or the requery limit) and was autosubmitted: told the budget was gone
+    # and asked for a final note. It ends with an answer, as every step does,
+    # but the answer is "I ran out", and the work may be half written. Until
+    # this flag that result was byte for byte a finished step's.
+    # `attempt.ItemAttempt.work_finished` reads it, for the same reason it
+    # reads ``failed`` and ``stopped``.
+    autosubmitted: bool = False
 
 
 # The user-role splice that stands in for a condensed span. A marker, not a
@@ -305,6 +322,9 @@ def run_step(
     completed step. Autosubmit's final reply is exempt: it is terminal by
     design — a budget-exhausted last word, not an extraction.
     """
+    # `STEP_TOOLS` names every step a payload can be assembled for
+    # (`payload.ALL_STEPS`), so a step added there and not here is a KeyError
+    # on its first run rather than a session quietly holding no tools.
     tools = STEP_TOOLS[payload.step]
     allowed = frozenset(tool["name"] for tool in tools)
     turn = Turn(backend=backend, model=model, tools=list(tools) or None)
@@ -325,7 +345,7 @@ def run_step(
         ladder.extend(records)
         return response
 
-    def finish(response: Any) -> StepResult:
+    def finish(response: Any, *, autosubmitted: bool = False) -> StepResult:
         return StepResult(
             text=response.text,
             tool_calls=tool_calls,
@@ -335,6 +355,7 @@ def run_step(
             ladder=tuple(ladder),
             step=payload.step,
             model_requested=model,
+            autosubmitted=autosubmitted,
         )
 
     def autosubmit(reason: str) -> StepResult:
@@ -342,7 +363,7 @@ def run_step(
             f"{reason}. No further tool calls will be dispatched. Reply now "
             "with your final plain-text note for the next step."
         )
-        return finish(send())
+        return finish(send(), autosubmitted=True)
 
     response = send()
     empty_requeried = False

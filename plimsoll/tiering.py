@@ -72,6 +72,8 @@ TIERABLE_STEPS = ("PREPARE", "COMMIT")
 UNTIERABLE_CALLS: dict[str, str] = {
     "EXECUTE": "EXECUTE is the step whose output is committed; a cheaper model"
     " here buys another attempt, not a saving",
+    "REPAIR": "REPAIR edits the tree EXECUTE built and its output is committed"
+    " too; it also continues EXECUTE's session, which is bound to that model",
     "INTERPRET": "INTERPRET authors the spec and the acceptance criteria, which"
     " decide what counts as proof for the whole run",
     "PLAN": "PLAN authors the checklist, every verify and every negative"

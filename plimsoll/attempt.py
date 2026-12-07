@@ -30,7 +30,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from plimsoll import blocked, bounds, footprint, isolation, queue, receipts
+from plimsoll import blocked, bounds, footprint, isolation, notes, queue, receipts
 from plimsoll.events import append_event
 from plimsoll.interpret import RefusingHumanOverwrite
 from plimsoll.loop_errors import EmptyExtraction
@@ -109,6 +109,7 @@ def _tick(
     transport_retries: int = 0,
     model_served: str | None = None,
     stopped: list[dict] | None = None,
+    repair: dict | None = None,
 ) -> None:
     """The single path from verify-passed to done; runs only behind a gate
     verdict of ``ok`` (core-plan #12)."""
@@ -124,6 +125,7 @@ def _tick(
         transport_retries=transport_retries,
         model_served=model_served,
         stopped=stopped,
+        repair=repair,
     )
 
 
@@ -196,6 +198,33 @@ def _stopped_sentence(stopped: object) -> str:
     return "; ".join(parts)
 
 
+# What each way a repair step can end means, for the retry that follows it.
+# Keyed by the ``phase`` on the ``failed`` edge (SCHEMA.md §3).
+_REPAIR_ENDINGS = {
+    "failed": "it changed the tree and the verify still failed",
+    "unchanged": "it changed nothing",
+    "refused": "it was refused",
+    "conflicted": "its changes could not be applied to the run root",
+    "abandoned": "it did not run to its end",
+}
+
+
+def _repair_account(record: object) -> tuple[str, str]:
+    """A failed edge's ``repair`` key as ``(sentence, the step's note)``.
+
+    ``("", "")`` for an attempt that took no repair step, which is every
+    attempt before 2026-12-07 and most since.
+    """
+    if not isinstance(record, dict):
+        return "", ""
+    phase = str(record.get("phase") or "failed")
+    # The edge's own sentence where it has one, which is every ending but a
+    # second verify that failed; the table is for that one and for a phase
+    # this build does not know.
+    sentence = str(record.get("detail") or _REPAIR_ENDINGS.get(phase, phase))
+    return sentence, str(record.get("note") or "")
+
+
 def _prior_attempt(conn: sqlite3.Connection, item_id: str) -> PriorAttempt | None:
     """The last ended attempt, as much of it as the retry needs to be told.
 
@@ -245,7 +274,12 @@ def _prior_attempt(conn: sqlite3.Connection, item_id: str) -> PriorAttempt | Non
     # Rendered for the retry because a verify that failed against work that
     # was cut off says the work was unfinished, not that it was wrong, and
     # the failed block's opening advice assumes the second.
-    stopped = _stopped_sentence(_last_failed_edge(conn, item_id).get("stopped"))
+    edge = _last_failed_edge(conn, item_id)
+    stopped = _stopped_sentence(edge.get("stopped"))
+    # What became of that attempt's repair step, if it took one, and what the
+    # step itself reported (`plimsoll/repair.py`). Read off the edge's
+    # ``repair`` key, like ``landing`` and ``stopped``.
+    repair, repair_note = _repair_account(edge.get("repair"))
     if landing is not None and landing.get("phase") == "apply":
         # PARALLEL-BUILD.md stage 3. The apply is the landing's first act, so
         # this attempt never reached its verify: there is no receipt to read,
@@ -266,12 +300,24 @@ def _prior_attempt(conn: sqlite3.Connection, item_id: str) -> PriorAttempt | Non
             error=error or "",
             conflict_files=tuple(landing.get("files") or ()),
         )
+    # The attempt's newest receipt, and only if it failed. `verify.run_verify`
+    # stops at the first non-zero exit, so the last receipt of a sequence that
+    # failed is the failing one, and the last receipt of a sequence that
+    # passed is a pass. This used to ask for the newest *failing* receipt,
+    # which was the same row while an attempt verified once. After a repair
+    # step it is not: an attempt whose second sequence passed and which then
+    # failed for another reason (a doc-audit miss, a refused tick, a mute
+    # COMMIT) still holds the first sequence's failing receipt, and the retry
+    # was told that check had failed and offered `amend-verify` against a
+    # check that passes.
     receipt = conn.execute(
         "SELECT verify_cmd_id, command, exit_code, output_tail, output_truncated"
-        " FROM receipt WHERE attempt_id = ? AND exit_code <> 0"
-        " ORDER BY ran_at DESC, rowid DESC LIMIT 1",
+        " FROM receipt WHERE attempt_id = ?"
+        " ORDER BY rowid DESC LIMIT 1",
         (attempt_id,),
     ).fetchone()
+    if receipt is not None and receipt[2] == 0:
+        receipt = None
     if receipt is None:
         # A failure with no failing receipt: an empty extraction, a doc-audit
         # miss, a refused tick. The recorded error is then the whole of what
@@ -282,6 +328,8 @@ def _prior_attempt(conn: sqlite3.Connection, item_id: str) -> PriorAttempt | Non
             limit=queue.effective_max_retries(max_retries),
             error=error or "",
             stopped=stopped,
+            repair=repair,
+            repair_note=repair_note,
         )
     verify_cmd_id, command, exit_code, output_tail, output_truncated = receipt
     recorded = output_tail or ""
@@ -299,6 +347,8 @@ def _prior_attempt(conn: sqlite3.Connection, item_id: str) -> PriorAttempt | Non
         output_truncated=bool(output_truncated),
         suspect=queue.verify_looks_suspect(conn, item_id),
         stopped=stopped,
+        repair=repair,
+        repair_note=repair_note,
     )
 
 
@@ -376,6 +426,23 @@ class ItemAttempt:
     # their own end, which is every attempt before 2026-12-06 and nearly all
     # since.
     stopped: list[dict] = field(default_factory=list)
+    # The repair step (`plimsoll/repair.py`). ``repair_limit`` is the run's
+    # recorded bound, read once by `loop.run_item` (`bounds.repair_limit`); 0,
+    # the default, is a run that takes none and every attempt built by hand in
+    # a test. ``repairs`` counts the steps this attempt has started, which is
+    # also the number of the verify sequence that follows the latest one.
+    # ``repair_notes`` are what those steps reported, for the COMMIT step.
+    # ``repair_phase`` and ``repair_detail`` say how the last one ended when it
+    # did not end in a second verify, and ``repair_note`` is what that last
+    # step itself reported (``""`` when it never produced an answer). All
+    # three go on the ``failed`` edge, where the retry reads them back
+    # (`_repair_account`); `record_failure` puts them there.
+    repair_limit: int = 0
+    repairs: int = 0
+    repair_notes: list[str] = field(default_factory=list)
+    repair_phase: str = ""
+    repair_detail: str = ""
+    repair_note: str = ""
 
     @property
     def usages(self) -> list[Usage]:
@@ -622,6 +689,103 @@ class ItemAttempt:
         """The ``stopped`` key for this attempt's transitions, or None."""
         return list(self.stopped) or None
 
+    def work_finished(self) -> bool:
+        """Did every step of this attempt so far run to its own end?
+
+        The question `repair.refusal` asks before a failed verify is handed
+        back to be fixed. False when the harness stopped a step from outside
+        (``stopped``), an executor reported that a step never produced an
+        answer (`step.StepResult.failed`), or a step ran into its own
+        tool-call or requery bound and was autosubmitted
+        (`step.StepResult.autosubmitted`), which is the harness-owned loop's
+        way of being cut off. A verify that fails against such a tree has
+        found the work unfinished, which is not a defect to repair, and an
+        interrupted tree is the one SPEC.md §3 says the loop never reasoned
+        about: it keeps the reset it always had.
+        """
+        return not self.stopped and not any(
+            r.failed or r.autosubmitted for r in self.results
+        )
+
+    def repair_record(self, phase: str, **more: object) -> dict | None:
+        """The ``repair`` key for an edge of this attempt; None before any repair.
+
+        ``{round, limit, phase}`` on every edge that carries it, so a reader
+        never has to join two events to learn which repair of how many this
+        was (`queue._repair_extra`).
+        """
+        if not self.repairs:
+            return None
+        return {
+            "round": self.repairs,
+            "limit": self.repair_limit,
+            "phase": phase,
+            **more,
+        }
+
+    def begin_repair(self, *, reason: str, record: dict) -> None:
+        """``verifying`` to ``running`` for one repair step (`queue.start_repair`).
+
+        Counted here, at the start, so a step that is abandoned half way has
+        still used the attempt's allowance: the bound is on how many times a
+        failed tree is handed back, not on how many times that went well.
+        """
+        self.repairs += 1
+        self.repair_phase = ""
+        self.repair_detail = ""
+        self.repair_note = ""
+        queue.start_repair(
+            self.conn,
+            self.path,
+            self.item_id,
+            claim_id=self.claim_id,
+            now=self.beat_now(),
+            reason=reason,
+            repair=self.repair_record(**record),
+        )
+
+    def end_repair(self, *, reason: str, record: dict) -> None:
+        """Back to ``verifying`` after a repair step, however the step went."""
+        queue.start_verifying(
+            self.conn,
+            self.path,
+            self.item_id,
+            reason=reason,
+            stopped=self.stopped_steps(),
+            repair=self.repair_record(**record),
+        )
+
+    def repair_ending(self) -> dict | None:
+        """The ``repair`` key for the ``failed`` edge; None when none was taken.
+
+        The phase the last repair step ended in (``failed`` when it ended in a
+        second verify that still failed), the sentence saying why when it
+        ended any other way, and the step's own closing note when it produced
+        one, cut to what a prompt should carry.
+
+        **This is where the repair goes, and the attempt's ``error`` is where
+        it does not.** The first version appended it to the error text, and
+        that broke `queue.verify_looks_suspect`, which reads identical error
+        text across attempts as a sign the verify is wrong: an item whose
+        repairs ended two different ways stopped looking like an item that
+        failed one check twice. The error is the failed verify's own sentence
+        again, with or without a repair, and what became of the repair is a
+        field (SCHEMA.md §3 rule 3).
+
+        **The note is the part worth keeping.** A repair that concludes the
+        check itself is wrong is told to change nothing and say so, and that
+        conclusion used to live in ``repair_notes`` alone, which only a COMMIT
+        step on a passing attempt ever read. On the edge it survives the
+        attempt, and `_prior_attempt` hands it to the retry, which is the
+        session that is offered the correction path.
+        """
+        more: dict = {}
+        if self.repair_detail:
+            more["detail"] = self.repair_detail
+        if self.repair_note.strip():
+            more["note"] = notes.tail(self.repair_note, notes.NOTE_PAYLOAD_CHARS)
+        return self.repair_record(self.repair_phase or "failed", **more)
+
     def verifying_reason(self) -> str:
         """Why the item is moving to ``verifying``: never "finished" for a stop.
 
@@ -798,6 +962,7 @@ class ItemAttempt:
                 landing=landing,
                 spend=self.spend,
                 stopped=self.stopped_steps(),
+                repair=self.repair_ending(),
             ),
             at=at,
         )
@@ -1067,4 +1232,5 @@ class ItemAttempt:
             transport_retries=self.transport,
             model_served=spend.model_served,
             stopped=self.stopped_steps(),
+            repair=self.repair_record("passed"),
         )

@@ -307,6 +307,45 @@ loop. Added by migration, so on disk it lands last; it reads here beside
 > what every pre-v29 resume already did. New rows always record a value, since
 > `run`'s flag defaults to 1.
 
+> **Amendment, 2026-12-07 (`run.max_repairs`, schema v32).** The `run` block
+> above stands as written and gains one further column. The same nullable
+> `ADD COLUMN` shape as `max_parallel`, with a CHECK that it is not negative:
+>
+> ```sql
+> ALTER TABLE run ADD COLUMN max_repairs INTEGER   -- NULL = pre-v32 row; read as 0
+>   CHECK (max_repairs IS NULL OR max_repairs >= 0);
+> ```
+>
+> **What it is for.** How many repair steps one attempt of an item may take
+> after its verify fails, before the failure is recorded and the tree reset
+> (SPEC.md §3's amendment of the same date; `plimsoll/repair.py`). The seventh
+> member of the family, recorded for the family's reason: a run that does not
+> say whether its failed verifies were reset or repaired cannot be compared
+> with one that does. `plimsoll run --max-repairs N` writes it, and writes it
+> at the default too (`bounds.DEFAULT_MAX_REPAIRS`, 1), so a value is always
+> on a new row. `bounds.repair_limit` is the one reader the loop uses.
+>
+> **NULL is a run written before this column existed, and is read as 0**
+> (`bounds.LEGACY_MAX_REPAIRS`), on `on_foreign_commit`'s precedent rather
+> than `max_parallel`'s: such a run had no repair step, and resuming it must
+> not change what a failed verify does to its items halfway through. So the
+> default for a new run and the reading of an old one are different numbers,
+> deliberately.
+>
+> **It may be changed on resume, and the change is written here.**
+> `plimsoll resume --max-repairs N` updates the row before the child starts.
+> It is not passed on argv: the loop reads the row for every item, so the row
+> has to be the only copy. This is the second setting `resume` will move, and
+> it is offered because the alternative is that the run most likely to want
+> the step (the long one already under way when the column arrived) can never
+> have it. Every repair is its own record in the event stream (§3, the
+> `repair` key), so a run whose bound moved halfway can still be read attempt
+> by attempt.
+>
+> No table, no event type and no rebuild came with it. The one new state edge
+> (`verifying` to `running`) is admitted in `queue._ALLOWED`; the `item.state`
+> CHECK below lists states, not transitions, and is unchanged.
+
 ```sql
 CREATE TABLE item (
   id             TEXT PRIMARY KEY,       -- i_<12 hex>
@@ -667,6 +706,48 @@ are the whole of what is new here.
 > **What it gains.** A receipt from an *earlier* attempt can no longer tick an
 > item, which the old clause permitted whenever the tree happened to be back
 > where that receipt left it.
+
+> **Amendment, 2026-12-07 (a second window in one attempt).** The amendment
+> above says "`receipt.attempt_id` already names the window, because one
+> attempt runs the item's verify sequence exactly once". The second half
+> stopped being true with the repair step (SPEC.md §3, amended the same day):
+> an attempt whose verify failed against finished work may be handed back
+> once, and then runs the whole sequence again. The attempt id then names two
+> windows, and the receipts of the failed one must not be able to tick the
+> tree the repair left.
+>
+> So a window now also records where it opened: `receipts.VerifyWindow`
+> carries `opened_after`, the newest receipt `rowid` the item held when the
+> sequence started, and the gate asks three things where it asked two. Every
+> command's latest receipt carries this attempt's id, **was written after the
+> window opened**, and the window's closing SHA equals the tree now. A receipt
+> that fails the middle clause is `stale`, like the other two. No column
+> changes: `rowid` is the insertion order the gate's `ORDER BY` already used.
+>
+> **Every execution still has a receipt of its own.** `receipts.receipt_id` is
+> derived from the verify command and the attempt, which assumed one execution
+> of each per attempt. The second sequence's ids add its number (1 for the
+> sequence after the first repair), and the first sequence's ids are what they
+> always were. Nothing is overwritten, which is SPEC.md §3's rule for retry
+> history applied one level down: the failed sequence is on record beside the
+> one that passed.
+>
+> **The assertion-count rule below reads two baselines where it read one.**
+> "The previous receipt for the same `verify_cmd_id`" is, after a repair, the
+> receipt of the sequence that failed, so a repair that makes a suite pass by
+> running less of it is a drop and halts the item. That alone would hide the
+> older case the rule was written for: an attempt that covers six assertions
+> before its repair and six after has not dropped against itself and may
+> still have dropped against the ten the previous attempt covered. So the
+> gate also reads the newest receipt from before this attempt, and the count
+> may fall below neither. Where no repair ran the two are the same row.
+>
+> **Which receipt "the failing verify" is.** `attempt._prior_attempt` (the
+> retry's prompt) and `blocked._last_failing_output` (BLOCKED.md) both used
+> to take an attempt's newest receipt with a non-zero exit. With two
+> sequences in one attempt that can be a check the repair went on to make
+> pass, in an attempt that then failed for another reason. Both now read the
+> attempt's answer for a command as its latest run of it.
 
 **Assertion-count drop is an anomaly, not a pass.** If the latest receipt's
 `assertion_count` is lower than the previous receipt for the same
@@ -1227,6 +1308,63 @@ from "I stopped receiving" is the failure P6 names.
 > rides an existing type for the same reason those did: the `type` CHECK is
 > generated from `db.EVENT_TYPES` and adding to it is a migration.
 > `progress.landing_failures` is the consumer and reports the count per run.
+
+> **Amendment, 2026-12-07 (the repair step; no new type).** `item.state_changed`
+> carries one more optional key, `repair`, and admits one more edge,
+> `verifying` to `running`. The row above is left as it stood. No event type
+> was added and so no event-table rebuild was needed (the form `landing` and
+> `stopped` take, and for their reason): a repair is two transitions this type
+> already records, and the step itself reports through `step.model` with
+> `step: "REPAIR"` like any other step.
+>
+> `repair` is present only on the edges of an attempt that took a repair step
+> after a failed verify (SPEC.md §3's amendment of the same date;
+> `plimsoll/repair.py`), so its presence is what a reader matches on. It is
+> always `{round, limit, phase}`: which repair of the attempt this is, the
+> run's bound (`run.max_repairs`), and one of the phases below, plus what the
+> phase adds.
+>
+> | edge | `phase` | also carries |
+> | --- | --- | --- |
+> | `verifying` to `running` | `started` | `verify_cmd_id`, `command`, `exit_code` of the verify that failed; `passed` and `not_run`, lists of verify ids |
+> | `running` to `verifying` | `finished` | `files` (the paths the step changed, at most 20) and `files_total` |
+> | `running` to `verifying` | `abandoned`, `refused`, `unchanged`, `conflicted` | `detail`, one sentence. The step did not end in a second verify |
+> | `verifying` to `done` | `passed` | nothing. The tick was earned on the verify after the repair |
+> | `verifying` to `failed` | `failed`, or the phase the step ended in | `detail` when the phase has one, and `note`: what the repair step itself reported, cut to 2000 characters, absent when the step never produced an answer |
+>
+> The four phases in the third row are the ways a repair comes to nothing
+> without being verified again. `abandoned`: the step did not run to an
+> answer of its own (transport exhausted, credential refused, an empty reply
+> twice, a path outside its worktree, a delegate that could not be run or was
+> stopped by the harness) or the §5 item ceiling tripped during it.
+> `refused`: the item's live verify commands changed during the step, which
+> is the one step that may not amend them. `unchanged`: the step changed
+> nothing, and the same commands are not run over the same tree for a
+> different answer. `conflicted`: the step's changes could not be put into
+> the run root, neither as the repair's own patch nor by landing the worktree
+> again whole. In each case the `failed` edge that follows carries the same
+> phase.
+>
+> **The attempt's `error` is the failed verify's own sentence and nothing
+> else**, with or without a repair. What became of the repair is this key and
+> only this key. The first version appended it to the error text, which broke
+> `verify.suspect`: that heuristic reads identical error text across attempts,
+> and two attempts that failed one check stopped reading as identical the
+> moment their repairs ended differently.
+>
+> **`note` is why the key is on the `failed` edge at all.** A repair step that
+> concludes the check itself is wrong is told to change nothing and say so.
+> The retry is the session that is offered the correction path, so
+> `attempt._prior_attempt` reads `detail` and `note` back off this edge and
+> the retry's prompt carries both, fenced and labelled as that step's own
+> account.
+>
+> An attempt that parks or is paused after a repair (exit 2 on the second
+> verify, a gate anomaly, the item ceiling, a pause) ends on an edge that does
+> not carry the key; the `started` and `finished` edges before it do.
+> `progress.repair_line` is the consumer and reports, per run, the repair
+> steps taken, the attempts that then verified and the attempts that fell
+> back.
 | `item.claimed` / `item.reclaimed` | claim_id, prior_heartbeat_at | claim taken / stale claim recovered |
 | `attempt.started` / `attempt.ended` | seq, outcome, wall_ms, cost_usd | per attempt |
 | `verify.ran` | command, exit_code, assertion_count, tree_sha | every execution, pass or fail |

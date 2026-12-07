@@ -21,6 +21,14 @@ session summarizes for the commit body; the git commit itself is made
 mechanically by the harness, citing the item id, as ``plimsoll``
 and never signed (SPEC.md §9, core-plan #13).
 
+One conditional fourth step, REPAIR (2026-12-07, `plimsoll.repair`). It is not
+a REVIEW and judges nothing: it runs only after the harness's own verify has
+failed against work that finished, hands the model that failure and the tree
+it built, and is followed by the whole verify sequence again. A pass there is
+an ordinary pass and a failure is the ordinary recorded failure, reset and
+retry included. `plimsoll.repair` carries why the reset-on-failure rule
+survives it; `_land_phase` is where it is called from.
+
 Bounds (core-plan #14, SPEC.md §3 table + §5) are enforced here at their
 seams: ``run_step`` caps tool calls at 25 and requeries at 3 — on either
 limit it autosubmits (tells the model the budget is gone and returns its
@@ -67,6 +75,9 @@ section comments already named:
 - ``plimsoll.repo`` — the mechanical git: reset, stage, commit (§9).
 - ``plimsoll.verify`` — running the verify commands and writing their receipts.
 - ``plimsoll.attempt`` — what an attempt spent, and every recorded way it ends.
+- ``plimsoll.repair``: the REPAIR step. When a failed verify earns one, what
+  it is told, and every way it can come to nothing. Written after the split
+  and kept out of this module from the start, for D15's reason.
 
 ``plimsoll.loop`` remains the address: every name those modules define is
 re-exported below, so no caller and no test had to change. ``run_item`` — the
@@ -105,6 +116,7 @@ from plimsoll import (
     notes,
     queue,
     receipts,
+    repair,
     repo,
     repomap,
     safety,  # noqa: F401 — re-export
@@ -416,7 +428,13 @@ def run_item(
     which resumes the written tree per §4) → PREPARE → EXECUTE → verifying → verify
     (receipts written) → gate → tick + mechanical commit; or exit 2 →
     ``record_precondition_unmet``; gate anomaly → ``record_halt``; anything
-    else non-zero (or a stale receipt) → ``record_failure``.
+    else non-zero (or a stale receipt) → ``record_failure``. One detour, taken
+    only when the work phase finished by itself and a verify command then
+    failed: ``verifying`` → ``running`` for a REPAIR step on the tree as it
+    stands, then ``verifying`` again and the whole verify sequence from its
+    first command (`plimsoll.repair`). Bounded by ``run.max_repairs`` per
+    attempt, never taken in a gated landing, and when it does not end in a
+    passing verify the ending is the ``record_failure`` above, unchanged.
 
     **Two phases with an explicit hand-off** (PARALLEL-BUILD.md stage 1). The
     line above is cut in half at the verify, which is a seam the narrative
@@ -594,6 +612,11 @@ def run_item(
         started_at=item_started,
         beat_now=beat_now,
         control=control,
+        # Read once, here, off the run row (`bounds.repair_limit`): how many
+        # times this attempt may hand a failed verify back to the model
+        # before the failure is recorded. 0 for a run that predates the column
+        # and for an item driven without a run row.
+        repair_limit=bounds.repair_limit(conn, run_id),
     )
     # Any ended attempt makes this a retry — reset, reclaimed or failed —
     # EXCEPT a transport-exhausted abandon: §4, a retry resumes, never
@@ -1684,6 +1707,30 @@ def _execute_note_block(note: str) -> str:
     )
 
 
+def _repair_note_block(notes_: list[str]) -> str:
+    """What the REPAIR step reported, for the COMMIT step that follows it.
+
+    Empty for every attempt that verified first time, which is nearly all of
+    them, so the COMMIT payload is then byte for byte what it was. When a
+    repair did run, EXECUTE's note above describes the tree as it was before
+    the verify failed, and a commit body written from it alone would describe
+    work the commit does not quite contain. So the body is told there was a
+    second act and given its account, on `_execute_note_block`'s terms: the
+    note is the step's own, and what makes any of it checkable is the staged
+    patch below it.
+    """
+    told = [note.strip() for note in notes_ if note.strip()]
+    if not told:
+        return ""
+    return (
+        "After EXECUTE, the first run of the verify commands failed and a"
+        " REPAIR step changed the tree before they passed. The staged diff"
+        " includes that change. The REPAIR step's closing note, verbatim:\n"
+        + "\n".join(told)
+        + "\n"
+    )
+
+
 def _land_phase(
     att: ItemAttempt,
     *,
@@ -1849,6 +1896,65 @@ def _land_phase(
         item_scope=item_scope, tidy=tidy,
     )
 
+    # The REPAIR detour (`plimsoll.repair`, which carries the whole argument).
+    # A verify that failed against work that finished by itself is handed back
+    # to the model once, on the tree it built, before the failure is recorded
+    # and the tree reset. Everything that decides whether, and every way it
+    # can come to nothing, is in that module; what is here is the one thing
+    # that has to be: the verify that follows a repair is this function's own
+    # verify, run again whole, under the same ``tidy`` and into a new window,
+    # so the gate below cannot tell a tick earned on the second sequence from
+    # one earned on the first except by the receipts being newer.
+    #
+    # A loop only because the bound is a number (``run.max_repairs``). At the
+    # default of one it runs at most once, and at zero, which is every run
+    # that predates the column, `repair.refusal` answers before anything
+    # moves and this is the code that was here before.
+    while exit_code not in (0, 2):
+        why_not = repair.refusal(att, gated=gated, exit_code=exit_code)
+        if why_not is not None:
+            if (
+                att.repair_limit > 0
+                and not att.repairs
+                and exit_code not in repair.NOT_A_JUDGEMENT
+            ):
+                # Said out loud: an operator who asked for repairs and sees a
+                # reset instead is owed which rule decided it. Not after a
+                # repair that was taken and did not work, where the attempt
+                # row already says so.
+                isolation.log(
+                    f"{item_id}: verify failed ({exit_code}) and no repair"
+                    f" step is taken: {why_not}"
+                )
+            break
+        ended = repair.run_round(
+            att,
+            work=work,
+            pinned=pinned,
+            item_scope=item_scope,
+            window=window,
+            error=f"verify failed ({exit_code}): {command}",
+            # The tree the work phase ran in, not the run root: a repair is
+            # work, and work does not happen in the tree that holds the
+            # harness's database and documents (PARALLEL-BUILD.md stage 1).
+            run_step=lambda payload: _run_step(att, executor, work.path, payload),
+            # The landing this function made above, available to be made
+            # again: `repair._carry` says when it is needed.
+            land=lambda: land_work(root, work, item_id),
+        )
+        if ended is not None:
+            return ended
+        # The item's footprint again, now that the repair's delta is in the
+        # run root: what appears after this is once more only what the
+        # harness's own commands leave. ``tidy`` reads the name, so it sweeps
+        # against this from here on.
+        before_verify = repo.footprint(root)
+        command, exit_code, window = run_verify(
+            conn, path, att.run_id, item_id, att.attempt, root,
+            now=att.beat_now(), item_scope=item_scope, tidy=tidy,
+            sequence=att.repairs,
+        )
+
     if exit_code == 2:
         # SPEC.md §3 on-verify rule 1: preconditions unmet, nothing asserted —
         # neither pass nor fail. Parks sticky with the command as what is owed.
@@ -1978,6 +2084,7 @@ def _land_phase(
             " passed\n"
             f"staged diff: {files} file(s), +{insertions} -{deletions}\n"
             f"{_execute_note_block(att.execute_note)}"
+            f"{_repair_note_block(att.repair_notes)}"
             f"{_staged_patch_block(root, item_id, item_scope)}"
         ),
     )

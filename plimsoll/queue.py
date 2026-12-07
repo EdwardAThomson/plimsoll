@@ -98,6 +98,17 @@ _ALLOWED: frozenset[tuple[str, str]] = frozenset(
         # Release only: the COMMIT step runs in 'verifying', so transport
         # exhaustion there (§4, 1b-8) abandons back to ready like any release.
         ("verifying", "ready"),
+        # A repair step only (`start_repair`, `plimsoll/repair.py`): the verify
+        # failed against work that had finished, and the item is handed back
+        # to the model once, on the tree it built, before the failure is
+        # recorded. ``running`` rather than a longer stay in ``verifying``
+        # because that is what the states mean (§3: ``running`` is claimed
+        # work with a heartbeat, ``verifying`` is the harness executing the
+        # verify), and because it is what makes a harness killed mid-repair
+        # recoverable: `reclaim_stale` scans ``running`` and nothing scans
+        # ``verifying``. A Python-side edge like every other; the item table
+        # has no CHECK on transitions, so this needed no migration.
+        ("verifying", "running"),
         ("failed", "ready"),
         ("failed", "blocked"),
         ("blocked", "ready"),
@@ -408,6 +419,15 @@ def claim(
     (running ⇒ claim + heartbeat) can never observe a half-claimed row.
     """
     item = _item(conn, item_id)
+    if item["state"] != "ready":
+        # Checked here and not left to the edge table. ``ready`` to
+        # ``running`` was the only edge into ``running`` until the repair
+        # step added ``verifying`` to ``running`` (`start_repair`), and with
+        # that edge admitted a claim on an item another worker is verifying
+        # would have passed `_set_state` and taken the item from under it.
+        raise InvalidTransition(
+            f"item {item_id!r} is {item['state']!r}; only ready items are claimed"
+        )
     prior_heartbeat = item["heartbeat_at"]
     _set_state(
         conn,
@@ -684,6 +704,29 @@ def _stopped_extra(stopped: list[dict] | None) -> dict | None:
     return {"stopped": stopped} if stopped else None
 
 
+def _repair_extra(repair: dict | None) -> dict | None:
+    """The ``repair`` key for an ``item.state_changed`` event, or nothing.
+
+    SCHEMA.md §3's 2026-12-07 amendment. Present only on the edges of an
+    attempt that took a repair step after a failed verify
+    (`plimsoll/repair.py`), so its presence is what a reader matches on, the
+    rule ``landing`` and ``stopped`` follow. Always ``{round, limit, phase}``
+    plus what the phase adds. A field and not a phrase in ``reason`` (§3 rule
+    3), and a key on this type rather than a type of its own for the reason
+    those two are: the ``type`` CHECK is generated from ``db.EVENT_TYPES``,
+    and every repair is already a pair of transitions this type records.
+    """
+    return {"repair": repair} if repair else None
+
+
+def _merged(*extras: dict | None) -> dict | None:
+    """Several optional ``extra`` dicts as one, or None when all are empty."""
+    merged: dict = {}
+    for extra in extras:
+        merged.update(extra or {})
+    return merged or None
+
+
 def start_verifying(
     conn: sqlite3.Connection,
     path: str | Path,
@@ -691,12 +734,17 @@ def start_verifying(
     *,
     reason: str,
     stopped: list[dict] | None = None,
+    repair: dict | None = None,
 ) -> None:
     """``running`` → ``verifying``: work done, the tick not yet earned.
 
     ``stopped`` names the steps of this attempt the harness ended from outside
     (`_stopped_extra`). "Work done" is then the wrong word and ``reason`` must
     not say it: `attempt.ItemAttempt.verifying_reason` is where that is kept.
+
+    ``repair`` is set when the work that has just ended was a repair step
+    (`_repair_extra`): the item was here before, its verify failed, and it is
+    back to be verified again from the first command.
     """
     _set_state(
         conn,
@@ -704,7 +752,41 @@ def start_verifying(
         _item(conn, item_id),
         "verifying",
         reason=reason,
-        extra=_stopped_extra(stopped),
+        extra=_merged(_stopped_extra(stopped), _repair_extra(repair)),
+    )
+
+
+def start_repair(
+    conn: sqlite3.Connection,
+    path: str | Path,
+    item_id: str,
+    *,
+    claim_id: str,
+    now: int,
+    reason: str,
+    repair: dict,
+) -> None:
+    """``verifying`` → ``running``: a failed verify, handed back to be fixed.
+
+    The one edge out of ``verifying`` that ends nothing. The attempt stays
+    open, no failure is counted and nothing is reset: the item is the model's
+    again for one step, under the claim it already held, and returns through
+    `start_verifying`. The claim and its first heartbeat land in the same
+    UPDATE as the state, as `claim` does it, so the §1 table CHECK (running
+    implies a claim and a heartbeat) never sees a half-claimed row.
+
+    ``repair`` is required, not optional: this edge exists for nothing else,
+    and an unlabelled ``verifying`` to ``running`` in the stream would be a
+    transition no reader could account for.
+    """
+    _set_state(
+        conn,
+        path,
+        _require_verifying(conn, item_id),
+        "running",
+        reason=reason,
+        sets={"claim_id": claim_id, "heartbeat_at": now},
+        extra=_repair_extra(repair),
     )
 
 
@@ -721,6 +803,7 @@ def record_success(
     transport_retries: int = 0,
     model_served: str | None = None,
     stopped: list[dict] | None = None,
+    repair: dict | None = None,
 ) -> None:
     """``verifying`` → ``done``; the ONLY clear of ``consecutive_failures``.
 
@@ -733,6 +816,11 @@ def record_success(
     record no longer lets such a tick pass for one whose steps all ran to
     their own end: an agent that was cut off did not get to say it was
     finished, and the verify commands are then the only thing that did.
+
+    ``repair`` rides it too (`_repair_extra`), for the same kind of reason: a
+    tick earned on the second verify of an attempt, after a repair step, is
+    earned exactly as any other is and must still not pass for one that
+    verified first time.
     """
     item = _require_verifying(conn, item_id)
     end_attempt(
@@ -754,7 +842,7 @@ def record_success(
         "done",
         reason="verified",
         sets={"consecutive_failures": 0},
-        extra=_stopped_extra(stopped),
+        extra=_merged(_stopped_extra(stopped), _repair_extra(repair)),
     )
 
 
@@ -883,8 +971,13 @@ def record_failure(
     landing: dict | None = None,
     spend: AttemptSpend = NOTHING_RECORDED,
     stopped: list[dict] | None = None,
+    repair: dict | None = None,
 ) -> str:
     """``verifying`` → ``failed``, then retry or trip the breaker; return new state.
+
+    ``repair`` rides the ``failed`` edge (`_repair_extra`) when this attempt
+    took a repair step and still failed: the record of how the repair ended,
+    beside the failure it did not prevent.
 
     ``stopped`` rides the ``failed`` edge (`_stopped_extra`): this attempt's
     work was cut off by the harness, which the retry is then told
@@ -928,11 +1021,11 @@ def record_failure(
         "failed",
         reason=error,
         sets={"consecutive_failures": failures},
-        extra={
-            **({} if landing is None else {"landing": landing}),
-            **(_stopped_extra(stopped) or {}),
-        }
-        or None,
+        extra=_merged(
+            None if landing is None else {"landing": landing},
+            _stopped_extra(stopped),
+            _repair_extra(repair),
+        ),
     )
     limit = effective_max_retries(item["max_retries"], default_max_retries)
     if failures >= limit:

@@ -1373,3 +1373,69 @@ The system setting that makes the `unshare` arm work instead, not applied:
 and it removes the restriction for every program). An AppArmor profile
 granting `userns` to `/usr/bin/unshare` alone would be narrower; that one is
 untested here.
+
+## The repair step: what was left out
+
+Added 2026-12-07 with `plimsoll/repair.py` (SPEC.md §3's amendment of that
+date). Each of these was seen while building it and none is closed.
+
+### A gated landing takes no repair
+
+A parallel build item lands through `isolation.LandingOrder`, and a failed
+verify there is recorded and reset exactly as before. Two reasons, both in
+the module's docstring: a model session inside the barrier stalls every
+sibling waiting behind it, and the item's worktree does not contain what its
+siblings landed, which may be what its verify failed on. A repair there would
+have to release the barrier, re-seed the worktree from the moved run root and
+queue for a second landing, which is most of a retry. The retry it gets
+instead is usually dispatched alone, lands without a barrier, and is offered
+a repair like any serial item.
+
+### Whether resuming the session is cheaper than a fresh one is not measured
+
+REPAIR is in `step_tools.CONTINUES_SESSION`, so on the delegate routes it
+continues the session PREPARE and EXECUTE shared. The argument is that the
+session already holds everything the repair needs to know about the work.
+The counter-argument is the one that took COMMIT out of that set: a resume
+re-establishes the whole transcript, and by the time a long verify sequence
+has finished the prompt cache has usually expired. No run has priced the two
+against each other. The first few `step.model` events with `step: "REPAIR"`
+are the measurement, and removing one word from that set is the whole change
+if it goes the other way.
+
+### A verify that hung gets no repair
+
+Exit 124 is excluded (`repair.NOT_A_JUDGEMENT`) because the harness's own
+timeout produces it and a hang usually says more about the machine than about
+the tree. A verify command that wraps its own program in `timeout` and gets
+124 from a real defect (a game loop that never exits) is excluded with it,
+and that one a repair might well have fixed. Telling the two apart needs the
+harness to know which timeout fired, and `verify._run_shell` reports both as
+the same number.
+
+### The repair step sees only the tail of the failing command's output
+
+The brief carries the last `payload.RETRY_OUTPUT_CHARS` of what the failing
+command printed, from the receipt. A command that redirects its own output to
+a file prints nothing, and the brief then says so. A delegate is also told
+where the verify ran, so it can read the file there. That worked for the case
+this was built for and is a pointer, not a guarantee: a log the verify wrote
+under a path the harness discards (`loop._verify_artifacts`) is gone before
+the step starts.
+
+The harness-owned loop gets less, and knowingly. Its REPAIR step holds
+`read_file` and `write_file` rooted at its worktree: it cannot run the
+failing command and cannot read the run root, so it is not pointed at either
+and works from the output tail alone. For a verify that redirects its output
+that is nothing at all. Copying the verify's log files into the worktree
+would close it, and needs a rule for which files are logs.
+
+### Smaller things
+
+- `worker_footprint` rows are keyed on attempt and step, so with
+  `--max-repairs` above 1 a second REPAIR step's footprint replaces the
+  first's. The peak that survives is the later one, not the larger.
+- A repair that the item ceiling stops, or that is followed by a park or a
+  pause, leaves its `started` and `finished` edges in the stream and no
+  `repair` key on the edge that ends the attempt. `progress.repair_line`
+  reports those as a remainder and does not name them.

@@ -1160,6 +1160,86 @@ def landing_line(conn: sqlite3.Connection, run_id: str) -> str | None:
     )
 
 
+def repair_line(conn: sqlite3.Connection, run_id: str) -> str | None:
+    """How many failed verifies were handed back for a repair, and what came of it.
+
+    `plimsoll/repair.py`. Read off the ``repair`` key on ``item.state_changed``
+    (SCHEMA.md §3, amended 2026-12-07), matched on the field and never on the
+    reason text, which is the rule ``landing`` is read by. Three counts, each
+    one kind of edge: a ``started`` phase is a repair step taken; a ``done``
+    edge carrying the key is an attempt that verified after one; a ``failed``
+    edge carrying it is an attempt that fell back to the reset and retry it
+    would have had anyway.
+
+    Silent on a run that took none, for `landing_line`'s reason: on most runs
+    the count is structurally zero, and a zero printed every time teaches an
+    operator to read past the line. When it is not zero it is worth a line,
+    because it changes how the attempt counts above it read: an item that
+    shows one attempt may have been verified twice.
+
+    Whatever is left over (a repair still running, a second repair of one
+    attempt, or one whose attempt then parked or was paused) is said as a
+    remainder and not folded into either outcome, so the two named counts
+    stay exactly what they claim.
+    """
+    taken = verified = fell_back = 0
+    for (data,) in conn.execute(
+        "SELECT data FROM event WHERE run_id = ? AND type = 'item.state_changed'"
+        " ORDER BY seq",
+        (run_id,),
+    ):
+        edge = json.loads(data)
+        record = edge.get("repair")
+        if not isinstance(record, dict):
+            continue
+        if record.get("phase") == "started":
+            taken += 1
+        elif edge.get("to") == "done":
+            verified += 1
+        elif edge.get("to") == "failed":
+            fell_back += 1
+    if not taken:
+        return None
+    line = (
+        f"repairs: {taken} repair step(s) after a failed verify:"
+        f" {verified} then verified, {fell_back} fell back to reset and retry"
+    )
+    other = taken - verified - fell_back
+    if other > 0:
+        line += f" ({other} more in flight, repeated, or ended by a park or a pause)"
+    return line
+
+
+def _repair_suffix(conn: sqlite3.Connection, item_id: str, state: str) -> str:
+    """What a live item is doing, when what it is doing is a repair.
+
+    ``running`` means PREPARE or EXECUTE to anyone reading the window, and
+    ``verifying`` means the first verify. An item whose latest transition
+    carries the ``repair`` key is in neither: it is fixing a verify that
+    failed, or being verified again after doing so, and an operator watching
+    a step that started an hour into an item is owed which.
+
+    The latest edge only. An edge without the key (a fresh claim, a retry)
+    means the item has moved on, and nothing is said.
+    """
+    if state not in _LIVE_STATES:
+        return ""
+    row = conn.execute(
+        "SELECT data FROM event WHERE item_id = ? AND type = 'item.state_changed'"
+        " ORDER BY seq DESC LIMIT 1",
+        (item_id,),
+    ).fetchone()
+    record = json.loads(row[0]).get("repair") if row is not None else None
+    if not isinstance(record, dict):
+        return ""
+    which = f"{record.get('round')}/{record.get('limit')}"
+    if record.get("phase") == "started":
+        return f" [repair {which} after a failed verify]"
+    if record.get("phase") == "finished":
+        return f" [verifying again after repair {which}]"
+    return ""
+
+
 def narrowings(conn: sqlite3.Connection, run_id: str) -> list[dict]:
     """Every batch narrowing this run recorded, oldest first.
 
@@ -1311,6 +1391,7 @@ def _render_closed(
             lines.append(
                 f"current: #{c['ordinal']} {c['statement']}"
                 f"{_stale_suffix(c['state'], alive)}"
+                f"{_repair_suffix(conn, c['id'], c['state'])}"
             )
             lines += _note_lines(git_root, c["id"], now, "  ", full)
     else:
@@ -1364,6 +1445,9 @@ def _render_closed(
     landings = landing_line(conn, run_id)
     if landings is not None:
         lines.append(landings)
+    repaired = repair_line(conn, run_id)
+    if repaired is not None:
+        lines.append(repaired)
     narrowed = narrowing_line(conn, run_id)
     if narrowed is not None:
         lines.append(narrowed)
@@ -1547,6 +1631,9 @@ def _render_open(
     landings = landing_line(conn, run_id)
     if landings is not None:
         lines.append(f"  {landings}")
+    repaired = repair_line(conn, run_id)
+    if repaired is not None:
+        lines.append(f"  {repaired}")
     narrowed = narrowing_line(conn, run_id)
     if narrowed is not None:
         lines.append(f"  {narrowed}")
@@ -1604,7 +1691,8 @@ def _render_open(
         for i in frontier:
             statement = _clip(i["statement"], STATEMENT_PREVIEW_CHARS, full)
             lines += _wrap(
-                f"#{i['ordinal']:<3}{statement}{_stale_suffix(i['state'], alive)}",
+                f"#{i['ordinal']:<3}{statement}{_stale_suffix(i['state'], alive)}"
+                f"{_repair_suffix(conn, i['id'], i['state'])}",
                 "  ",
                 "      ",
             )
